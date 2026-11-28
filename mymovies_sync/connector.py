@@ -18,6 +18,12 @@ import logging
 
 import pyodbc
 
+# Disable the ODBC Driver Manager's connection pool.  Without this, conn.close()
+# returns the connection to the pool rather than physically closing it, leaving a
+# sleeping SQL Server session with open_transaction_count=1.  Must be set before
+# any connection is opened (pyodbc ignores changes after the first connect).
+pyodbc.pooling = False
+
 logger = logging.getLogger(__name__)
 
 _FREETDS_SECTION = "mymovies"
@@ -29,6 +35,10 @@ def get_connection(cfg: dict) -> pyodbc.Connection:
     cfg["mymovies"]. Raises pyodbc.Error (or a subclass) clearly on
     failure - callers should let it propagate or catch it explicitly,
     not swallow it silently.
+
+    autocommit=True: My Movies is read-only; we never write to it, and
+    autocommit prevents SQL Server from starting an implicit transaction
+    that would show up as open_transaction_count=1 in sys.dm_exec_sessions.
     """
     mm = cfg["mymovies"]
     conn_str = (
@@ -40,7 +50,7 @@ def get_connection(cfg: dict) -> pyodbc.Connection:
         "TDS_Version=7.3;"
     )
     try:
-        return pyodbc.connect(conn_str)
+        return pyodbc.connect(conn_str, autocommit=True)
     except pyodbc.Error:
         logger.exception(
             "Failed to connect to My Movies SQL Server at %s:%s/%s",
