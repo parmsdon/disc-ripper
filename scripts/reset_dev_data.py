@@ -140,7 +140,7 @@ def main(env: str) -> None:
     print(f"  - Return {imported_count} imported ISO(s) to dvd_store/legacy/ (preserved)")
     print("  - dvd_store/raw/, extract/, plex/, iphone/")
     print("  - cd_store/raw/, flac/, mp3_320/, covers/")
-    print("  - library/ (entire directory, recreated on next generation)")
+    print("  - library/ section folders (contents cleared; folders kept for Samba/Plex mounts)")
     print("Will reset settings: library_last_generated, library_last_stats, "
           "encoder_service_status, encoder_service_heartbeat")
     print("Will NOT touch:")
@@ -183,10 +183,21 @@ def main(env: str) -> None:
         else:
             print(f"Skipped (not found): {directory}")
 
-    if _remove_dir(library_dir):
-        print(f"Removed {library_dir}")
-    else:
-        print(f"Skipped (not found): {library_dir}")
+    # Never remove the library root or its section folders — Samba and Plex
+    # containers bind-mount them; deleting and recreating a mount point leaves
+    # the container attached to the old inode.  Empty only the contents.
+    _LIBRARY_SECTIONS = [
+        library_dir / "dvd" / "iso",
+        library_dir / "dvd" / "plex",
+        library_dir / "dvd" / "iphone",
+        library_dir / "cd" / "flac",
+        library_dir / "cd" / "mp3",
+    ]
+    for section in _LIBRARY_SECTIONS:
+        if _clear_dir_contents(section):
+            print(f"Cleared {section}")
+        else:
+            print(f"Skipped (not found): {section}")
 
     print("Done.")
 

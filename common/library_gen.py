@@ -97,18 +97,27 @@ def generate_library(
     Session = sessionmaker(bind=engine)
 
     # ── Wipe and recreate library tree ─────────────────────────────────────────
+    # IMPORTANT: never rmtree/recreate the section folders themselves.
+    # Samba and Plex containers bind-mount library/ and its section subdirs;
+    # deleting and recreating a mount point leaves the container on the old inode.
+    # Instead: empty each section folder (remove files and per-title subfolders
+    # inside it) and create the folders if they don't exist yet.
+    _SECTION_DIRS = [
+        library_root / "dvd" / "iso",
+        library_root / "dvd" / "plex",
+        library_root / "dvd" / "iphone",
+        library_root / "cd" / "flac",
+        library_root / "cd" / "mp3",
+    ]
     if not dry_run:
         _progress("Wiping library tree", 0, 0)
-        if library_root.exists():
-            shutil.rmtree(library_root)
-        for subdir in [
-            library_root / "dvd" / "iso",
-            library_root / "dvd" / "plex",
-            library_root / "dvd" / "iphone",
-            library_root / "cd" / "flac",
-            library_root / "cd" / "mp3",
-        ]:
+        for subdir in _SECTION_DIRS:
             subdir.mkdir(parents=True, exist_ok=True)
+            for entry in subdir.iterdir():
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
 
     # ── Load profiles and select qualifying discs ──────────────────────────────
     _progress("Scanning discs", 0, 0)

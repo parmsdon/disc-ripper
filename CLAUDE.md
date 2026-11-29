@@ -6,6 +6,13 @@ Always commit and push at the end of every task, and report the commit hash. A c
 
 After adding a migration, apply it on dev (`alembic upgrade head`) before testing, and say so in your report.
 
+## Library folder rule
+
+**Never remove or recreate `library/` or its section subfolders** (`dvd/iso`, `dvd/plex`, `dvd/iphone`, `cd/flac`, `cd/mp3`, or any other section mounted by a container). The Samba and Plex containers on holly bind-mount these directories; deleting and recreating a mount point leaves the container attached to the old inode, breaking its view of the share.
+
+- To reset library contents: empty the **contents** of each section folder (remove files and per-title/artist/album subfolders inside it), but leave the folder itself in place.
+- This applies to `scripts/reset_dev_data.py`, `common/library_gen.py` (stale-link cleanup), and any other script or deploy step that touches `library/`.
+
 ## Commands
 
 ### Flask API

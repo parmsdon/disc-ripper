@@ -92,3 +92,17 @@ The Samba password is stored in `holly.secrets.prod` (prod) or `holly.secrets` /
 (dev). It is passed to the container via `--env-file` and never appears in `docker inspect` output.
 
 To change the password: edit the secrets file, then `./holly.sh prod restart`.
+
+## Library folder rule
+
+**Never remove or recreate `library/` or its section subfolders** (`dvd/iso`, `dvd/plex`, `dvd/iphone`, `cd/flac`, `cd/mp3`). Both the Samba and Plex containers bind-mount these directories. Deleting and recreating a mount point leaves the container attached to the old inode — the container will serve stale or empty content until it is restarted.
+
+To wipe library content (e.g. for a dev reset): **empty the contents** of each section folder (delete files and per-title/artist/album subfolders inside it) but leave the folders themselves intact.
+
+## LAN access — PLEX_ALLOWED_NETWORKS
+
+`PLEX_ALLOWED_NETWORKS` in the env file lists the CIDR ranges allowed to access Plex without authentication. This is **required** for LAN clients such as the Xbox app to reach the server without being redirected to sign in.
+
+Set it to your LAN subnet (e.g. `192.168.0.0/24`). Multiple ranges are comma-separated.
+
+`holly.env.example` and `holly.env.prod.example` both include this variable with a `192.168.0.0/24` placeholder — update the value if your network uses a different subnet.
