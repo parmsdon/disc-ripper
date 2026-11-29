@@ -615,7 +615,8 @@ def delete_preview(disc_id):
     if disc is None:
         return jsonify({"error": "Disc not found"}), 404
 
-    blocking_rip = any(j.status in _ACTIVE_JOB_STATUSES for j in disc.rip_jobs)
+    blocking_rip = any(j.status == JobStatus.running for j in disc.rip_jobs)
+    queued_rip_count = sum(1 for j in disc.rip_jobs if j.status == JobStatus.queued)
     blocking_encode = any(j.status == JobStatus.running for j in disc.encode_jobs)
 
     # Raw folder
@@ -654,6 +655,7 @@ def delete_preview(disc_id):
         "imported": disc.imported,
         "imported_filename": disc.imported_filename,
         "blocking_rip": blocking_rip,
+        "queued_rip_count": queued_rip_count,
         "blocking_encode": blocking_encode,
         "has_raw_folder": has_raw_folder,
         "raw_folder_mb": raw_folder_mb,
@@ -681,8 +683,15 @@ def delete_disc(disc_id):
     if disc is None:
         return jsonify({"error": "Disc not found"}), 404
 
-    if any(j.status in _ACTIVE_JOB_STATUSES for j in disc.rip_jobs):
+    if any(j.status == JobStatus.running for j in disc.rip_jobs):
         return jsonify({"error": "Disc is currently ripping; cancel the rip first"}), 409
+
+    # Cancel any queued (not-yet-started) rip jobs so they don't linger after the disc is gone.
+    for job in disc.rip_jobs:
+        if job.status == JobStatus.queued:
+            job.status = JobStatus.cancelled
+            job.outcome = "cancelled"
+            job.error_message = "Disc deleted"
 
     if any(j.status == JobStatus.running for j in disc.encode_jobs):
         return jsonify({"error": "An encode is in progress; wait for it to finish first"}), 409

@@ -97,6 +97,9 @@ export default function DiscDeleteDialog({ discId, onClose, onDeleted }) {
                     {preview.lookup_candidate_count > 0 && (
                       <li>{preview.lookup_candidate_count} lookup candidate{preview.lookup_candidate_count !== 1 ? "s" : ""}</li>
                     )}
+                    {preview.queued_rip_count > 0 && (
+                      <li>{preview.queued_rip_count} queued rip{preview.queued_rip_count !== 1 ? "s" : ""} will be cancelled</li>
+                    )}
                     {preview.has_cover && <li>cover image</li>}
                     {preview.has_raw_folder && (
                       <li>
