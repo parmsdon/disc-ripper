@@ -63,6 +63,13 @@ Paths inside the container:
 
 Add a new library in Plex → Libraries → Add Library → Movies (or TV Shows) → Browse for media folder → `/data/plex`.
 
+## Post-setup Plex configuration
+
+After the server is registered and libraries are added, apply these settings in the Plex web UI:
+
+- **Settings → Network → Custom server access URLs**: set to `http://<plex ip>:32400/` (e.g. `http://192.168.0.231:32400/` for prod). Required for the Xbox app — without it Plex advertises only the relay address and the Xbox cannot connect directly.
+- **Settings → Library → Automatically empty trash after every scan**: **disable**. With this on, Plex permanently removes items whenever a scan finds them missing — a library regeneration that momentarily empties a section will delete your entire watch history and metadata for that section.
+
 ## Common commands
 
 ```bash
