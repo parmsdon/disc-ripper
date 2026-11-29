@@ -721,18 +721,20 @@ export default function DriveStatus() {
           driveCount={drives.length}
           onChange={fetchMaxRippers}
         />
-        <RippingToggle
-          rippingEnabled={rippingEnabled}
-          saving={savingRippingEnabled}
-          onToggle={toggleRippingEnabled}
-        />
-        <PauseRippingButton
-          rippingEnabled={rippingEnabled}
-          rippingDraining={rippingDraining}
-          hasRunningRips={hasRunningRips}
-          saving={savingPause}
-          onPause={handlePauseRipping}
-        />
+        <div className="control-bar-group">
+          <RippingToggle
+            rippingEnabled={rippingEnabled}
+            saving={savingRippingEnabled}
+            onToggle={toggleRippingEnabled}
+          />
+          <PauseRippingButton
+            rippingEnabled={rippingEnabled}
+            rippingDraining={rippingDraining}
+            hasRunningRips={hasRunningRips}
+            saving={savingPause}
+            onPause={handlePauseRipping}
+          />
+        </div>
       </div>
 
       <div className="drive-list">
