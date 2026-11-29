@@ -92,6 +92,47 @@ invalidated (output files deleted), fresh encode jobs are queued.
 
 ---
 
+## Drive Status controls
+
+Three buttons sit in the control bar above the drive list.
+
+### Start Ripping / Stop Ripping
+
+A single toggle button labelled **"Start Ripping"** (ripping disabled) or **"Stop Ripping"** (ripping
+enabled). Clicking it writes `ripping_enabled` to the DB and also clears any pending drain
+(`ripping_draining = false`).
+
+### Pause Ripping
+
+A second button in the control bar.
+
+| Condition | Label | Enabled |
+|---|---|---|
+| `ripping_enabled = false` | Pause Ripping | disabled |
+| `ripping_enabled = true`, no rip running | Pause Ripping | disabled |
+| `ripping_enabled = true`, ≥1 rip running | Pause Ripping | **enabled** |
+| `ripping_draining = true` | Stopping… | disabled (amber border) |
+
+**Behaviour when clicked** (enabled state):
+
+1. Sets `ripping_draining = true` in the DB. Button label changes to **"Stopping…"** (disabled,
+   amber border).
+2. The ripper service detects drain mode on its next 3-second poll and logs
+   `"Ripping paused: waiting for N running rip(s)"`. No new rip jobs start.
+3. Running rips continue to completion (clean, dirty, failed, or cancelled — all count).
+4. When the last running rip finishes, the ripper sets `ripping_draining = false` and
+   `ripping_enabled = false` automatically and logs `"Ripping stopped after pause"`.
+5. The button returns to **"Pause Ripping"** greyed out (ripping is now disabled).
+
+**Cancellation**: pressing **Stop Ripping** or **Start Ripping** at any point clears the drain
+flag immediately — Stop Ripping behaves as it always did; Start Ripping re-enables ripping
+without waiting.
+
+**Persistence**: the drain state is stored in the `settings` table so it survives API and ripper
+restarts. The ripper re-checks it on its first poll after a restart.
+
+---
+
 ## Drive card
 
 ### Region badge and read action

@@ -68,6 +68,34 @@ function RippingToggle({ rippingEnabled, saving, onToggle }) {
   );
 }
 
+function PauseRippingButton({ rippingEnabled, rippingDraining, hasRunningRips, saving, onPause }) {
+  if (rippingDraining) {
+    return (
+      <button className="ripping-pause active" disabled>
+        Stopping…
+      </button>
+    );
+  }
+
+  const canPause = rippingEnabled && hasRunningRips;
+  const title = !rippingEnabled
+    ? "Ripping is disabled"
+    : !hasRunningRips
+    ? "No rips currently running"
+    : "Wait for running rips to finish, then stop ripping";
+
+  return (
+    <button
+      className="ripping-pause"
+      onClick={onPause}
+      disabled={!canPause || saving}
+      title={title}
+    >
+      Pause Ripping
+    </button>
+  );
+}
+
 function formatRegionDisplay(region) {
   if (!region) return region;
   const stripped = region.replace(/\s+/g, "");
@@ -594,8 +622,11 @@ export default function DriveStatus() {
   const [drives, setDrives] = useState(null);
   const [maxRippers, setMaxRippers] = useState(null);
   const [rippingEnabled, setRippingEnabled] = useState(false);
+  const [rippingDraining, setRippingDraining] = useState(false);
   const [savingRippingEnabled, setSavingRippingEnabled] = useState(false);
+  const [savingPause, setSavingPause] = useState(false);
   const [error, setError] = useState(null);
+
   const fetchDrives = useCallback(() => {
     api.drives()
       .then(setDrives)
@@ -614,26 +645,53 @@ export default function DriveStatus() {
       .catch((e) => setError(e.message));
   }, []);
 
+  const fetchRippingDraining = useCallback(() => {
+    api.getRippingDraining()
+      .then((data) => setRippingDraining(data.ripping_draining))
+      .catch((e) => setError(e.message));
+  }, []);
+
   async function toggleRippingEnabled() {
     setSavingRippingEnabled(true);
     try {
       const data = await api.setRippingEnabled(!rippingEnabled);
       setRippingEnabled(data.ripping_enabled);
+      // Both Start and Stop Ripping cancel any pending drain immediately.
+      setRippingDraining(false);
     } finally {
       setSavingRippingEnabled(false);
     }
   }
 
+  async function handlePauseRipping() {
+    setSavingPause(true);
+    try {
+      await api.setRippingDraining(true);
+      setRippingDraining(true);
+    } finally {
+      setSavingPause(false);
+    }
+  }
+
+  const hasRunningRips = drives
+    ? drives.some(
+        (d) => !d.tray_open && d.current_disc &&
+          (d.current_disc.status === "ripping" || d.current_disc.status === "building")
+      )
+    : false;
+
   useEffect(() => {
     fetchDrives();
     fetchMaxRippers();
     fetchRippingEnabled();
+    fetchRippingDraining();
     const interval = setInterval(() => {
       fetchDrives();
       fetchRippingEnabled();
+      fetchRippingDraining();
     }, 1000);
     return () => clearInterval(interval);
-  }, [fetchDrives, fetchMaxRippers, fetchRippingEnabled]);
+  }, [fetchDrives, fetchMaxRippers, fetchRippingEnabled, fetchRippingDraining]);
 
   if (error) {
     return <div className="panel"><h2>Drive Status</h2><div className="empty-state">Error loading drives: {error}</div></div>;
@@ -667,6 +725,13 @@ export default function DriveStatus() {
           rippingEnabled={rippingEnabled}
           saving={savingRippingEnabled}
           onToggle={toggleRippingEnabled}
+        />
+        <PauseRippingButton
+          rippingEnabled={rippingEnabled}
+          rippingDraining={rippingDraining}
+          hasRunningRips={hasRunningRips}
+          saving={savingPause}
+          onPause={handlePauseRipping}
         />
       </div>
 

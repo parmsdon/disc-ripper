@@ -58,6 +58,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ ripping_enabled: enabled }),
     }),
+  getRippingDraining: () => request("/settings/ripping-draining"),
+  setRippingDraining: (draining) =>
+    request("/settings/ripping-draining", {
+      method: "PUT",
+      body: JSON.stringify({ ripping_draining: draining }),
+    }),
   getServiceStatus: () => request("/settings/service-status"),
   getServiceHeartbeat: () => request("/settings/service-heartbeat"),
   setServiceCommand: (command) =>

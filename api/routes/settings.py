@@ -25,6 +25,9 @@ _DEFAULT_FAKE_DIRTY_MODE = False
 _RIPPING_ENABLED_KEY = "ripping_enabled"
 _DEFAULT_RIPPING_ENABLED = False
 
+_RIPPING_DRAINING_KEY = "ripping_draining"
+_DEFAULT_RIPPING_DRAINING = False
+
 _SERVICE_STATUS_KEY = "service_status"
 _DEFAULT_SERVICE_STATUS = "stopped"
 _SERVICE_HEARTBEAT_KEY = "service_heartbeat"
@@ -180,8 +183,51 @@ def set_ripping_enabled():
     else:
         session.add(Setting(key=_RIPPING_ENABLED_KEY, value=value_str))
 
+    # Both Start Ripping and Stop Ripping cancel any pending drain.
+    drain_setting = session.get(Setting, _RIPPING_DRAINING_KEY)
+    if drain_setting:
+        drain_setting.value = "false"
+
     session.commit()
     return jsonify({"ripping_enabled": raw})
+
+
+@settings_bp.route("/ripping-draining", methods=["GET"])
+def get_ripping_draining():
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    setting = session.get(Setting, _RIPPING_DRAINING_KEY)
+    value = (setting.value == "true") if setting else _DEFAULT_RIPPING_DRAINING
+    return jsonify({"ripping_draining": value})
+
+
+@settings_bp.route("/ripping-draining", methods=["PUT"])
+def set_ripping_draining():
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+
+    body = request.get_json(silent=True) or {}
+    raw = body.get("ripping_draining")
+
+    if not isinstance(raw, bool):
+        return jsonify({"error": "ripping_draining must be a boolean"}), 400
+
+    if raw:
+        # Enabling drain requires ripping to be enabled — no point draining if stopped.
+        enabled_setting = session.get(Setting, _RIPPING_ENABLED_KEY)
+        ripping_enabled = (enabled_setting.value == "true") if enabled_setting else False
+        if not ripping_enabled:
+            return jsonify({"error": "Cannot pause: ripping is not enabled"}), 400
+
+    value_str = "true" if raw else "false"
+    setting = session.get(Setting, _RIPPING_DRAINING_KEY)
+    if setting:
+        setting.value = value_str
+    else:
+        session.add(Setting(key=_RIPPING_DRAINING_KEY, value=value_str))
+
+    session.commit()
+    return jsonify({"ripping_draining": raw})
 
 
 @settings_bp.route("/service-status", methods=["GET"])

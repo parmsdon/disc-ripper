@@ -657,7 +657,8 @@ button:disabled {
 .theme-toggle,
 .fake-rip-toggle,
 .fake-dirty-toggle,
-.ripping-toggle {
+.ripping-toggle,
+.ripping-pause {
   background: transparent;
   border: 1px solid var(--panel-border);
   color: var(--text-dim);
@@ -670,7 +671,8 @@ button:disabled {
 .theme-toggle:hover,
 .fake-rip-toggle:hover,
 .fake-dirty-toggle:hover,
-.ripping-toggle:hover {
+.ripping-toggle:hover,
+.ripping-pause:hover {
   color: var(--text);
   border-color: var(--accent);
 }
@@ -685,6 +687,12 @@ button:disabled {
   color: var(--good);
   border-color: var(--good);
   background: rgba(76, 175, 109, 0.12);
+}
+
+.ripping-pause.active {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: rgba(255, 183, 77, 0.12);
 }
 
 /* Global control bar (Max Rippers + Start/Stop Ripping) - deliberately

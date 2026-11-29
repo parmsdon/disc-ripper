@@ -49,6 +49,11 @@ _FAKE_RIP_MODE_KEY = "fake_rip_mode"
 _FAKE_DIRTY_MODE_KEY = "fake_dirty_mode"
 _RIPPING_ENABLED_KEY = "ripping_enabled"
 _DEFAULT_RIPPING_ENABLED = False
+_RIPPING_DRAINING_KEY = "ripping_draining"
+
+# Tracks whether we have already logged "Ripping paused: waiting for N rips"
+# for the current drain session, to avoid flooding the log on every 3-second poll.
+_drain_logged = False
 
 # fake_dirty_mode only ever injects a simulated read error on this one
 # drive, so testing dirty-rip detection doesn't make every fake rip dirty.
@@ -138,6 +143,7 @@ def _check_cd_fingerprint_match(rip_job_id: int, device_path: str, disc_id: int,
 
 
 def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
+    global _drain_logged
     now = naive_utcnow()
 
     ripping_enabled = _get_ripping_enabled(session)
@@ -154,6 +160,7 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
             fake_dirty_mode = False
 
     if not ripping_enabled:
+        _drain_logged = False  # reset so the next drain session logs fresh
         # Prevent new jobs from starting.
         # Only roll back "running" DB rows that have no live thread in this
         # process.  A job whose thread is still alive is genuinely ripping and
@@ -171,6 +178,21 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
         for rip_job in stale:
             rollback_job(session, rip_job, cfg)
         return  # defense in depth - don't start anything while stopped
+
+    # Drain mode: a "Pause Ripping" request was made.  Let running jobs finish,
+    # then automatically disable ripping.  No new jobs start while draining.
+    ripping_draining = _get_ripping_draining(session)
+    if ripping_draining:
+        running_count = _count_running(session)
+        if not _drain_logged:
+            logger.info("Ripping paused: waiting for %d running rip(s)", running_count)
+            _drain_logged = True
+        if running_count == 0:
+            _finish_drain(session)
+            _drain_logged = False
+        return  # never start new jobs while draining
+
+    _drain_logged = False  # reset when not draining (drain was cleared externally)
 
     active_count = _count_running(session)
     if active_count > max_rippers:
@@ -281,6 +303,23 @@ def _get_fake_dirty_mode(session) -> bool:
 def _get_ripping_enabled(session) -> bool:
     setting = session.get(Setting, _RIPPING_ENABLED_KEY)
     return setting.value == "true" if setting else _DEFAULT_RIPPING_ENABLED
+
+
+def _get_ripping_draining(session) -> bool:
+    setting = session.get(Setting, _RIPPING_DRAINING_KEY)
+    return setting.value == "true" if setting else False
+
+
+def _finish_drain(session) -> None:
+    """Auto-disable ripping after the last running job finishes during drain mode."""
+    for key in (_RIPPING_DRAINING_KEY, _RIPPING_ENABLED_KEY):
+        setting = session.get(Setting, key)
+        if setting:
+            setting.value = "false"
+        else:
+            session.add(Setting(key=key, value="false"))
+    session.commit()
+    logger.info("Ripping stopped after pause")
 
 
 def _mark_disc_protected(
