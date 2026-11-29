@@ -9,6 +9,16 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
     exit 0
 fi
 
+echo "Applying database migrations..."
+cd /projects/ripperdev
+source venv/bin/activate
+if ! DISCRIPPER_ENV=dev alembic upgrade head; then
+    echo ""
+    echo "ERROR: 'alembic upgrade head' failed — fix the migration before starting services."
+    exit 1
+fi
+echo "Migrations up to date."
+echo ""
 echo "Starting Disc Ripper (app/db)..."
 
 tmux new-session -d -s "$SESSION" -n "claude"

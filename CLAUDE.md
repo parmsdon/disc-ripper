@@ -4,6 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Always commit and push at the end of every task, and report the commit hash. A change is not done until it is on origin/main.
 
+After adding a migration, apply it on dev (`alembic upgrade head`) before testing, and say so in your report.
+
 ## Commands
 
 ### Flask API
