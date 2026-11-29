@@ -90,6 +90,8 @@ def generate_library(
         "errors": 0, "duration_seconds": 0.0, "total_discs": 0,
     }
     skipped: list[dict] = []
+    # Paths that would be created (relative to library_root); built only in dry_run mode.
+    would_create: set[Path] = set()
 
     engine = create_engine(db_url)
     Session = sessionmaker(bind=engine)
@@ -155,6 +157,32 @@ def generate_library(
 
             if all_dvd_pids.issubset(done_pids):
                 dvd_disc_ids.append(disc.id)
+                if dry_run:
+                    catalog = s.get(Catalog, disc.catalog_id)
+                    if catalog:
+                        year_part = f" ({catalog.year})" if catalog.year else ""
+                        dr = dup_roles.get(catalog.id)
+                        link_name = _sanitize(
+                            f"{catalog.title}{year_part} [{dr.link_suffix}]"
+                            if dr and dr.link_suffix
+                            else f"{catalog.title}{year_part}"
+                        )
+                        raw_dir = store_root / "dvd_store" / "raw" / str(disc.id)
+                        if raw_dir.exists() and any(raw_dir.glob("*.iso")):
+                            would_create.add(Path("dvd/iso") / f"{link_name}.iso")
+                            stats["dvd_iso"] += 1
+                        for prof_name, section in [("DVD Plex", "plex"), ("DVD iPhone", "iphone")]:
+                            prof = dvd_profs.get(prof_name)
+                            if prof:
+                                job = next(
+                                    (j for j in encode_jobs
+                                     if j.profile_id == prof[0] and j.status == JobStatus.done),
+                                    None,
+                                )
+                                if job and job.output_path:
+                                    ext = Path(job.output_path).suffix or ".mp4"
+                                    would_create.add(Path("dvd") / section / f"{link_name}{ext}")
+                                    stats[f"dvd_{section}"] += 1
             elif dry_run:
                 pending_map = {
                     j.profile_id: j.status for j in encode_jobs
@@ -207,6 +235,40 @@ def generate_library(
 
             if all((t.id, pid) in done_combos for t in trackable for pid in all_cd_pids):
                 cd_disc_ids.append(disc.id)
+                if dry_run:
+                    artist_raw = disc.album_artist or ""
+                    artist_folder = _sanitize(
+                        "Various" if "various" in artist_raw.lower()
+                        else (artist_raw or "Unknown Artist")
+                    )
+                    album_folder = _sanitize(disc.album_title)
+                    is_various = artist_folder == "Various"
+                    for track in trackable:
+                        track_stem = f"track{track.track_number:02d}"
+                        prefix = f"{track.track_number:02d}"
+                        track_name = (
+                            f"{prefix} - {_sanitize(track.title or 'Unknown')} [{_sanitize(track.artist or '')}]"
+                            if is_various
+                            else f"{prefix} - {_sanitize(track.title or 'Unknown')}"
+                        )
+                        if flac_prof:
+                            if (store_root / flac_prof[1] / str(disc.id) / f"{track_stem}.flac").exists():
+                                would_create.add(
+                                    Path("cd/flac") / artist_folder / album_folder / f"{track_name}.flac"
+                                )
+                                stats["cd_flac"] += 1
+                        if mp3_prof:
+                            if (store_root / mp3_prof[1] / str(disc.id) / f"{track_stem}.mp3").exists():
+                                would_create.add(
+                                    Path("cd/mp3") / artist_folder / album_folder / f"{track_name}.mp3"
+                                )
+                                stats["cd_mp3"] += 1
+                    # cover.jpg — only if already cached (don't download in dry_run)
+                    if (covers_dir / f"{disc.id}.jpg").exists():
+                        for section in ("flac", "mp3"):
+                            would_create.add(
+                                Path("cd") / section / artist_folder / album_folder / "cover.jpg"
+                            )
             elif dry_run:
                 pending_map = {
                     j.profile_id: j.status for j in encode_jobs
@@ -231,6 +293,43 @@ def generate_library(
     total_discs = len(dvd_disc_ids) + len(cd_disc_ids)
     stats["total_discs"] = total_discs
     if dry_run:
+        # ── Scan existing library tree for stale entries ───────────────────────
+        stale_files: list[str] = []
+        stale_dirs: list[str] = []
+        if library_root.exists():
+            for f in sorted(library_root.rglob("*")):
+                if f.is_file():
+                    rel = f.relative_to(library_root)
+                    if rel not in would_create:
+                        stale_files.append(str(rel))
+            # CD album dirs that would be empty after wipe-rebuild
+            for section in ("flac", "mp3"):
+                sec_dir = library_root / "cd" / section
+                if not sec_dir.exists():
+                    continue
+                for artist_dir in sorted(sec_dir.iterdir()):
+                    if not artist_dir.is_dir():
+                        continue
+                    for album_dir in sorted(artist_dir.iterdir()):
+                        if not album_dir.is_dir():
+                            continue
+                        rel_parts = album_dir.relative_to(library_root).parts
+                        if not any(p.parts[: len(rel_parts)] == rel_parts for p in would_create):
+                            stale_dirs.append(str(album_dir.relative_to(library_root)))
+
+        def _stale_count(prefix_parts: tuple) -> int:
+            return sum(
+                1 for p in stale_files
+                if Path(p).parts[: len(prefix_parts)] == prefix_parts
+            )
+
+        stats["stale_dvd_iso"] = _stale_count(("dvd", "iso"))
+        stats["stale_dvd_plex"] = _stale_count(("dvd", "plex"))
+        stats["stale_dvd_iphone"] = _stale_count(("dvd", "iphone"))
+        stats["stale_cd_flac"] = _stale_count(("cd", "flac"))
+        stats["stale_cd_mp3"] = _stale_count(("cd", "mp3"))
+        stats["stale_files"] = stale_files
+        stats["stale_dirs"] = stale_dirs
         stats["skipped"] = skipped
         stats["duration_seconds"] = round(time.monotonic() - t_start, 2)
         return stats

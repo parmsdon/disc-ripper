@@ -64,12 +64,37 @@ def main() -> None:
 
     if args.dry_run:
         print()
-        print("Would link (ready now):")
-        print(f"  DVD ISO:    {stats['dvd_iso']} discs")
-        print(f"  DVD Plex:   {stats['dvd_plex']} discs")
-        print(f"  DVD iPhone: {stats['dvd_iphone']} discs")
-        print(f"  CD FLAC:    {stats['cd_flac']} tracks")
-        print(f"  CD MP3:     {stats['cd_mp3']} tracks")
+        print("Would ADD (new library):")
+        print(f"  DVD ISO:    {stats['dvd_iso']:4d} discs")
+        print(f"  DVD Plex:   {stats['dvd_plex']:4d} discs")
+        print(f"  DVD iPhone: {stats['dvd_iphone']:4d} discs")
+        print(f"  CD FLAC:    {stats['cd_flac']:4d} tracks")
+        print(f"  CD MP3:     {stats['cd_mp3']:4d} tracks")
+
+        stale_files = stats.get("stale_files", [])
+        stale_dirs = stats.get("stale_dirs", [])
+        total_stale = len(stale_files)
+        print()
+        if total_stale or stale_dirs:
+            print("Would REMOVE (stale since last run):")
+            print(f"  DVD ISO:       {stats.get('stale_dvd_iso', 0):4d} file(s)")
+            print(f"  DVD Plex:      {stats.get('stale_dvd_plex', 0):4d} file(s)")
+            print(f"  DVD iPhone:    {stats.get('stale_dvd_iphone', 0):4d} file(s)")
+            print(f"  CD FLAC:       {stats.get('stale_cd_flac', 0):4d} file(s)")
+            print(f"  CD MP3:        {stats.get('stale_cd_mp3', 0):4d} file(s)")
+            print(f"  Empty dirs:    {len(stale_dirs):4d}")
+            if stale_files:
+                print()
+                print("  Stale files (removed by wipe):")
+                for p in stale_files:
+                    print(f"    {p}")
+            if stale_dirs:
+                print()
+                print("  Empty dirs (would not be recreated):")
+                for d in stale_dirs:
+                    print(f"    {d}")
+        else:
+            print("Would REMOVE: nothing — library is already up to date.")
 
         skipped = stats.get("skipped", [])
         if skipped:
@@ -84,7 +109,7 @@ def main() -> None:
 
         total = stats["total_discs"]
         print()
-        print(f"Total discs ready: {total}  |  Scan time: {stats['duration_seconds']}s")
+        print(f"Ready: {total} disc(s)  |  Stale: {total_stale} file(s)  |  Scan time: {stats['duration_seconds']}s")
 
     else:
         print()
