@@ -606,7 +606,12 @@ def run(cfg: dict) -> None:
                     # Detect tray-open transition and cancel any active rip job
                     # so it doesn't run against a disc that's no longer present.
                     tray_was_open = tray_open_by_device.get(device_path, False)
-                    if tray_open and not tray_was_open and drive_id is not None:
+                    # Require both states to be definitive (True/False, never
+                    # None/"unknown").  `not None` is truthy, so the old check
+                    # would fire whenever a failed ioctl (→ None stored) was
+                    # followed by a "tray_open" reading, triggering a spurious
+                    # rollback of an actively-ripping job.
+                    if tray_open is True and tray_was_open is False and drive_id is not None:
                         active_rip_job = session.scalars(
                             select(RipJob)
                             .where(
@@ -630,7 +635,7 @@ def run(cfg: dict) -> None:
                                     "Tray opened on %s while job was queued — pausing until disc reseated",
                                     label,
                                 )
-                    if not tray_open and tray_was_open and not media_present and drive_id is not None:
+                    if tray_open is False and tray_was_open is True and not media_present and drive_id is not None:
                         session.execute(
                             update(Disc)
                             .where(Disc.drive_id == drive_id)
@@ -639,7 +644,10 @@ def run(cfg: dict) -> None:
                         session.commit()
                         logger.info("Drive %s tray closed empty - cleared stale disc association", label)
 
-                    tray_open_by_device[device_path] = tray_open
+                    # Only update on a definitive reading; keep the last known
+                    # state when the ioctl returns "unknown"/"no_info" (None).
+                    if tray_open is not None:
+                        tray_open_by_device[device_path] = tray_open
 
                     # Persist current media presence and tray state so the
                     # API/UI (which has no direct hardware access) can

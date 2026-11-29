@@ -22,6 +22,10 @@ _rolled_back = set()  # rip_job_id's deliberately killed by job_rollback.py
 def register(rip_job_id, thread) -> None:
     with _lock:
         _active[rip_job_id] = {"thread": thread, "process": None}
+        # Clear any stale rollback marker from a previous run of this job.
+        # Without this, a job that was rolled back and re-queued picks up the
+        # old marker and immediately skips its own subprocess launch.
+        _rolled_back.discard(rip_job_id)
 
 
 def set_process(rip_job_id, process) -> None:
