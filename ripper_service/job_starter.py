@@ -28,7 +28,7 @@ from common.encode_queue import create_encode_jobs
 from common.models import CDTrack, Disc, DiscStatus, DiscType, JobStatus, RipJob, RipQuality, Setting, naive_utcnow
 from ripper_service import active_jobs
 from ripper_service.cd_toc import read_table_of_contents
-from ripper_service.job_rollback import rollback_excess_jobs, rollback_job
+from ripper_service.job_rollback import cancel_all_running_jobs, rollback_excess_jobs, rollback_job
 from ripper_service.log_writer import write_log_event
 from ripper_service.region_patcher import patch_region_if_needed
 from ripper_service.disc_id import compute_dvd_id
@@ -50,6 +50,7 @@ _FAKE_DIRTY_MODE_KEY = "fake_dirty_mode"
 _RIPPING_ENABLED_KEY = "ripping_enabled"
 _DEFAULT_RIPPING_ENABLED = False
 _RIPPING_DRAINING_KEY = "ripping_draining"
+_STOP_RIPPING_COMMAND_KEY = "stop_ripping_command"
 
 # Tracks whether we have already logged "Ripping paused: waiting for N rips"
 # for the current drain session, to avoid flooding the log on every 3-second poll.
@@ -161,23 +162,27 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
 
     if not ripping_enabled:
         _drain_logged = False  # reset so the next drain session logs fresh
-        # Prevent new jobs from starting.
-        # Only roll back "running" DB rows that have no live thread in this
-        # process.  A job whose thread is still alive is genuinely ripping and
-        # must not be interrupted just because ripping_enabled changed from an
-        # external event (e.g. API or encoder restart that briefly reset a DB
-        # setting).  The startup path in main.py handles the case where the
-        # ripper itself was restarted: active_jobs is empty then, so every
-        # "running" row is stale and gets rolled back there.
-        stale = [
-            j for j in session.scalars(
-                select(RipJob).where(RipJob.status == JobStatus.running)
-            ).all()
-            if not active_jobs.is_alive(j.id)
-        ]
-        for rip_job in stale:
-            rollback_job(session, rip_job, cfg)
-        return  # defense in depth - don't start anything while stopped
+
+        if _get_stop_ripping_command(session):
+            # Explicit user Stop Ripping: cancel every running job immediately,
+            # including ones with a live thread.
+            cancel_all_running_jobs(session, cfg)
+            _clear_stop_ripping_command(session)
+        else:
+            # Passive case (ripper startup wrote ripping_enabled=false, or
+            # similar background event): only roll back jobs that have no live
+            # thread — a live thread is genuinely ripping and must not be
+            # interrupted by an incidental ripping_enabled=false.
+            stale = [
+                j for j in session.scalars(
+                    select(RipJob).where(RipJob.status == JobStatus.running)
+                ).all()
+                if not active_jobs.is_alive(j.id)
+            ]
+            for rip_job in stale:
+                rollback_job(session, rip_job, cfg)
+
+        return  # never start new jobs while stopped
 
     # Drain mode: a "Pause Ripping" request was made.  Let running jobs finish,
     # then automatically disable ripping.  No new jobs start while draining.
@@ -308,6 +313,18 @@ def _get_ripping_enabled(session) -> bool:
 def _get_ripping_draining(session) -> bool:
     setting = session.get(Setting, _RIPPING_DRAINING_KEY)
     return setting.value == "true" if setting else False
+
+
+def _get_stop_ripping_command(session) -> bool:
+    setting = session.get(Setting, _STOP_RIPPING_COMMAND_KEY)
+    return setting.value == "true" if setting else False
+
+
+def _clear_stop_ripping_command(session) -> None:
+    setting = session.get(Setting, _STOP_RIPPING_COMMAND_KEY)
+    if setting:
+        setting.value = "false"
+        session.commit()
 
 
 def _finish_drain(session) -> None:

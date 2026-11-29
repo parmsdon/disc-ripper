@@ -102,6 +102,15 @@ A single toggle button labelled **"Start Ripping"** (ripping disabled) or **"Sto
 enabled). Clicking it writes `ripping_enabled` to the DB and also clears any pending drain
 (`ripping_draining = false`).
 
+**Stop Ripping cancels all running rips immediately.** The API also sets
+`stop_ripping_command = true`. The ripper, on its next 3-second poll, kills every running rip
+tool process (dvdbackup, cdparanoia, makemkvcon) via SIGTERM/SIGKILL and sets each job to
+`cancelled`. The disc follows the keep-best-result rule: if a usable ISO or WAV already exists
+it stays `ripped`; otherwise it becomes `cancelled`. No new rip jobs start after Stop Ripping.
+
+**Start Ripping** clears the `stop_ripping_command` flag (in case a previous Stop was never
+consumed by the ripper) and re-enables ripping.
+
 ### Pause Ripping
 
 A second button in the control bar.
@@ -144,7 +153,10 @@ whether a disc is inserted. When the drive region has not yet been read it shows
 shows **`REGION: ALL`**.
 
 A small read-region button appears next to the badge **only when ripping is stopped**
-(`ripping_enabled = false`). It is hidden while ripping is enabled.
+(`ripping_enabled = false`) **and no rip is currently in progress on that drive**
+(`disc.status` is not `ripping` or `building`). It is hidden while ripping is enabled, and
+also hidden on any drive that still shows a rip in progress (e.g. in the brief window between
+the user pressing Stop Ripping and the ripper killing the job).
 
 - Label is **"Read region"** when the drive region is unknown, **"Re-read region"** when
   a region is already known.

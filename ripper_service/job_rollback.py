@@ -29,6 +29,53 @@ def rollback_job(session, rip_job: RipJob, cfg: dict) -> None:
     _rollback_one_job(session, rip_job, cfg)
 
 
+def cancel_all_running_jobs(session, cfg: dict) -> None:
+    """Cancel every currently-running rip job immediately.
+
+    Called when the user explicitly presses Stop Ripping.  Unlike
+    rollback_excess_jobs (which re-queues if the disc is still present),
+    this always sets jobs to cancelled — the user chose to stop.
+    """
+    running_jobs = session.scalars(
+        select(RipJob).where(RipJob.status == JobStatus.running)
+    ).all()
+
+    for rip_job in running_jobs:
+        _cancel_one_job(session, rip_job, cfg)
+
+
+def _cancel_one_job(session, rip_job: RipJob, cfg: dict) -> None:
+    disc = rip_job.disc
+    drive = rip_job.drive
+    label = (drive.label or drive.device_path) if drive else "unknown drive"
+
+    active_jobs.mark_rolled_back(rip_job.id)
+    _terminate_process(rip_job.id, label)
+
+    if disc is not None:
+        scratch_dir = str(Path(cfg["storage"]["scratch_dir"]) / str(disc.id))
+        _cleanup_scratch_dir(scratch_dir)
+
+    rip_job.started_at = None
+    rip_job.scheduled_start = None
+    rip_job.progress_percent = None
+    rip_job.progress_stage = None
+    rip_job.status = JobStatus.cancelled
+    rip_job.outcome = "cancelled"
+    rip_job.error_message = "Stopped by user"
+
+    if disc is not None:
+        has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
+        disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
+        disc.error_message = None
+
+    session.commit()
+    logger.info(
+        "Cancelled rip job %s (disc %s) on %s — Stop Ripping",
+        rip_job.id, disc.id if disc else None, label,
+    )
+
+
 def rollback_excess_jobs(session, target_active_count: int, cfg: dict) -> None:
     """
     Kill and reset running RipJobs down to target_active_count, newest

@@ -553,7 +553,7 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
         </span>
         {drive.pending_action === "read_region" ? (
           <span className="pending-action-label">Reading…</span>
-        ) : !rippingEnabled && (
+        ) : !rippingEnabled && !(disc && (disc.status === "ripping" || disc.status === "building")) && (
           <button
             className="region-read-btn"
             onClick={async () => {

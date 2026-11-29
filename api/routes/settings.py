@@ -28,6 +28,8 @@ _DEFAULT_RIPPING_ENABLED = False
 _RIPPING_DRAINING_KEY = "ripping_draining"
 _DEFAULT_RIPPING_DRAINING = False
 
+_STOP_RIPPING_COMMAND_KEY = "stop_ripping_command"
+
 _SERVICE_STATUS_KEY = "service_status"
 _DEFAULT_SERVICE_STATUS = "stopped"
 _SERVICE_HEARTBEAT_KEY = "service_heartbeat"
@@ -187,6 +189,15 @@ def set_ripping_enabled():
     drain_setting = session.get(Setting, _RIPPING_DRAINING_KEY)
     if drain_setting:
         drain_setting.value = "false"
+
+    # Stop Ripping issues an explicit cancel command so the ripper kills all
+    # running jobs immediately (not just stale ones).  Start Ripping clears
+    # any stale command left over from a previous stop.
+    stop_cmd_setting = session.get(Setting, _STOP_RIPPING_COMMAND_KEY)
+    if stop_cmd_setting:
+        stop_cmd_setting.value = "true" if not raw else "false"
+    elif not raw:
+        session.add(Setting(key=_STOP_RIPPING_COMMAND_KEY, value="true"))
 
     session.commit()
     return jsonify({"ripping_enabled": raw})
