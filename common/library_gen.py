@@ -170,7 +170,6 @@ def generate_library(
                         raw_dir = store_root / "dvd_store" / "raw" / str(disc.id)
                         if raw_dir.exists() and any(raw_dir.glob("*.iso")):
                             would_create.add(Path("dvd/iso") / f"{link_name}.iso")
-                            stats["dvd_iso"] += 1
                         for prof_name, section in [("DVD Plex", "plex"), ("DVD iPhone", "iphone")]:
                             prof = dvd_profs.get(prof_name)
                             if prof:
@@ -182,7 +181,6 @@ def generate_library(
                                 if job and job.output_path:
                                     ext = Path(job.output_path).suffix or ".mp4"
                                     would_create.add(Path("dvd") / section / f"{link_name}{ext}")
-                                    stats[f"dvd_{section}"] += 1
             elif dry_run:
                 pending_map = {
                     j.profile_id: j.status for j in encode_jobs
@@ -208,6 +206,7 @@ def generate_library(
 
         # ── CD disc selection ──────────────────────────────────────────────────
         cd_disc_ids: list[int] = []
+        cd_total_tracks = 0
         for disc in s.scalars(
             select(Disc).where(
                 Disc.type == DiscType.cd,
@@ -235,6 +234,7 @@ def generate_library(
 
             if all((t.id, pid) in done_combos for t in trackable for pid in all_cd_pids):
                 cd_disc_ids.append(disc.id)
+                cd_total_tracks += len(trackable)
                 if dry_run:
                     artist_raw = disc.album_artist or ""
                     artist_folder = _sanitize(
@@ -256,13 +256,11 @@ def generate_library(
                                 would_create.add(
                                     Path("cd/flac") / artist_folder / album_folder / f"{track_name}.flac"
                                 )
-                                stats["cd_flac"] += 1
                         if mp3_prof:
                             if (store_root / mp3_prof[1] / str(disc.id) / f"{track_stem}.mp3").exists():
                                 would_create.add(
                                     Path("cd/mp3") / artist_folder / album_folder / f"{track_name}.mp3"
                                 )
-                                stats["cd_mp3"] += 1
                     # cover.jpg — only if already cached (don't download in dry_run)
                     if (covers_dir / f"{disc.id}.jpg").exists():
                         for section in ("flac", "mp3"):
@@ -293,6 +291,12 @@ def generate_library(
     total_discs = len(dvd_disc_ids) + len(cd_disc_ids)
     stats["total_discs"] = total_discs
     if dry_run:
+        # Section counts: DB-only totals, independent of filesystem/NFS access
+        stats["dvd_iso"] = len(dvd_disc_ids)
+        stats["dvd_plex"] = len(dvd_disc_ids) if plex_prof else 0
+        stats["dvd_iphone"] = len(dvd_disc_ids) if iphone_prof else 0
+        stats["cd_flac"] = cd_total_tracks if flac_prof else 0
+        stats["cd_mp3"] = cd_total_tracks if mp3_prof else 0
         # ── Scan existing library tree for stale entries ───────────────────────
         stale_files: list[str] = []
         stale_dirs: list[str] = []
