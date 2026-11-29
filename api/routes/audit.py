@@ -2,6 +2,7 @@
 Audit API — DB/filesystem consistency checks.
 """
 
+import logging
 import shutil
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from common.models import (
 )
 
 audit_bp = Blueprint("audit", __name__)
+log = logging.getLogger(__name__)
 
 
 def _disc_title(disc):
@@ -130,6 +132,50 @@ def cleanup_orphaned_wav_dirs():
     return jsonify({"deleted": deleted, "errors": errors})
 
 
+@audit_bp.route("/cleanup-orphaned-iso-dirs", methods=["POST"])
+def cleanup_orphaned_iso_dirs():
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    store_root = Path(cfg["storage"]["datastore_root"])
+    dvd_raw = store_root / "dvd_store" / "raw"
+
+    all_dvd_ids = set(
+        session.scalars(select(Disc.id).where(Disc.type == DiscType.dvd)).all()
+    )
+
+    removed_empty = 0
+    removed_nonempty = 0
+    errors = 0
+
+    if dvd_raw.exists():
+        for entry in sorted(dvd_raw.iterdir()):
+            if entry.is_dir() and entry.name.isdigit():
+                if int(entry.name) not in all_dvd_ids:
+                    all_files = [f for f in entry.rglob("*") if f.is_file()]
+                    is_empty = len(all_files) == 0
+                    try:
+                        shutil.rmtree(entry)
+                        if is_empty:
+                            removed_empty += 1
+                            log.info("Removed empty orphaned ISO dir: %s", entry)
+                        else:
+                            removed_nonempty += 1
+                            log.info(
+                                "Removed non-empty orphaned ISO dir: %s (%d file(s))",
+                                entry, len(all_files),
+                            )
+                    except Exception as exc:
+                        errors += 1
+                        log.error("Failed to remove orphaned ISO dir %s: %s", entry, exc)
+
+    return jsonify({
+        "removed_empty": removed_empty,
+        "removed_nonempty": removed_nonempty,
+        "errors": errors,
+    })
+
+
 @audit_bp.route("/", methods=["GET"])
 def run_audit():
     Session = current_app.config["DB_SESSION"]
@@ -229,10 +275,15 @@ def run_audit():
             if entry.is_dir() and entry.name.isdigit():
                 if int(entry.name) not in all_dvd_ids:
                     files = sorted(f.name for f in entry.iterdir() if f.is_file())
+                    size_bytes = sum(
+                        f.stat().st_size for f in entry.rglob("*") if f.is_file()
+                    )
                     orphaned_iso_dirs.append({
                         "dir_name": entry.name,
                         "path": str(entry.relative_to(store_root)),
                         "files": files,
+                        "file_count": len(files),
+                        "size_mb": round(size_bytes / 1_048_576, 1),
                     })
 
     # ── DVD: terminal status with null raw_path ──────────────────────────────

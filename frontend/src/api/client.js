@@ -121,6 +121,7 @@ export const api = {
   fixStaleDvdDriveAssociations: () => request("/audit/fix-stale-dvd-drive-associations", { method: "POST" }),
   fixStaleCdDriveAssociations: () => request("/audit/fix-stale-cd-drive-associations", { method: "POST" }),
   cleanupOrphanedWavDirs: () => request("/audit/cleanup-orphaned-wav-dirs", { method: "POST" }),
+  removeOrphanedIsoDirs: () => request("/audit/cleanup-orphaned-iso-dirs", { method: "POST" }),
 
   // Import
   getImportPreview: () => request("/import/preview"),

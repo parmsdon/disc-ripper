@@ -110,6 +110,8 @@ export default function Audit() {
   const fixDvdAssoc  = useAction(api.fixStaleDvdDriveAssociations);
   const fixCdAssoc   = useAction(api.fixStaleCdDriveAssociations);
   const cleanWavDirs = useAction(api.cleanupOrphanedWavDirs);
+  const cleanIsoDirs = useAction(api.removeOrphanedIsoDirs);
+  const [isoCleanConfirm, setIsoCleanConfirm] = useState(false);
 
   function computeOpen(d) {
     const keys = new Set();
@@ -159,6 +161,19 @@ export default function Audit() {
   async function handleFixDvdAssoc()  { await fixDvdAssoc.run();  runAudit(); }
   async function handleFixCdAssoc()   { await fixCdAssoc.run();   runAudit(); }
   async function handleCleanWavDirs() { await cleanWavDirs.run(); runAudit(); }
+
+  async function handleCleanIsoClick() {
+    const hasNonEmpty = (dvd?.orphaned_iso_dirs ?? []).some((d) => d.file_count > 0);
+    if (hasNonEmpty) { setIsoCleanConfirm(true); return; }
+    await cleanIsoDirs.run();
+    runAudit();
+  }
+
+  async function handleCleanIsoConfirm() {
+    setIsoCleanConfirm(false);
+    await cleanIsoDirs.run();
+    runAudit();
+  }
 
   async function handleArtworkReidentify(discId) {
     setArtworkReidentifyLoadingId(discId);
@@ -234,7 +249,12 @@ export default function Audit() {
             ])} />
         </CheckRow>
 
-        <CheckRow groupLabel="" name="Legacy volume-label fingerprints (run backfill)"
+        <CheckRow groupLabel="" name={
+          <>
+            Legacy volume-label fingerprints{" "}
+            <span className="audit-info-icon" title="These discs have no ISO to compute an ifo: fingerprint from. Delete and re-rip them to get a content-based fingerprint.">ⓘ</span>
+          </>
+        }
           count={dvd?.legacy_fingerprints?.length}
           open={o("dvd-legacy-fps")} onToggle={tog("dvd-legacy-fps")}
           issueLabel="disc">
@@ -269,7 +289,43 @@ export default function Audit() {
 
         <CheckRow groupLabel="" name="Orphaned raw directories"
           count={dvd?.orphaned_iso_dirs?.length}
-          open={o("dvd-orphaned-iso")} onToggle={tog("dvd-orphaned-iso")}>
+          open={o("dvd-orphaned-iso")} onToggle={tog("dvd-orphaned-iso")}
+          action={
+            <>
+              <ActionRow loading={cleanIsoDirs.loading} loadingLabel="Removing…"
+                onClick={handleCleanIsoClick} label="Remove Orphaned Directories"
+                result={isoCleanConfirm ? null : cleanIsoDirs.result}
+                formatResult={(r) => {
+                  const n = r.removed_empty + r.removed_nonempty;
+                  return `Removed ${n} director${n !== 1 ? "ies" : "y"}${r.errors > 0 ? `, ${r.errors} error(s)` : ""}`;
+                }} />
+              {isoCleanConfirm && (
+                <div className="audit-confirm-block">
+                  <div className="audit-confirm-warning">
+                    The following directories contain files and will be permanently deleted:
+                    <ul className="audit-confirm-list">
+                      {(dvd?.orphaned_iso_dirs ?? []).filter((d) => d.file_count > 0).map((d) => (
+                        <li key={d.dir_name}>
+                          <code>{d.path}</code>
+                          {" — "}{d.file_count} file{d.file_count !== 1 ? "s" : ""}
+                          {d.size_mb > 0 ? `, ${d.size_mb} MB` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div className="audit-confirm-actions">
+                    <button className="audit-action-btn audit-action-btn--danger"
+                      onClick={handleCleanIsoConfirm} disabled={cleanIsoDirs.loading}>
+                      Confirm Delete
+                    </button>
+                    <button className="audit-action-btn" onClick={() => setIsoCleanConfirm(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          }>
           <IssueTable columns={["Directory", "Path", "Files"]}
             rows={(dvd?.orphaned_iso_dirs ?? []).map((r) => [
               r.dir_name,

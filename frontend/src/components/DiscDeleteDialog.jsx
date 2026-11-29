@@ -100,7 +100,7 @@ export default function DiscDeleteDialog({ discId, onClose, onDeleted }) {
                     {preview.has_cover && <li>cover image</li>}
                     {preview.has_raw_folder && (
                       <li>
-                        raw rip folder{fmt(preview.raw_folder_mb)}
+                        raw rip folder{preview.raw_folder_is_empty ? " (empty)" : fmt(preview.raw_folder_mb)}
                         {preview.legacy_option && moveToLegacy ? " (ISO will be moved to legacy/)" : ""}
                       </li>
                     )}

@@ -621,12 +621,15 @@ def delete_preview(disc_id):
     # Raw folder
     raw_folder_mb = None
     has_raw_folder = False
+    raw_folder_is_empty = False
     if disc.raw_path and datastore_root != Path(""):
         raw_dir = datastore_root / disc.raw_path
         if raw_dir.is_dir():
             has_raw_folder = True
             try:
-                raw_folder_mb = round(_dir_size_bytes(raw_dir) / 1_048_576, 1)
+                size = _dir_size_bytes(raw_dir)
+                raw_folder_mb = round(size / 1_048_576, 1)
+                raw_folder_is_empty = (size == 0)
             except OSError:
                 raw_folder_mb = None
 
@@ -654,6 +657,7 @@ def delete_preview(disc_id):
         "blocking_encode": blocking_encode,
         "has_raw_folder": has_raw_folder,
         "raw_folder_mb": raw_folder_mb,
+        "raw_folder_is_empty": raw_folder_is_empty,
         "encode_output_count": len(existing_outputs),
         "encode_output_mb": encode_output_mb,
         "has_cover": has_cover,
