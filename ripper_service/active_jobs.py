@@ -53,6 +53,13 @@ def was_rolled_back(rip_job_id) -> bool:
         return rip_job_id in _rolled_back
 
 
+def is_alive(rip_job_id: int) -> bool:
+    """True if a thread is registered for this job and is still running."""
+    with _lock:
+        entry = _active.get(rip_job_id)
+        return entry is not None and entry["thread"].is_alive()
+
+
 def unregister(rip_job_id) -> None:
     with _lock:
         _active.pop(rip_job_id, None)

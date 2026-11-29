@@ -19,6 +19,7 @@ GENERIC_VOLUME_LABELS: frozenset[str] = frozenset({
     "CDROM",
     "DVD_VIDEO", "DVDVOLUME", "VIDEO_TS", "DVDROM", "DVD",
     "VIDEO", "DISC1", "DISC2", "DISC3", "DISC4",
+    "UNDEFINED",
 })
 
 

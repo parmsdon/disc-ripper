@@ -28,7 +28,7 @@ from common.encode_queue import create_encode_jobs
 from common.models import CDTrack, Disc, DiscStatus, DiscType, JobStatus, RipJob, RipQuality, Setting, naive_utcnow
 from ripper_service import active_jobs
 from ripper_service.cd_toc import read_table_of_contents
-from ripper_service.job_rollback import rollback_excess_jobs
+from ripper_service.job_rollback import rollback_excess_jobs, rollback_job
 from ripper_service.log_writer import write_log_event
 from ripper_service.region_patcher import patch_region_if_needed
 from ripper_service.disc_id import compute_dvd_id
@@ -154,9 +154,22 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
             fake_dirty_mode = False
 
     if not ripping_enabled:
-        # ripping_enabled=false means stopped, full stop - kill/roll back
-        # anything already running.
-        rollback_excess_jobs(session, 0, cfg)
+        # Prevent new jobs from starting.
+        # Only roll back "running" DB rows that have no live thread in this
+        # process.  A job whose thread is still alive is genuinely ripping and
+        # must not be interrupted just because ripping_enabled changed from an
+        # external event (e.g. API or encoder restart that briefly reset a DB
+        # setting).  The startup path in main.py handles the case where the
+        # ripper itself was restarted: active_jobs is empty then, so every
+        # "running" row is stale and gets rolled back there.
+        stale = [
+            j for j in session.scalars(
+                select(RipJob).where(RipJob.status == JobStatus.running)
+            ).all()
+            if not active_jobs.is_alive(j.id)
+        ]
+        for rip_job in stale:
+            rollback_job(session, rip_job, cfg)
         return  # defense in depth - don't start anything while stopped
 
     active_count = _count_running(session)
@@ -308,6 +321,31 @@ def _get_disc_id(rip_job_id: int, session_factory) -> int | None:
         session.close()
 
 
+def _set_job_launch_error(rip_job_id: int, error_message: str, session_factory) -> None:
+    """Mark a job error when it failed before any subprocess was launched."""
+    session = session_factory()
+    try:
+        rip_job = session.get(RipJob, rip_job_id)
+        if rip_job is None:
+            return
+        if rip_job.status != JobStatus.running:
+            return  # already handled by another path (e.g. rolled back)
+        rip_job.status = JobStatus.error
+        rip_job.outcome = "failed"
+        rip_job.completed_at = naive_utcnow()
+        rip_job.error_message = error_message
+        disc = rip_job.disc
+        if disc is not None and disc.status == DiscStatus.ripping:
+            disc.status = DiscStatus.error
+            disc.error_message = error_message
+        session.commit()
+        logger.error("Rip job %s failed to launch: %s", rip_job_id, error_message)
+    except Exception:
+        logger.exception("Failed to record launch error for rip job %s", rip_job_id)
+    finally:
+        session.close()
+
+
 def _set_rip_reason(rip_job_id: int, reason: str, session_factory) -> None:
     """Set disc.rip_reason and update progress_stage to signal MakeMKV re-rip in UI."""
     session = session_factory()
@@ -443,10 +481,19 @@ def _fail_job_both(
 
 
 def _run_job(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mode, session_factory, label, cfg, inject_dirty) -> None:
+    try:
+        _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mode, session_factory, label, cfg, inject_dirty)
+    except Exception:
+        logger.exception("Unexpected error in DVD rip job %s — marking as error", rip_job_id)
+        _set_job_launch_error(rip_job_id, "Unexpected error — see service logs", session_factory)
+        active_jobs.unregister(rip_job_id)
+
+
+def _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mode, session_factory, label, cfg, inject_dirty) -> None:
     # Get disc_id upfront so we can compute iso_path before any sub-step.
     disc_id = _get_disc_id(rip_job_id, session_factory)
     if disc_id is None:
-        logger.warning("RipJob %s has no disc — aborting DVD job", rip_job_id)
+        _set_job_launch_error(rip_job_id, "No disc associated with job at launch", session_factory)
         active_jobs.unregister(rip_job_id)
         return
 
@@ -908,6 +955,15 @@ def _disc_still_on_drive(disc_id, expected_drive_id, session_factory) -> bool:
 
 
 def _run_cd_job(rip_job_id, device_path, fake_rip_mode, label, cfg, inject_dirty, session_factory) -> None:
+    try:
+        _run_cd_job_inner(rip_job_id, device_path, fake_rip_mode, label, cfg, inject_dirty, session_factory)
+    except Exception:
+        logger.exception("Unexpected error in CD rip job %s — marking as error", rip_job_id)
+        _set_job_launch_error(rip_job_id, "Unexpected error — see service logs", session_factory)
+        active_jobs.unregister(rip_job_id)
+
+
+def _run_cd_job_inner(rip_job_id, device_path, fake_rip_mode, label, cfg, inject_dirty, session_factory) -> None:
     session = session_factory()
     try:
         rip_job = session.get(RipJob, rip_job_id)
@@ -917,6 +973,12 @@ def _run_cd_job(rip_job_id, device_path, fake_rip_mode, label, cfg, inject_dirty
         disc = rip_job.disc
         if disc is None:
             logger.warning("RipJob %s has no disc - aborting CD job", rip_job_id)
+            rip_job.status = JobStatus.error
+            rip_job.outcome = "failed"
+            rip_job.completed_at = naive_utcnow()
+            rip_job.error_message = "No disc associated with job at launch"
+            session.commit()
+            active_jobs.unregister(rip_job_id)
             return
         disc_id = disc.id
         expected_fp = disc.disc_fingerprint
@@ -936,6 +998,13 @@ def _run_cd_job(rip_job_id, device_path, fake_rip_mode, label, cfg, inject_dirty
         disc = rip_job.disc if rip_job else None
         if disc is None:
             logger.warning("RipJob %s vanished after fingerprint check - aborting CD job", rip_job_id)
+            if rip_job is not None and rip_job.status == JobStatus.running:
+                rip_job.status = JobStatus.error
+                rip_job.outcome = "failed"
+                rip_job.completed_at = naive_utcnow()
+                rip_job.error_message = "Disc row vanished after fingerprint check"
+                session.commit()
+            active_jobs.unregister(rip_job_id)
             return
 
         # Fresh disc: every track has rip_quality=None, so all of them
