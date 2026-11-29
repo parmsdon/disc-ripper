@@ -39,6 +39,16 @@ python3 scripts/seed.py
 # Idempotent — safe to re-run. Seeds encode_profiles and drives from config.
 ```
 
+### Generate library (CLI)
+```bash
+export DISCRIPPER_ENV=prod
+python3 scripts/generate_library.py           # wipe and rebuild library
+python3 scripts/generate_library.py --dry-run # preview: counts + skipped discs, no files written
+```
+The UI's "Generate Library" button is disabled while prerequisites are unmet, but the script
+bypasses that gate intentionally — it already skips discs whose encodes aren't done.
+Re-running always converges: stale links are removed, newly-complete discs are added.
+
 ## Services
 
 Do not start long-running services (API, encoder, Vite, ripper) yourself. Ask the user to restart them via the tmux start script. If you must start one for a quick check, stop it before finishing.
