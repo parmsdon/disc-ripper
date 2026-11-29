@@ -718,6 +718,13 @@ def delete_disc(disc_id):
                 if raw_dir.is_dir():
                     shutil.rmtree(raw_dir, ignore_errors=True)
 
+            # Also remove the conventional raw dir even when raw_path was never
+            # set (failed rip that created dvd_store/raw/<disc_id>/ but exited
+            # before persisting the path).
+            conventional_raw = datastore_root / "dvd_store" / "raw" / str(disc_id)
+            if conventional_raw.is_dir():
+                shutil.rmtree(conventional_raw, ignore_errors=True)
+
             # DVD encode outputs are individual files; remove each and prune
             # empty parent directories.
             for op in encode_output_paths:
