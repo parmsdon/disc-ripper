@@ -12,6 +12,9 @@ The message ID is stored in the settings table (key: discord_status_msg_id)
 so it survives restarts.  If the message is deleted from Discord it is
 automatically recreated on the next update.
 
+The HTTP call runs in a daemon thread so the main poll loop is never
+blocked by Discord latency or timeouts.
+
 Discord failures never affect ripping: all errors are logged as warnings
 and swallowed so the main poll loop always continues.
 """
@@ -19,10 +22,12 @@ and swallowed so the main poll loop always continues.
 import hashlib
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
@@ -32,11 +37,14 @@ logger = logging.getLogger(__name__)
 
 _SETTING_KEY = "discord_status_msg_id"
 _THROTTLE_SECS = 30
-_HTTP_TIMEOUT = 5
+_HTTP_TIMEOUT = 3  # short enough that a stalled request finishes well inside the poll interval
+
+_LONDON_TZ = ZoneInfo("Europe/London")
 
 # Module-level throttle state (process-local, reset on restart — acceptable).
 _last_sent_at: float = 0.0
-_last_body_hash: str = ""  # hash of the message *body* (no timestamp) for change detection
+_last_body_hash: str = ""  # hash of message body (no timestamp) for change detection
+_send_thread: threading.Thread | None = None
 
 
 def _get_webhook_url(cfg: dict) -> str | None:
@@ -104,8 +112,12 @@ def _drive_line(drive: Drive, disc: Disc | None, rip_job: RipJob | None) -> str:
 
 
 def _build_body(session, cfg: dict) -> str:
-    """Build the drives section.  Excludes the timestamp so the hash only
-    changes when actual rip state changes, not every 30 s on the clock."""
+    """Build the drives section.
+
+    The first line is "ripping:<STATE>" — used both for change-detection
+    hashing and by _build_full_message (which runs off the main thread and
+    has no session) to reconstruct the header without an extra DB query.
+    """
     env = cfg.get("environment", "?")
     state = _ripping_state_label(session)
 
@@ -140,12 +152,14 @@ def _build_body(session, cfg: dict) -> str:
     return "\n".join(lines)
 
 
-def _build_full_message(session, cfg: dict, body: str) -> str:
+def _build_full_message(body: str, cfg: dict) -> str:
+    """Format the final Discord message.  No DB access — state is extracted
+    from the first line of *body* (written by _build_body)."""
     env = cfg.get("environment", "?")
-    state = _ripping_state_label(session)
-    now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
+    state_line = body.split("\n", 1)[0]
+    state = state_line.split(":", 1)[1] if ":" in state_line else "?"
+    now_str = datetime.now(_LONDON_TZ).strftime("%H:%M")
     header = f"**Disc Ripper [{env}]** — Ripping: **{state}** — updated {now_str}"
-    # Drop the first line (ripping:STATE) from body; it's only used for hashing.
     drive_lines = "\n".join(body.split("\n")[1:])
     return header + ("\n" + drive_lines if drive_lines else "")
 
@@ -171,38 +185,52 @@ def _do_request(url: str, method: str, payload: dict) -> tuple[int, dict | None]
         return e.code, None
 
 
-def _post_or_patch(session, webhook_url: str, text: str) -> None:
-    msg_id = _get_setting(session, _SETTING_KEY)
-
-    if msg_id:
+def _do_post_or_patch(webhook_url: str, text: str, known_msg_id: str | None) -> str | None:
+    """PATCH the existing message or POST a new one.
+    Returns the new message ID if a fresh message was created, else None."""
+    if known_msg_id:
         status, _ = _do_request(
-            f"{webhook_url}/messages/{msg_id}",
+            f"{webhook_url}/messages/{known_msg_id}",
             "PATCH",
             {"content": text},
         )
         if status in (200, 204):
-            return
+            return None  # success, no new ID to store
         if status == 404:
             logger.info("Discord status message deleted; will recreate")
-            msg_id = None
         else:
             logger.warning("Discord PATCH returned HTTP %d — skipping", status)
-            return
+            return None
 
-    # POST a new message; ?wait=true makes Discord return the message object
-    # including its ID so we can PATCH it in future.
+    # POST a new message; ?wait=true returns the message object so we get its ID.
     status, body = _do_request(
         f"{webhook_url}?wait=true",
         "POST",
         {"content": text},
     )
     if status == 200 and body and body.get("id"):
-        new_id = str(body["id"])
-        _set_setting(session, _SETTING_KEY, new_id)
-        session.commit()
-        logger.info("Discord status message created (id=%s)", new_id)
-    else:
-        logger.warning("Discord POST returned HTTP %d — could not create message", status)
+        return str(body["id"])
+    logger.warning("Discord POST returned HTTP %d — could not create message", status)
+    return None
+
+
+def _send_in_background(
+    session_factory, webhook_url: str, text: str, known_msg_id: str | None
+) -> None:
+    """Runs in a daemon thread.  All network I/O is isolated here so the
+    main poll loop is never blocked."""
+    try:
+        new_msg_id = _do_post_or_patch(webhook_url, text, known_msg_id)
+        if new_msg_id:
+            session = session_factory()
+            try:
+                _set_setting(session, _SETTING_KEY, new_msg_id)
+                session.commit()
+                logger.info("Discord status message created (id=%s)", new_msg_id)
+            finally:
+                session.close()
+    except Exception:
+        logger.warning("Discord send thread error (non-fatal)", exc_info=True)
 
 
 def notify_discord(session_factory, cfg: dict) -> None:
@@ -210,34 +238,46 @@ def notify_discord(session_factory, cfg: dict) -> None:
     Post or edit the Discord status board.
 
     Call once per poll loop iteration.  No-op when discord.webhook_url is
-    absent.  Never raises.
+    absent.  Never raises.  Network I/O runs in a daemon thread so the
+    caller is never blocked.
     """
-    global _last_sent_at, _last_body_hash
+    global _last_sent_at, _last_body_hash, _send_thread
 
     webhook_url = _get_webhook_url(cfg)
     if not webhook_url:
         return
 
     try:
+        # All DB reads happen synchronously in the main thread (fast).
         session = session_factory()
         try:
             body = _build_body(session, cfg)
-            body_hash = hashlib.md5(body.encode()).hexdigest()
-
-            if body_hash == _last_body_hash:
-                return  # nothing changed
-
-            now = time.monotonic()
-            if now - _last_sent_at < _THROTTLE_SECS:
-                return  # changed, but within throttle window; next poll will catch it
-
-            text = _build_full_message(session, cfg, body)
-            _post_or_patch(session, webhook_url, text)
-            _last_sent_at = now
-            _last_body_hash = body_hash
-
+            known_msg_id = _get_setting(session, _SETTING_KEY)
         finally:
             session.close()
+
+        body_hash = hashlib.md5(body.encode()).hexdigest()
+        if body_hash == _last_body_hash:
+            return  # nothing changed
+
+        now = time.monotonic()
+        if now - _last_sent_at < _THROTTLE_SECS:
+            return  # changed but within throttle window; next poll will catch it
+
+        if _send_thread and _send_thread.is_alive():
+            return  # previous send still in-flight; skip rather than stack up
+
+        text = _build_full_message(body, cfg)
+        _last_sent_at = now
+        _last_body_hash = body_hash
+
+        _send_thread = threading.Thread(
+            target=_send_in_background,
+            args=(session_factory, webhook_url, text, known_msg_id),
+            daemon=True,
+            name="discord-notifier",
+        )
+        _send_thread.start()
 
     except Exception:
         logger.warning("Discord notifier error (non-fatal)", exc_info=True)
