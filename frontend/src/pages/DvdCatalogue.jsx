@@ -11,6 +11,46 @@ function formatDate(isoStr) {
   return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
 
+function QualityBadge({ row }) {
+  if (!row.disc_id) return <span className="catalogue-dim">—</span>;
+
+  const { disc_status: status, disc_rip_method: method, disc_rip_quality: quality,
+          disc_rip_reason: reason, disc_imported: imported } = row;
+
+  if (status === "error") {
+    return <span className="status-pill error">Failed</span>;
+  }
+  if (status === "cancelled") {
+    return <span className="status-pill">Not ripped</span>;
+  }
+  if (imported) {
+    return <span className="status-pill imported">Imported</span>;
+  }
+  if (status === "protected") {
+    return <span className="status-pill protected">Protected</span>;
+  }
+  if (method === "makemkv") {
+    const isClean = quality !== "dirty";
+    const tooltipReason =
+      reason === "protected"       ? "disc was copy-protected; re-ripped with MakeMKV" :
+      reason === "dirty"           ? "dvdbackup reported a dirty rip; re-ripped with MakeMKV" :
+      reason === "dvdbackup_failed" ? "dvdbackup failed; re-ripped with MakeMKV" :
+      "ripped with MakeMKV";
+    return (
+      <span className={`makemkv-reason-badge ${isClean ? "clean" : "dirty"}`} title={tooltipReason}>
+        {isClean ? "✓ Clean · MakeMKV" : "⚠ Dirty · MakeMKV"}
+      </span>
+    );
+  }
+  if (quality === "dirty") {
+    return <span className="dirty-rip-badge">⚠ dirty</span>;
+  }
+  if (quality === "clean") {
+    return <span className="status-pill clean">✓ Clean</span>;
+  }
+  return <span className="catalogue-dim">—</span>;
+}
+
 function RowTypeBadge({ type }) {
   if (type === "matched")      return <span className="status-pill good">Matched</span>;
   if (type === "unripped")     return <span className="status-pill running">Unripped</span>;
@@ -181,13 +221,22 @@ export default function DvdCatalogue() {
           >
             Dirty
           </button>
-          <input
-            type="text"
-            className="catalog-search-input"
-            placeholder="Search title, name, fingerprint…"
-            value={search}
-            onChange={(e) => { setSearch(e.target.value); setLoading(true); }}
-          />
+          <div className="catalogue-search-wrapper">
+            <input
+              type="text"
+              className="catalog-search-input"
+              placeholder="Search title, name, fingerprint…"
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setLoading(true); }}
+            />
+            {search && (
+              <button
+                className="catalogue-search-clear"
+                onClick={() => { setSearch(""); setLoading(true); }}
+                title="Clear search"
+              >×</button>
+            )}
+          </div>
         </div>
 
         <div className="catalogue-count">
@@ -265,30 +314,7 @@ export default function DvdCatalogue() {
                       ? formatDate(row.disc_ripped_at)
                       : <span className="catalogue-dim">—</span>}
                   </td>
-                  <td>
-                    {row.disc_rip_method === "makemkv"
-                      ? (() => {
-                          const tooltipReason =
-                            row.disc_rip_reason === "protected" ? "disc was copy-protected; re-ripped with MakeMKV" :
-                            row.disc_rip_reason === "dirty" ? "dvdbackup reported a dirty rip; re-ripped with MakeMKV" :
-                            row.disc_rip_reason === "dvdbackup_failed" ? "dvdbackup failed; re-ripped with MakeMKV" :
-                            "ripped with MakeMKV";
-                          const isClean = row.disc_rip_quality !== "dirty";
-                          return (
-                            <span
-                              className={`makemkv-reason-badge ${isClean ? "clean" : "dirty"}`}
-                              title={tooltipReason}
-                            >
-                              {isClean ? "✓ Clean · MakeMKV" : "⚠ Dirty · MakeMKV"}
-                            </span>
-                          );
-                        })()
-                      : row.disc_status === "protected"
-                      ? <span className="status-pill protected">Protected</span>
-                      : row.disc_rip_quality === "dirty"
-                      ? <span className="dirty-rip-badge">⚠ dirty</span>
-                      : <span className="catalogue-dim">—</span>}
-                  </td>
+                  <td><QualityBadge row={row} /></td>
                   <td>
                     {row.disc_id && (
                       <button

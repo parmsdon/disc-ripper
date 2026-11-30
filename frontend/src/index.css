@@ -400,6 +400,16 @@ body {
   color: #4db6ac;
 }
 
+.status-pill.imported {
+  background: rgba(56, 178, 172, 0.15);
+  color: #4db6ac;
+}
+
+[data-theme="light"] .status-pill.imported {
+  background: rgba(13, 148, 136, 0.12);
+  color: #0f766e;
+}
+
 .status-pill.error,
 .status-pill.failed {
   background: rgba(224, 92, 92, 0.15);
@@ -1117,11 +1127,37 @@ button:disabled {
   border-color: #a07be0;
 }
 
-.catalogue-toolbar .catalog-search-input {
-  margin-bottom: 0;
+.catalogue-search-wrapper {
+  position: relative;
   flex: 1;
   min-width: 180px;
   max-width: 280px;
+}
+
+.catalogue-search-wrapper .catalog-search-input {
+  width: 100%;
+  max-width: none;
+  margin-bottom: 0;
+  padding-right: 26px;
+  box-sizing: border-box;
+}
+
+.catalogue-search-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+  color: var(--text-dim);
+}
+
+.catalogue-search-clear:hover {
+  color: var(--text);
 }
 
 .catalogue-count {

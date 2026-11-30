@@ -244,6 +244,7 @@ def dvd_catalogue():
             "disc_status": disc.status.value if disc.status else None,
             "disc_rip_method": disc.rip_method,
             "disc_rip_reason": disc.rip_reason,
+            "disc_imported": bool(disc.imported),
         }
 
     def _catalog_fields(catalog):
@@ -306,7 +307,9 @@ def dvd_catalogue():
                 "row_type": "unripped",
                 **_catalog_fields(catalog),
                 "disc_id": None, "disc_fingerprint": None, "disc_temp_name": None,
-                "disc_ripped_at": None, "disc_rip_quality": None, "disc_status": None,
+                "disc_volume_label": None, "disc_ripped_at": None,
+                "disc_rip_quality": None, "disc_status": None,
+                "disc_rip_method": None, "disc_rip_reason": None, "disc_imported": False,
             })
 
     # ── unmatched_rip rows: DVD discs with no catalog entry ───────────────────
