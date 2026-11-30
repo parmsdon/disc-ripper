@@ -445,7 +445,7 @@ def encode_dvd_title(job_id: int, session_factory) -> None:
                 job.completed_at     = naive_utcnow()
                 job.progress_percent = 100
                 session.commit()
-            elif job is not None and job.status == JobStatus.error:
+            elif job is not None and job.status in (JobStatus.error, JobStatus.superseded):
                 # Invalidated while this subprocess was running. Mark it exited,
                 # delete the stale output, then unblock the held-back fresh job.
                 job.completed_at = naive_utcnow()

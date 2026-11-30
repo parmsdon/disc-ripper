@@ -44,7 +44,7 @@ def invalidate_encode_jobs_for_rerip(
     """
     q = select(EncodeJob).where(
         EncodeJob.disc_id == disc_id,
-        EncodeJob.status != JobStatus.error,
+        EncodeJob.status.notin_([JobStatus.error, JobStatus.superseded]),
     )
     if track_ids is not None:
         if not track_ids:
@@ -74,8 +74,8 @@ def invalidate_encode_jobs_for_rerip(
             job.progress_percent = None
             job.progress_stage = None
 
-        job.status = JobStatus.error
-        job.error_message = "Source replaced by re-rip"
+        job.status = JobStatus.superseded
+        job.error_message = None
 
     session.commit()
     return len(jobs), n_were_running

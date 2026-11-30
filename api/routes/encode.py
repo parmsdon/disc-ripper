@@ -5,8 +5,7 @@ plus aggregate stats for the encoder UI header.
 
 from flask import Blueprint, jsonify, request, current_app
 from sqlalchemy import select, func, case
-
-from common.models import EncodeJob, EncodeProfile, JobStatus, Disc, CDTrack
+from common.models import EncodeJob, EncodeProfile, JobStatus, Disc, CDTrack, naive_utcnow
 
 encode_bp = Blueprint("encode", __name__)
 
@@ -98,14 +97,64 @@ def get_stats():
     ).all()
 
     stats = {
-        "dvd": {"queued": 0, "running": 0, "done": 0, "error": 0},
-        "cd":  {"queued": 0, "running": 0, "done": 0, "error": 0},
+        "dvd": {"queued": 0, "running": 0, "done": 0, "error": 0, "superseded": 0},
+        "cd":  {"queued": 0, "running": 0, "done": 0, "error": 0, "superseded": 0},
     }
     for media_type, status, n in rows:
         if media_type in stats and status.value in stats[media_type]:
             stats[media_type][status.value] = n
 
     return jsonify(stats)
+
+
+@encode_bp.route("/jobs/<int:job_id>/log", methods=["GET"])
+def get_job_log(job_id):
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    job = session.get(EncodeJob, job_id)
+    if job is None:
+        return jsonify({"error": "not found"}), 404
+    return jsonify({"id": job_id, "log": job.log or ""})
+
+
+@encode_bp.route("/jobs/<int:job_id>/retry", methods=["POST"])
+def retry_job(job_id):
+    """Requeue an errored encode job by resetting it to queued."""
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    job = session.get(EncodeJob, job_id)
+    if job is None:
+        return jsonify({"error": "not found"}), 404
+    if job.status not in (JobStatus.error, JobStatus.cancelled):
+        return jsonify({"error": f"cannot retry a job with status '{job.status.value}'"}), 400
+    job.status = JobStatus.queued
+    job.error_message = None
+    job.started_at = None
+    job.completed_at = None
+    job.progress_percent = None
+    job.progress_stage = None
+    job.eta_seconds = None
+    job.source_file = None
+    job.output_path = None
+    job.log = None
+    job.created_at = naive_utcnow()
+    session.commit()
+    return jsonify(_job_to_dict(job))
+
+
+@encode_bp.route("/jobs/<int:job_id>", methods=["DELETE"])
+def delete_job(job_id):
+    """Delete an encode job (error/cancelled/superseded only)."""
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    job = session.get(EncodeJob, job_id)
+    if job is None:
+        return jsonify({"error": "not found"}), 404
+    if job.status in (JobStatus.running, JobStatus.queued):
+        return jsonify({"error": "cannot delete a running or queued job"}), 400
+    session.delete(job)
+    session.commit()
+    return jsonify({"deleted": job_id})
 
 
 @encode_bp.route("/profiles", methods=["GET"])

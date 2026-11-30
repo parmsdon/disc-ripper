@@ -68,6 +68,9 @@ def health():
         for row in rows:
             sv = row.status.value if hasattr(row.status, "value") else str(row.status)
             key = "complete" if sv == "done" else sv
+            # superseded jobs are a normal workflow outcome, not errors
+            if key == "superseded":
+                continue
             if key in counts:
                 counts[key] += row.cnt
         return counts

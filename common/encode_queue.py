@@ -46,13 +46,15 @@ def create_encode_jobs(session, disc_id: int, media_type: str) -> int:
         EncodeJob.completed_at.is_(None),
     )
 
+    _terminal_bad = EncodeJob.status.in_([JobStatus.error, JobStatus.superseded])
+
     if media_type == "dvd":
         for profile in profiles:
             already = session.scalar(
                 select(EncodeJob.id).where(
                     EncodeJob.disc_id == disc_id,
                     EncodeJob.profile_id == profile.id,
-                    or_(EncodeJob.status != JobStatus.error, _subprocess_running),
+                    or_(~_terminal_bad, _subprocess_running),
                 ).limit(1)
             )
             if already is not None:
@@ -78,7 +80,7 @@ def create_encode_jobs(session, disc_id: int, media_type: str) -> int:
                         EncodeJob.disc_id == disc_id,
                         EncodeJob.profile_id == profile.id,
                         EncodeJob.track_id == track.id,
-                        or_(EncodeJob.status != JobStatus.error, _subprocess_running),
+                        or_(~_terminal_bad, _subprocess_running),
                     ).limit(1)
                 )
                 if already is not None:

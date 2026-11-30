@@ -76,6 +76,7 @@ class JobStatus(str, enum.Enum):
     done = "done"
     error = "error"
     cancelled = "cancelled"
+    superseded = "superseded"
 
 
 class RipQuality(str, enum.Enum):

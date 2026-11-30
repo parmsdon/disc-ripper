@@ -2804,6 +2804,101 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+/* superseded status pill */
+.status-pill.superseded {
+  background: rgba(100, 100, 100, 0.12);
+  color: var(--text-dim);
+}
+
+/* faded row for superseded jobs */
+.row-superseded {
+  opacity: 0.55;
+}
+
+/* error cell: short message + toggle + expandable log */
+.encoder-error-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.encoder-error-short {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 200px;
+}
+
+.encoder-error-toggle {
+  align-self: flex-start;
+  font-size: 11px;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 0;
+  line-height: 1.2;
+}
+
+.encoder-error-toggle:hover {
+  color: var(--text);
+}
+
+.encoder-error-log {
+  font-size: 11px;
+  color: var(--text-dim);
+  background: var(--panel-bg, rgba(0,0,0,0.3));
+  border-radius: 4px;
+  padding: 6px 8px;
+  max-height: 200px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 2px 0 0;
+}
+
+/* retry / delete action buttons */
+.encoder-action-cell {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.encode-action-btn {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid;
+  line-height: 1.6;
+}
+
+.encode-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.encode-action-btn.retry-btn {
+  background: rgba(96, 160, 96, 0.15);
+  border-color: rgba(96, 160, 96, 0.4);
+  color: var(--good);
+}
+
+.encode-action-btn.retry-btn:hover:not(:disabled) {
+  background: rgba(96, 160, 96, 0.25);
+}
+
+.encode-action-btn.delete-btn {
+  background: rgba(200, 60, 60, 0.12);
+  border-color: rgba(200, 60, 60, 0.3);
+  color: var(--error, #e06060);
+}
+
+.encode-action-btn.delete-btn:hover:not(:disabled) {
+  background: rgba(200, 60, 60, 0.22);
+}
+
 .text-dim {
   color: var(--text-dim);
 }

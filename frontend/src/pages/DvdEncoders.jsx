@@ -1,8 +1,11 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import { api } from "../api/client";
 
-const STATUS_FILTERS = ["all", "running", "queued", "done", "error"];
-const STATUS_LABEL = { all: "All", running: "Running", queued: "Queued", done: "Complete", error: "Error" };
+const STATUS_FILTERS = ["all", "running", "queued", "done", "error", "superseded"];
+const STATUS_LABEL = {
+  all: "All", running: "Running", queued: "Queued", done: "Complete",
+  error: "Error", superseded: "Superseded",
+};
 
 function EncoderToggle({ enabled, saving, onToggle }) {
   return (
@@ -72,14 +75,57 @@ function EncodeProgressCell({ job }) {
     );
   }
   if (job.status === "done") return <span className="encoder-done-pct">100%</span>;
+  if (job.status === "superseded") return <span className="text-dim">Superseded by re-rip</span>;
   if (job.status === "error") {
-    return (
-      <span className="error-hint" title={job.error_message}>
-        {job.error_message ? job.error_message.slice(0, 60) + (job.error_message.length > 60 ? "…" : "") : "Error"}
-      </span>
-    );
+    return <ErrorCell message={job.error_message} jobId={job.id} />;
   }
   return <span className="text-dim">—</span>;
+}
+
+function ErrorCell({ message, jobId }) {
+  const [expanded, setExpanded] = useState(false);
+  const [fullLog, setFullLog] = useState(null);
+  const [loadingLog, setLoadingLog] = useState(false);
+
+  async function loadLog() {
+    if (fullLog !== null) { setExpanded(true); return; }
+    setLoadingLog(true);
+    try {
+      const data = await api.getEncodeJobLog(jobId);
+      setFullLog(data.log || "(no log)");
+      setExpanded(true);
+    } catch {
+      setFullLog("(failed to load log)");
+      setExpanded(true);
+    } finally {
+      setLoadingLog(false);
+    }
+  }
+
+  const short = message
+    ? message.slice(0, 80) + (message.length > 80 ? "…" : "")
+    : "Error";
+
+  return (
+    <div className="encoder-error-cell">
+      <span
+        className="error-hint encoder-error-short"
+        title={expanded ? undefined : (message || "Error")}
+      >
+        {short}
+      </span>
+      <button
+        className="encoder-error-toggle"
+        onClick={() => expanded ? setExpanded(false) : loadLog()}
+        disabled={loadingLog}
+      >
+        {loadingLog ? "…" : expanded ? "▲" : "▼ log"}
+      </button>
+      {expanded && (
+        <pre className="encoder-error-log">{fullLog ?? message ?? "(no log)"}</pre>
+      )}
+    </div>
+  );
 }
 
 function formatTime(iso) {
@@ -120,20 +166,48 @@ function EtaCell({ job }) {
   return <span className="encoder-eta">{formatEtaSecs(secs)}</span>;
 }
 
-function JobsTable({ jobs, mediaType }) {
+function ActionCell({ job, onRetry, onDelete }) {
+  const [busy, setBusy] = useState(false);
+
+  if (job.status !== "error" && job.status !== "cancelled") return null;
+
+  async function handleRetry() {
+    setBusy(true);
+    try { await onRetry(job.id); } finally { setBusy(false); }
+  }
+  async function handleDelete() {
+    setBusy(true);
+    try { await onDelete(job.id); } finally { setBusy(false); }
+  }
+
+  return (
+    <div className="encoder-action-cell">
+      <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={busy} title="Requeue this job">
+        Retry
+      </button>
+      <button className="encode-action-btn delete-btn" onClick={handleDelete} disabled={busy} title="Delete this job">
+        Delete
+      </button>
+    </div>
+  );
+}
+
+function JobsTable({ jobs, onRetry, onDelete }) {
   if (jobs.length === 0) {
     return <div className="empty-state">No DVD encode jobs yet</div>;
   }
+  const hasActions = jobs.some((j) => j.status === "error" || j.status === "cancelled");
   return (
     <table className="catalogue-table encoder-jobs-table">
       <colgroup>
         <col />
         <col style={{ width: "130px" }} />
         <col style={{ width: "90px" }} />
-        <col style={{ width: "160px" }} />
+        <col style={{ width: "220px" }} />
         <col style={{ width: "65px" }} />
         <col style={{ width: "80px" }} />
         <col style={{ width: "80px" }} />
+        {hasActions && <col style={{ width: "140px" }} />}
       </colgroup>
       <thead>
         <tr>
@@ -144,11 +218,12 @@ function JobsTable({ jobs, mediaType }) {
           <th>Started</th>
           <th>Duration</th>
           <th>ETA</th>
+          {hasActions && <th>Actions</th>}
         </tr>
       </thead>
       <tbody>
         {jobs.map((job) => (
-          <tr key={job.id} className="catalogue-row encoder-job-row">
+          <tr key={job.id} className={`catalogue-row encoder-job-row${job.status === "superseded" ? " row-superseded" : ""}`}>
             <td>
               <span className="encoder-disc-name">
                 {job.disc_temp_name || <span className="text-dim">Disc #{job.disc_id}</span>}
@@ -166,6 +241,9 @@ function JobsTable({ jobs, mediaType }) {
             <td className="encoder-time">{formatTime(job.started_at)}</td>
             <td className="encoder-duration">{formatDuration(job)}</td>
             <td className="encoder-eta-cell"><EtaCell job={job} /></td>
+            {hasActions && (
+              <td><ActionCell job={job} onRetry={onRetry} onDelete={onDelete} /></td>
+            )}
           </tr>
         ))}
       </tbody>
@@ -183,12 +261,17 @@ export default function DvdEncoders() {
   const [maxCooldown, setMaxCooldown] = useState(false);
   const [statusFilter, setStatusFilter] = useState("all");
 
+  // Ref always holds the current filter so in-flight fetches can discard stale responses.
+  const statusFilterRef = useRef(statusFilter);
+  useEffect(() => { statusFilterRef.current = statusFilter; }, [statusFilter]);
+
   const fetchJobs = useCallback(() => {
+    const filter = statusFilter;
     const params = { media_type: "dvd" };
-    if (statusFilter !== "all") params.status = statusFilter;
+    if (filter !== "all") params.status = filter;
     api.getEncodeJobs(params)
-      .then(setJobs)
-      .catch(() => setJobs([]));
+      .then((data) => { if (statusFilterRef.current === filter) setJobs(data); })
+      .catch(() => { if (statusFilterRef.current === filter) setJobs([]); });
   }, [statusFilter]);
 
   const fetchStats = useCallback(() => {
@@ -233,6 +316,18 @@ export default function DvdEncoders() {
     }
   }
 
+  async function handleRetry(jobId) {
+    await api.retryEncodeJob(jobId);
+    fetchJobs();
+    fetchStats();
+  }
+
+  async function handleDelete(jobId) {
+    await api.deleteEncodeJob(jobId);
+    fetchJobs();
+    fetchStats();
+  }
+
   return (
     <div>
       <div className="control-bar encoder-header">
@@ -260,7 +355,7 @@ export default function DvdEncoders() {
         {jobs === null ? (
           <div className="empty-state">Loading…</div>
         ) : (
-          <JobsTable jobs={jobs} mediaType="dvd" />
+          <JobsTable jobs={jobs} onRetry={handleRetry} onDelete={handleDelete} />
         )}
       </div>
     </div>

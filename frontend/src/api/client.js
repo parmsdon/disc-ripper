@@ -148,6 +148,9 @@ export const api = {
   },
   getEncodeStats: () => request("/encode/stats"),
   getEncodeProfiles: () => request("/encode/profiles"),
+  getEncodeJobLog: (jobId) => request(`/encode/jobs/${jobId}/log`),
+  retryEncodeJob: (jobId) => request(`/encode/jobs/${jobId}/retry`, { method: "POST" }),
+  deleteEncodeJob: (jobId) => request(`/encode/jobs/${jobId}`, { method: "DELETE" }),
 
   // Encoder settings
   getDvdEncodingEnabled: () => request("/settings/dvd-encoding-enabled"),
