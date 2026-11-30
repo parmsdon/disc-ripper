@@ -76,6 +76,7 @@ export const api = {
   triggerSync: () => request("/catalog/sync", { method: "POST" }),
   getSyncStatus: () => request("/catalog/sync/status"),
   getDiscCandidates: (discId) => request(`/discs/${discId}/candidates`),
+  searchDiscogs: (discId) => request(`/discs/${discId}/search-discogs`, { method: "POST" }),
   getIdentificationQueue: () => request("/discs/identification-queue"),
   identifyDvd: (discId, catalogId) =>
     request(`/discs/${discId}/identify-dvd`, {

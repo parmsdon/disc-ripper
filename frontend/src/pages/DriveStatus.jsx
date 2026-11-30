@@ -211,6 +211,9 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [conflict, setConflict] = useState(null);
+  const [localConfirmed, setLocalConfirmed] = useState(false);
+
+  useEffect(() => { setLocalConfirmed(false); }, [disc.id, disc.name_confirmed]);
 
   // Duplicate-name check for DVDs (fires when value differs from saved temp_name).
   useEffect(() => {
@@ -246,12 +249,14 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
   const isUnchanged = value.trim() === savedName.trim();
   const hasValue = !!value.trim();
   const isCompleted = ["ripped", "encoding", "done"].includes(disc.status);
-  const isLocked = isCompleted && disc.name_confirmed && isUnchanged;
+  const effectivelyConfirmed = disc.name_confirmed || localConfirmed;
+  const isLocked = isCompleted && effectivelyConfirmed && isUnchanged;
 
   async function handleSave() {
     setSaving(true);
     try {
       await api.saveTempName(disc.id, value.trim() || null);
+      setLocalConfirmed(true);
       onSaved();
     } finally {
       setSaving(false);
@@ -260,9 +265,11 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
 
   function handleChange(newValue) {
     onChange(newValue);
-    // Unconfirm on server when user edits away from the saved name.
-    if (disc.name_confirmed && newValue.trim() !== savedName.trim()) {
-      api.unconfirmName(disc.id).catch(() => {});
+    if (newValue.trim() !== savedName.trim()) {
+      setLocalConfirmed(false);
+      if (disc.name_confirmed) {
+        api.unconfirmName(disc.id).catch(() => {});
+      }
     }
   }
 
@@ -272,7 +279,7 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
     btnLabel = "Confirm";
     btnClass = "confirm-btn confirmed";
     btnDisabled = true;
-  } else if (isUnchanged && disc.name_confirmed) {
+  } else if (isUnchanged && effectivelyConfirmed) {
     btnLabel = "Confirm";
     btnClass = "confirm-btn confirmed";
     btnDisabled = true;
@@ -297,8 +304,16 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
           ···
         </button>
       )}
-      {disc.type === "cd" && mbLookupStatus === "found" && (
-        <button type="button" className="mb-status-btn" onClick={onOpenMbPopover} title="MusicBrainz matches available">
+      {disc.type === "cd" && (
+        mbLookupStatus === "found" ||
+        (mbLookupStatus === "not_found" && disc.discogs_configured)
+      ) && (
+        <button
+          type="button"
+          className="mb-status-btn"
+          onClick={onOpenMbPopover}
+          title={mbLookupStatus === "found" ? "MusicBrainz matches available" : "No MusicBrainz matches — search Discogs"}
+        >
           ♫
         </button>
       )}
@@ -536,7 +551,10 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
   }, [disc?.id]);
 
   async function handleOpenMbPopover() {
-    const results = await api.getDiscCandidates(disc.id).catch(() => []);
+    const fetcher = disc?.mb_lookup_status === "not_found"
+      ? api.searchDiscogs(disc.id)
+      : api.getDiscCandidates(disc.id);
+    const results = await fetcher.catch(() => []);
     setCandidates(results);
     setMbPopoverOpen(true);
   }

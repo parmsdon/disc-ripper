@@ -37,26 +37,31 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
   const rippedAt = formatRippedAt(disc.ripped_at);
   const [nameValue, setNameValue] = useState(disc.temp_name || disc.volume_label || "");
   const [nameSaving, setNameSaving] = useState(false);
+  const [localConfirmed, setLocalConfirmed] = useState(false);
 
   // Sync when this entry re-renders after a save.
   useEffect(() => {
     setNameValue(disc.temp_name || disc.volume_label || "");
   }, [disc.id, disc.temp_name]);
 
-  const needsName = !disc.name_confirmed;
+  useEffect(() => { setLocalConfirmed(false); }, [disc.id, disc.name_confirmed]);
+
+  const needsName = !disc.name_confirmed && !localConfirmed;
   const needsCatalog = (disc.type === "dvd" && !disc.catalog_id) ||
                        (disc.type === "cd"  && !disc.album_title);
   const isCompleted = ["ripped", "encoding", "done"].includes(disc.status);
   const savedName = disc.temp_name || "";
   const isUnchanged = nameValue.trim() === savedName.trim();
   const hasNameValue = !!nameValue.trim();
-  const isLocked = isCompleted && disc.name_confirmed && isUnchanged;
+  const effectivelyConfirmed = disc.name_confirmed || localConfirmed;
+  const isLocked = isCompleted && effectivelyConfirmed && isUnchanged;
 
   async function handleConfirmName() {
     if (!nameValue.trim()) return;
     setNameSaving(true);
     try {
       await api.saveTempName(disc.id, nameValue.trim());
+      setLocalConfirmed(true);
       onRefresh();
     } catch (e) {
       console.error("Save name failed:", e);
@@ -67,18 +72,21 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
 
   function handleNameChange(newValue) {
     setNameValue(newValue);
-    if (disc.name_confirmed && newValue.trim() !== savedName.trim()) {
-      api.unconfirmName(disc.id).catch(() => {});
+    if (newValue.trim() !== savedName.trim()) {
+      setLocalConfirmed(false);
+      if (disc.name_confirmed) {
+        api.unconfirmName(disc.id).catch(() => {});
+      }
     }
   }
 
   let nameBtnLabel, nameBtnClass;
   if (nameSaving) { nameBtnLabel = "Saving…"; nameBtnClass = "confirm-btn prominent"; }
-  else if (isUnchanged && disc.name_confirmed) { nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn confirmed"; }
+  else if (isUnchanged && effectivelyConfirmed) { nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn confirmed"; }
   else if (isUnchanged) { nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn prominent"; }
   else { nameBtnLabel = "Save"; nameBtnClass = "confirm-btn prominent"; }
 
-  const nameBtnDisabled = nameSaving || !hasNameValue || (isUnchanged && disc.name_confirmed);
+  const nameBtnDisabled = nameSaving || !hasNameValue || (isUnchanged && effectivelyConfirmed);
 
   const isFailed = disc.status === "error" || disc.status === "protected";
   const displayTitle = disc.temp_name || disc.volume_label || `disc_${disc.id}`;
@@ -126,7 +134,7 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
           </button>
         </div>
       )}
-      {disc.name_confirmed && needsCatalog && (
+      {effectivelyConfirmed && needsCatalog && (
         <button onClick={() => onIdentify(disc)}>Identify</button>
       )}
     </div>

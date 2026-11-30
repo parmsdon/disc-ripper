@@ -194,6 +194,44 @@ def normalize_discogs_release(release: dict, mb_medium_count: int) -> list[dict]
     return candidates
 
 
+def normalize_discogs_single(release: dict) -> dict | None:
+    """
+    Normalize a Discogs release that has a plain-integer (single-disc) tracklist.
+    Returns a candidate dict, or None if the release has no usable track data.
+    """
+    tracklist = [
+        t for t in release.get("tracklist", [])
+        if t.get("type_", "track") == "track" and t.get("title")
+    ]
+    if not tracklist:
+        return None
+    release_artist = _join_artists(release.get("artists", []))
+    images = release.get("images") or []
+    primary_img = next((i for i in images if i.get("type") == "primary"), None)
+    img = primary_img or (images[0] if images else None)
+    image_url = img.get("uri") if img else None
+    tracks = [
+        {
+            "number": t.get("position", ""),
+            "title": t.get("title", ""),
+            "artist": _join_artists(t.get("artists", [])) or release_artist,
+        }
+        for t in tracklist
+    ]
+    return {
+        "discogs_release_id": release.get("id"),
+        "title": release.get("title", ""),
+        "artist": release_artist,
+        "year": str(release.get("year", "")) or None,
+        "medium_position": None,
+        "medium_count": 1,
+        "medium_title": None,
+        "track_count": len(tracks),
+        "tracks": tracks,
+        "image_url": image_url,
+    }
+
+
 def lookup_discogs_for_disc(
     mb_title: str,
     mb_medium_count: int,

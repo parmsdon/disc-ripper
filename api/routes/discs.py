@@ -565,6 +565,80 @@ def retry_lookup(disc_id):
     return jsonify({"ok": True})
 
 
+@discs_bp.route("/<int:disc_id>/search-discogs", methods=["POST"])
+def search_discogs_for_disc(disc_id):
+    cfg = current_app.config.get("DISCRIPPER_CFG") or {}
+    token = cfg.get("discogs", {}).get("token")
+    if not token:
+        return jsonify({"error": "Discogs not configured"}), 400
+
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+
+    disc = session.get(Disc, disc_id)
+    if disc is None:
+        return jsonify({"error": "Disc not found"}), 404
+    if disc.type != DiscType.cd:
+        return jsonify({"error": "Not a CD"}), 400
+    if disc.mb_lookup_status != "not_found":
+        return jsonify({"error": "MB lookup did not return not_found"}), 400
+
+    title = disc.temp_name or disc.volume_label
+    if not title:
+        return jsonify({"error": "No working title to search with"}), 400
+
+    from ripper_service.discogs_lookup import (
+        get_release, normalize_discogs_release, normalize_discogs_single, search_discogs,
+    )
+
+    # Remove stale Discogs candidates before re-searching.
+    for c in [c for c in disc.lookup_candidates if c.source == "discogs"]:
+        session.delete(c)
+
+    results = search_discogs(title, token)
+    new_candidates_data = []
+    for r in results[:5]:
+        release = get_release(r.get("id"), token)
+        if release is None:
+            continue
+        multi = normalize_discogs_release(release, 1)
+        if multi:
+            new_candidates_data.extend(multi)
+        else:
+            single = normalize_discogs_single(release)
+            if single:
+                new_candidates_data.append(single)
+
+    for data in new_candidates_data:
+        session.add(LookupCandidate(disc_id=disc_id, source="discogs", selected=False, candidate_data=data))
+
+    if new_candidates_data:
+        disc.mb_lookup_status = "found"
+
+    session.commit()
+
+    result = []
+    for candidate in sorted(disc.lookup_candidates, key=lambda c: c.id):
+        data = candidate.candidate_data or {}
+        result.append({
+            "id": candidate.id,
+            "source": candidate.source,
+            "selected": candidate.selected,
+            "mb_release_id": data.get("mb_release_id"),
+            "discogs_release_id": data.get("discogs_release_id"),
+            "title": data.get("title"),
+            "artist": data.get("artist"),
+            "year": data.get("year"),
+            "medium_position": data.get("medium_position"),
+            "medium_count": data.get("medium_count"),
+            "medium_title": data.get("medium_title"),
+            "track_count": data.get("track_count"),
+            "tracks": data.get("tracks", []),
+            "image_url": data.get("image_url"),
+        })
+    return jsonify(result)
+
+
 @discs_bp.route("/<int:disc_id>/cancel-rip", methods=["POST"])
 def cancel_rip(disc_id):
     Session = current_app.config["DB_SESSION"]
