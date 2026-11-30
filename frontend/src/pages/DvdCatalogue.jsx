@@ -51,10 +51,15 @@ function QualityBadge({ row }) {
   return <span className="catalogue-dim">—</span>;
 }
 
-function RowTypeBadge({ type }) {
+function RowTypeBadge({ type, discStatus }) {
   if (type === "matched")      return <span className="status-pill good">Matched</span>;
   if (type === "unripped")     return <span className="status-pill running">Unripped</span>;
-  if (type === "unmatched_rip") return <span className="status-pill imperfect">Unmatched Rip</span>;
+  if (type === "unmatched_rip") {
+    const noRip = discStatus === "cancelled" || discStatus === "error";
+    return noRip
+      ? <span className="status-pill">No Rip</span>
+      : <span className="status-pill imperfect">Unmatched Rip</span>;
+  }
   return null;
 }
 
@@ -268,7 +273,7 @@ export default function DvdCatalogue() {
                   key={`${row.row_type}-${row.catalog_id ?? "nc"}-${row.disc_id ?? i}`}
                   className="catalogue-row"
                 >
-                  <td><RowTypeBadge type={row.row_type} /></td>
+                  <td><RowTypeBadge type={row.row_type} discStatus={row.disc_status} /></td>
                   <td className="catalogue-collection-num">
                     {row.catalog_collection_number != null
                       ? <span className="catalog-result-num">#{row.catalog_collection_number}</span>
