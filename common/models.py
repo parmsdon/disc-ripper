@@ -341,6 +341,7 @@ class RipJob(Base):
     # Live progress, parsed from dvdbackup/mkisofs stdout while running.
     progress_percent = Column(Integer, nullable=True)
     progress_stage = Column(String, nullable=True)     # e.g. "Copying Title, part 1/4"
+    progress_updated_at = Column(DateTime, nullable=True)  # last time progress was written
 
     # Per-job outcome fields — populated at job completion.
     # outcome: clean / dirty / failed / cancelled

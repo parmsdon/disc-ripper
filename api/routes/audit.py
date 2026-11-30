@@ -4,6 +4,7 @@ Audit API — DB/filesystem consistency checks.
 
 import logging
 import shutil
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from flask import Blueprint, jsonify, current_app
@@ -13,6 +14,7 @@ from common.catalog_dups import compute_dup_roles, normalise_catalog_title
 from common.encode_queue import create_encode_jobs
 from common.models import (
     Catalog, Disc, DiscType, DiscStatus, Drive, RipJob, EncodeJob, EncodeProfile, JobStatus,
+    Setting,
 )
 
 audit_bp = Blueprint("audit", __name__)
@@ -620,16 +622,62 @@ def run_audit():
             })
 
     # ── Jobs: stuck in running state ─────────────────────────────────────────
+    # A job is stuck if the service is offline (heartbeat stale) OR the job's
+    # progress hasn't updated in 10+ minutes (and it has been running >10 min).
+    _HEARTBEAT_KEY = "service_heartbeat"
+    _HEARTBEAT_STALE_SECS = 30      # heartbeat refreshes every 3s; 30s = 10x
+    _PROGRESS_STALE_MINS = 10
+
+    hb_setting = session.get(Setting, _HEARTBEAT_KEY)
+    service_dead = True  # assume dead if no heartbeat exists
+    if hb_setting and hb_setting.value:
+        try:
+            hb_dt = datetime.fromisoformat(hb_setting.value)
+            # Normalise to UTC for comparison
+            if hb_dt.tzinfo is None:
+                hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - hb_dt).total_seconds()
+            service_dead = age > _HEARTBEAT_STALE_SECS
+        except ValueError:
+            service_dead = True
+
+    now_utc = datetime.now(timezone.utc)
+    stale_cutoff = now_utc - timedelta(minutes=_PROGRESS_STALE_MINS)
+
     stuck_running_jobs = []
     for job in session.scalars(
         select(RipJob).where(RipJob.status == JobStatus.running)
     ).all():
+        # Determine the last time we heard from this job
+        last_progress_dt = job.progress_updated_at or job.started_at
+        last_progress_iso = last_progress_dt.isoformat() if last_progress_dt else None
+
+        # Normalise for comparison (DB stores naive UTC)
+        if last_progress_dt is not None and last_progress_dt.tzinfo is None:
+            last_progress_dt = last_progress_dt.replace(tzinfo=timezone.utc)
+
+        if service_dead:
+            stuck_reason = "Service offline (heartbeat stale)"
+        elif last_progress_dt is None or last_progress_dt < stale_cutoff:
+            # Only flag as stuck if the job has had time to start making progress
+            started = job.started_at
+            if started is not None and started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            if started is None or started < stale_cutoff:
+                stuck_reason = f"No progress for >{_PROGRESS_STALE_MINS} min"
+            else:
+                continue  # started recently, not stuck yet
+        else:
+            continue  # progress is recent, not stuck
+
         stuck_running_jobs.append({
             "job_id": job.id,
             "disc_id": job.disc_id,
             "disc_title": _disc_title(job.disc) if job.disc else f"Disc #{job.disc_id}",
             "drive_id": job.drive_id,
             "started_at": job.started_at.isoformat() if job.started_at else None,
+            "last_progress": last_progress_iso,
+            "stuck_reason": stuck_reason,
         })
 
     # ── Import: informational counts (not dvd_issues) ────────────────────────

@@ -514,15 +514,22 @@ export default function Audit() {
         <CheckRow groupLabel="Jobs" name="Stuck in running state"
           groupStart count={jobs?.stuck_running_jobs?.length}
           open={o("jobs-stuck")} onToggle={tog("jobs-stuck")}>
-          <IssueTable columns={["Job ID", "Disc ID", "Title", "Drive ID", "Started At"]}
+          <IssueTable columns={["Job ID", "Disc ID", "Title", "Drive ID", "Started At", "Last Progress", "Reason"]}
             rows={(jobs?.stuck_running_jobs ?? []).map((r) => [
               r.job_id, r.disc_id, r.disc_title, r.drive_id ?? "—",
               r.started_at
-                ? new Date(r.started_at).toLocaleString("en-GB", {
+                ? new Date(r.started_at + (r.started_at.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {
                     day: "numeric", month: "short", year: "numeric",
                     hour: "2-digit", minute: "2-digit",
                   })
                 : "—",
+              r.last_progress
+                ? new Date(r.last_progress + (r.last_progress.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {
+                    day: "numeric", month: "short", year: "numeric",
+                    hour: "2-digit", minute: "2-digit",
+                  })
+                : "—",
+              r.stuck_reason ?? "—",
             ])} />
         </CheckRow>
 

@@ -45,6 +45,7 @@ def get_jobs():
     status_filter = request.args.get("status")
     media_filter = request.args.get("media_type")
     disc_id_str = request.args.get("disc_id")
+    limit_str = request.args.get("limit")
 
     stmt = select(EncodeJob).join(EncodeProfile, EncodeJob.profile_id == EncodeProfile.id)
 
@@ -76,6 +77,12 @@ def get_jobs():
             (EncodeJob.status.notin_([JobStatus.running, JobStatus.queued]), EncodeJob.completed_at)
         ).desc().nullslast(),
     )
+
+    if limit_str:
+        try:
+            stmt = stmt.limit(int(limit_str))
+        except ValueError:
+            pass
 
     jobs = session.scalars(stmt).all()
     return jsonify([_job_to_dict(j) for j in jobs])

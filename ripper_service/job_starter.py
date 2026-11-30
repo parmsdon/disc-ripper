@@ -414,6 +414,7 @@ def _set_rip_reason(rip_job_id: int, reason: str, session_factory) -> None:
             disc.rip_reason = reason
             disc.rip_method = "makemkv"
         rip_job.progress_stage = "MakeMKV"
+        rip_job.progress_updated_at = naive_utcnow()
         session.commit()
     finally:
         session.close()
@@ -1203,6 +1204,7 @@ def _update_rip_job_progress(rip_job_id, percent: int, stage: str, session_facto
         if rip_job is not None:
             rip_job.progress_percent = percent
             rip_job.progress_stage = stage
+            rip_job.progress_updated_at = naive_utcnow()
             session.commit()
     finally:
         session.close()

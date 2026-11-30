@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 
-from common.models import RipJob
+from common.models import RipJob, naive_utcnow
 from ripper_service import active_jobs
 
 logger = logging.getLogger(__name__)
@@ -401,6 +401,7 @@ def _maybe_update_progress(line: str, rip_job_id: int, session, stage_override: 
 
     rip_job.progress_percent = percent
     rip_job.progress_stage = stage
+    rip_job.progress_updated_at = naive_utcnow()
     session.commit()
     return now
 
@@ -535,6 +536,7 @@ def run_cdparanoia(
                     if rip_job is not None:
                         rip_job.progress_percent = percent
                         rip_job.progress_stage = stage_label
+                        rip_job.progress_updated_at = naive_utcnow()
                         session.commit()
                     last_written_percent = percent
                     progress_samples.append((time.time() - track_start_time, percent))
@@ -650,6 +652,7 @@ def run_cdparanoia(
             if returncode == 0:
                 rip_job.progress_percent = 100
                 rip_job.progress_stage = stage_label
+                rip_job.progress_updated_at = naive_utcnow()
             session.commit()
 
         success = returncode == 0

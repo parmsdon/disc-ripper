@@ -82,6 +82,14 @@ export default function DbHealth() {
 
   const closeModal = useCallback(() => { setModal(null); setModalData(null); }, []);
 
+  const openEncodeModal = useCallback((mediaType, status, title) => {
+    openModal(
+      `encode-${mediaType}-${status}`,
+      () => api.getEncodeJobs({ media_type: mediaType, status, limit: 200 }),
+      title,
+    );
+  }, [openModal]);
+
   if (error) {
     return <div className="panel"><h2>Health</h2><div className="empty-state">Error: {error}</div></div>;
   }
@@ -106,7 +114,35 @@ export default function DbHealth() {
           {Array.isArray(modalData) && modalData.length === 0 && (
             <div className="empty-state">No records found.</div>
           )}
-          {Array.isArray(modalData) && modalData.length > 0 && (
+          {Array.isArray(modalData) && modalData.length > 0 && modal.type.startsWith("encode-") && (
+            <table className="audit-table">
+              <thead>
+                <tr>
+                  <th>Disc</th>
+                  <th>Profile</th>
+                  <th>Status</th>
+                  <th>Started</th>
+                  <th>Completed</th>
+                  {modal.type.endsWith("-error") && <th>Error</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {modalData.map((r) => (
+                  <tr key={r.id}>
+                    <td>{r.disc_temp_name || `Disc #${r.disc_id}`}</td>
+                    <td>{r.profile_name}</td>
+                    <td><span className={`status-pill ${r.status}`}>{r.status}</span></td>
+                    <td>{r.started_at ? formatDate(r.started_at) : "—"}</td>
+                    <td>{r.completed_at ? formatDate(r.completed_at) : "—"}</td>
+                    {modal.type.endsWith("-error") && (
+                      <td className="health-modal-error-msg">{r.error_message || "—"}</td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {Array.isArray(modalData) && modalData.length > 0 && !modal.type.startsWith("encode-") && (
             <table className="audit-table">
               <thead>
                 <tr>
@@ -249,20 +285,28 @@ export default function DbHealth() {
         <div className="health-row">
           <div className="health-row-label">DVD Encodes</div>
           <div className="health-row-tiles">
-            <Stat value={dvd_encodes.queued}   label="Queued" />
-            <Stat value={dvd_encodes.running}  label="Running"  tone={t(dvd_encodes.running, "info")} />
-            <Stat value={dvd_encodes.complete} label="Complete" tone={t(dvd_encodes.complete, "good")} />
-            <Stat value={dvd_encodes.error}    label="Error"    tone={t(dvd_encodes.error, "error")} />
+            <Stat value={dvd_encodes.queued}   label="Queued"
+              onClick={() => openEncodeModal("dvd", "queued", "DVD Encodes — Queued")} />
+            <Stat value={dvd_encodes.running}  label="Running"  tone={t(dvd_encodes.running, "info")}
+              onClick={() => openEncodeModal("dvd", "running", "DVD Encodes — Running")} />
+            <Stat value={dvd_encodes.complete} label="Complete" tone={t(dvd_encodes.complete, "good")}
+              onClick={() => openEncodeModal("dvd", "done", "DVD Encodes — Complete")} />
+            <Stat value={dvd_encodes.error}    label="Error"    tone={t(dvd_encodes.error, "error")}
+              onClick={() => openEncodeModal("dvd", "error", "DVD Encodes — Error")} />
           </div>
         </div>
 
         <div className="health-row">
           <div className="health-row-label">CD Encodes</div>
           <div className="health-row-tiles">
-            <Stat value={cd_encodes.queued}   label="Queued" />
-            <Stat value={cd_encodes.running}  label="Running"  tone={t(cd_encodes.running, "info")} />
-            <Stat value={cd_encodes.complete} label="Complete" tone={t(cd_encodes.complete, "good")} />
-            <Stat value={cd_encodes.error}    label="Error"    tone={t(cd_encodes.error, "error")} />
+            <Stat value={cd_encodes.queued}   label="Queued"
+              onClick={() => openEncodeModal("cd", "queued", "CD Encodes — Queued")} />
+            <Stat value={cd_encodes.running}  label="Running"  tone={t(cd_encodes.running, "info")}
+              onClick={() => openEncodeModal("cd", "running", "CD Encodes — Running")} />
+            <Stat value={cd_encodes.complete} label="Complete" tone={t(cd_encodes.complete, "good")}
+              onClick={() => openEncodeModal("cd", "done", "CD Encodes — Complete")} />
+            <Stat value={cd_encodes.error}    label="Error"    tone={t(cd_encodes.error, "error")}
+              onClick={() => openEncodeModal("cd", "error", "CD Encodes — Error")} />
           </div>
         </div>
       </div>
