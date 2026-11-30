@@ -4,7 +4,7 @@ import DiscDeleteDialog from "../components/DiscDeleteDialog";
 
 function ProgressBar({ percent, stage, makemkv }) {
   const pct = percent ?? 0;
-  const labelText = stage ? `${stage} ${pct}%` : `${pct}%`;
+  const labelText = stage ? `${stage} · ${pct}%` : `${pct}%`;
   return (
     <div className="progress-bar-row">
       <div className="progress-bar-track">
@@ -409,6 +409,10 @@ function DiscStatusZone({ disc }) {
         disc.rip_reason === "dirty" ? "dvdbackup reported read errors; re-ripped with MakeMKV" :
         "Re-ripped with MakeMKV";
     }
+  } else if (disc.type === "cd") {
+    methodClass = "cdparanoia";
+    methodLabel = "cdparanoia";
+    methodTooltip = "Ripped with cdparanoia";
   } else {
     methodClass = "dvdbackup";
     methodLabel = "dvdbackup";
@@ -591,7 +595,7 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
       </div>
 
       <div className="drive-row-temp-name">
-        {disc && (
+        {disc && disc.type === "dvd" && (
           <TempNameInput
             disc={disc}
             onSaved={onRefresh}

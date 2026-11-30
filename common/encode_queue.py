@@ -151,9 +151,11 @@ def get_next_encode_jobs(
         select(EncodeJob)
         .join(EncodeProfile, EncodeJob.profile_id == EncodeProfile.id)
         .join(Disc, EncodeJob.disc_id == Disc.id)
-        .where(*filters, Disc.name_confirmed == True)  # noqa: E712
+        .where(*filters)
         .order_by(EncodeJob.created_at)
         .limit(max_jobs)
     )
+    if media_type == "dvd":
+        stmt = stmt.where(Disc.name_confirmed == True)  # noqa: E712
 
     return list(session.scalars(stmt).all())

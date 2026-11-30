@@ -1115,6 +1115,7 @@ def _run_cd_job_inner(rip_job_id, device_path, fake_rip_mode, label, cfg, inject
         track_start = naive_utcnow()
         write_log_event(session_factory, "track_started", drive_label=label, disc_id=disc_id,
             working_title=working_title, track_number=track_number)
+        _update_rip_job_progress(rip_job_id, 0, stage_label, session_factory)
 
         try:
             result = run_cdparanoia(
