@@ -128,6 +128,7 @@ export const api = {
   fixStaleCdDriveAssociations: () => request("/audit/fix-stale-cd-drive-associations", { method: "POST" }),
   cleanupOrphanedWavDirs: () => request("/audit/cleanup-orphaned-wav-dirs", { method: "POST" }),
   removeOrphanedIsoDirs: () => request("/audit/cleanup-orphaned-iso-dirs", { method: "POST" }),
+  cleanupEmptyFailedRawDirs: () => request("/audit/cleanup-empty-failed-raw-dirs", { method: "POST" }),
 
   // Import
   getImportPreview: () => request("/import/preview"),

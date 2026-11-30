@@ -111,6 +111,7 @@ export default function Audit() {
   const fixCdAssoc   = useAction(api.fixStaleCdDriveAssociations);
   const cleanWavDirs = useAction(api.cleanupOrphanedWavDirs);
   const cleanIsoDirs = useAction(api.removeOrphanedIsoDirs);
+  const cleanEmptyFailedDirs = useAction(api.cleanupEmptyFailedRawDirs);
   const [isoCleanConfirm, setIsoCleanConfirm] = useState(false);
 
   function computeOpen(d) {
@@ -120,6 +121,7 @@ export default function Audit() {
     if (d.dvd?.duplicate_discs?.length > 0)            keys.add("dvd-dup-fps");
     if (d.dvd?.missing_iso_files?.length > 0)          keys.add("dvd-missing-iso");
     if (d.dvd?.orphaned_iso_dirs?.length > 0)          keys.add("dvd-orphaned-iso");
+    if (d.dvd?.empty_failed_raw_dirs?.length > 0)     keys.add("dvd-empty-failed");
     if (d.dvd?.null_raw_path?.length > 0)              keys.add("dvd-null-raw");
     if (d.dvd?.stale_drive_associations?.length > 0)   keys.add("dvd-stale-assoc");
     if (d.dvd?.missing_encode_jobs?.length > 0)        keys.add("dvd-missing-jobs");
@@ -172,6 +174,11 @@ export default function Audit() {
   async function handleCleanIsoConfirm() {
     setIsoCleanConfirm(false);
     await cleanIsoDirs.run();
+    runAudit();
+  }
+
+  async function handleCleanEmptyFailed() {
+    await cleanEmptyFailedDirs.run();
     runAudit();
   }
 
@@ -331,6 +338,25 @@ export default function Audit() {
               r.dir_name,
               <code key="path">{r.path}</code>,
               r.files.length > 0 ? r.files.join(", ") : <em>empty</em>,
+            ])} />
+        </CheckRow>
+
+        <CheckRow groupLabel="" name="Empty raw directories for failed discs"
+          count={dvd?.empty_failed_raw_dirs?.length}
+          open={o("dvd-empty-failed")} onToggle={tog("dvd-empty-failed")}
+          action={
+            <ActionRow loading={cleanEmptyFailedDirs.loading} loadingLabel="Deleting…"
+              onClick={handleCleanEmptyFailed} label="Delete Empty Directories"
+              result={cleanEmptyFailedDirs.result}
+              formatResult={(r) =>
+                r.errors > 0
+                  ? `Deleted ${r.deleted}, ${r.errors} error${r.errors !== 1 ? "s" : ""}`
+                  : `Deleted ${r.deleted} director${r.deleted !== 1 ? "ies" : "y"}`
+              } />
+          }>
+          <IssueTable columns={["Disc ID", "Title", "Path"]}
+            rows={(dvd?.empty_failed_raw_dirs ?? []).map((r) => [
+              r.disc_id, r.title, <code key="p">{r.path}</code>,
             ])} />
         </CheckRow>
 

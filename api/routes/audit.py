@@ -140,9 +140,8 @@ def cleanup_orphaned_iso_dirs():
     store_root = Path(cfg["storage"]["datastore_root"])
     dvd_raw = store_root / "dvd_store" / "raw"
 
-    all_dvd_ids = set(
-        session.scalars(select(Disc.id).where(Disc.type == DiscType.dvd)).all()
-    )
+    # Orphaned = no disc row with that id exists (any type, not just dvd).
+    all_disc_ids = set(session.scalars(select(Disc.id)).all())
 
     removed_empty = 0
     removed_nonempty = 0
@@ -151,7 +150,7 @@ def cleanup_orphaned_iso_dirs():
     if dvd_raw.exists():
         for entry in sorted(dvd_raw.iterdir()):
             if entry.is_dir() and entry.name.isdigit():
-                if int(entry.name) not in all_dvd_ids:
+                if int(entry.name) not in all_disc_ids:
                     all_files = [f for f in entry.rglob("*") if f.is_file()]
                     is_empty = len(all_files) == 0
                     try:
@@ -174,6 +173,39 @@ def cleanup_orphaned_iso_dirs():
         "removed_nonempty": removed_nonempty,
         "errors": errors,
     })
+
+
+@audit_bp.route("/cleanup-empty-failed-raw-dirs", methods=["POST"])
+def cleanup_empty_failed_raw_dirs():
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    store_root = Path(cfg["storage"]["datastore_root"])
+    dvd_raw = store_root / "dvd_store" / "raw"
+
+    deleted = 0
+    errors = 0
+
+    for disc in session.scalars(
+        select(Disc).where(
+            Disc.type == DiscType.dvd,
+            Disc.status == DiscStatus.error,
+        )
+    ).all():
+        raw_dir = dvd_raw / str(disc.id)
+        if not raw_dir.is_dir():
+            continue
+        if any(f for f in raw_dir.rglob("*") if f.is_file()):
+            continue  # has files; never auto-remove
+        try:
+            shutil.rmtree(raw_dir)
+            deleted += 1
+            log.info("Removed empty failed raw dir: %s", raw_dir)
+        except Exception as exc:
+            errors += 1
+            log.error("Failed to remove empty failed raw dir %s: %s", raw_dir, exc)
+
+    return jsonify({"deleted": deleted, "errors": errors})
 
 
 @audit_bp.route("/", methods=["GET"])
@@ -266,14 +298,16 @@ def run_audit():
             })
 
     # ── DVD: orphaned raw directories ────────────────────────────────────────
-    all_dvd_ids = set(
-        session.scalars(select(Disc.id).where(Disc.type == DiscType.dvd)).all()
-    )
+    # Orphaned = no disc row with that id exists (any type, not just dvd).
+    # Using all disc IDs keeps directories for failed discs (which may have
+    # no raw_path) from appearing here — they belong in the separate
+    # "empty raw dirs for failed discs" check below.
+    all_disc_ids = set(session.scalars(select(Disc.id)).all())
     orphaned_iso_dirs = []
     if dvd_raw.exists():
         for entry in sorted(dvd_raw.iterdir()):
             if entry.is_dir() and entry.name.isdigit():
-                if int(entry.name) not in all_dvd_ids:
+                if int(entry.name) not in all_disc_ids:
                     files = sorted(f.name for f in entry.iterdir() if f.is_file())
                     size_bytes = sum(
                         f.stat().st_size for f in entry.rglob("*") if f.is_file()
@@ -285,6 +319,24 @@ def run_audit():
                         "file_count": len(files),
                         "size_mb": round(size_bytes / 1_048_576, 1),
                     })
+
+    # ── DVD: empty raw directories for failed discs ──────────────────────────
+    # These are raw/<disc_id> dirs that exist but contain no files, belonging
+    # to discs whose rip ended in error with no usable ISO produced.
+    empty_failed_raw_dirs = []
+    for disc in session.scalars(
+        select(Disc).where(
+            Disc.type == DiscType.dvd,
+            Disc.status == DiscStatus.error,
+        )
+    ).all():
+        raw_dir = dvd_raw / str(disc.id)
+        if raw_dir.is_dir() and not any(f for f in raw_dir.rglob("*") if f.is_file()):
+            empty_failed_raw_dirs.append({
+                "disc_id": disc.id,
+                "title": _disc_title(disc),
+                "path": str(raw_dir.relative_to(store_root)),
+            })
 
     # ── DVD: terminal status with null raw_path ──────────────────────────────
     null_raw_path = [
@@ -635,6 +687,7 @@ def run_audit():
     dvd_issues = (
         len(possible_duplicates) + len(legacy_fingerprints)
         + len(duplicate_dvd_discs) + len(missing_iso_files) + len(orphaned_iso_dirs)
+        + len(empty_failed_raw_dirs)
         + len(null_raw_path) + len(stale_dvd_associations)
         + len(missing_dvd_encode_jobs) + len(duplicate_temp_names)
     )
@@ -654,6 +707,7 @@ def run_audit():
             "duplicate_discs": duplicate_dvd_discs,
             "missing_iso_files": missing_iso_files,
             "orphaned_iso_dirs": orphaned_iso_dirs,
+            "empty_failed_raw_dirs": empty_failed_raw_dirs,
             "null_raw_path": null_raw_path,
             "stale_drive_associations": stale_dvd_associations,
             "missing_encode_jobs": missing_dvd_encode_jobs,

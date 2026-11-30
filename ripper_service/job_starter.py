@@ -581,6 +581,7 @@ def _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mo
         else:
             mkv_err = _extract_mkv_error_message(result.get("log") or "", result.get("return_code"))
             _fail_job(rip_job_id, label, result, scratch_dir, session_factory, error_override=mkv_err,
+                datastore_root=cfg["storage"]["datastore_root"],
                 dvdbackup_outcome="not_run", makemkv_outcome="failed", makemkv_start=makemkv_start)
         active_jobs.unregister(rip_job_id)
         return
@@ -979,6 +980,10 @@ def _fail_job(
                 if disc.rip_quality == "dirty":
                     disc.rip_quality = None  # no usable ISO; clear stale dirty flag
                 disc.status = DiscStatus.error
+                # Remove the raw dir if it was left empty (no usable ISO produced).
+                # Never remove a non-empty dir — it may hold a partial ISO worth inspecting.
+                if datastore_root is not None:
+                    _remove_empty_raw_dir(disc.id, datastore_root)
 
         session.commit()
         logger.warning("Rip job %s (%s) failed: %s", rip_job_id, label, error_message)
@@ -1388,3 +1393,21 @@ def _cleanup_scratch_dir(scratch_dir: str) -> None:
             shutil.rmtree(scratch_dir)
     except OSError:
         logger.warning("Failed to clean up scratch dir %s", scratch_dir, exc_info=True)
+
+
+def _remove_empty_raw_dir(disc_id: int, datastore_root: str) -> None:
+    """Remove dvd_store/raw/<disc_id> if it exists and contains no files.
+
+    Called when a rip fails with no usable ISO.  Non-empty dirs are left
+    alone — they may hold a partial ISO worth manual inspection.
+    """
+    raw_dir = Path(datastore_root) / "dvd_store" / "raw" / str(disc_id)
+    if not raw_dir.is_dir():
+        return
+    if any(f for f in raw_dir.rglob("*") if f.is_file()):
+        return
+    try:
+        shutil.rmtree(raw_dir)
+        logger.info("Removed empty raw dir for failed disc #%s", disc_id)
+    except OSError as e:
+        logger.warning("Could not remove empty raw dir %s: %s", raw_dir, e)
