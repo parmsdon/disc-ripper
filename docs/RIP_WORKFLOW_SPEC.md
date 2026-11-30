@@ -80,12 +80,14 @@ disc content itself:
 ### Encode behaviour
 
 Encode jobs are created at rip completion as now, but the encoder must not start a job
-whose disc is not locked (`name_confirmed = false`). Imported discs are always
-`name_confirmed = true` and unaffected.
+whose disc is not locked (`name_confirmed = false`). This applies to both DVDs and CDs.
+Imported discs are always `name_confirmed = true` and unaffected.
 
-At lock time (see Name lock below): the ISO in `dvd_store/raw/<disc_id>/` is renamed
-to `{sanitised_temp_name}.iso` and `disc.raw_path` is updated. Only then may the encoder
-start. Encode output folder names are fixed at encode-start time and never renamed.
+At lock time (see Name lock below) for DVDs: the ISO in `dvd_store/raw/<disc_id>/` is
+renamed to `{sanitised_temp_name}.iso` and `disc.raw_path` is updated. Only then may the
+encoder start. Encode output folder names are fixed at encode-start time and never renamed.
+
+For CDs there is no ISO to rename; the name lock simply unblocks the encoder.
 
 A better re-rip (clean replaces dirty, or any re-rip succeeds): prior encode jobs are
 invalidated (output files deleted), fresh encode jobs are queued.
@@ -197,7 +199,8 @@ begins, so it persists on the disc even if MakeMKV fails. The pill condition is 
 | `rip_method = makemkv` AND `rip_reason = protected` | MakeMKV · protected | "Disc is copy-protected; ripped with MakeMKV" |
 | `rip_method = makemkv` AND `rip_reason = dirty` | MakeMKV · fallback | "dvdbackup reported read errors; re-ripped with MakeMKV" |
 | `rip_method = makemkv` AND `rip_reason = dvdbackup_failed` | MakeMKV · fallback | "dvdbackup failed; re-ripped with MakeMKV" |
-| otherwise | dvdbackup | "Ripped with dvdbackup" |
+| `disc.type = cd` | cdparanoia | "Ripped with cdparanoia" |
+| otherwise (DVD, no MakeMKV) | dvdbackup | "Ripped with dvdbackup" |
 
 ### Working-title input
 
@@ -212,8 +215,8 @@ The input is pre-filled with `disc.temp_name` if set, otherwise `disc.volume_lab
 
 **Name lock** — when `name_confirmed = true` **AND** `status ∈ {ripped, encoding, done}`:
 - Input becomes read-only; button disabled.
-- At the moment of lock: the ISO is renamed to `{sanitised_temp_name}.iso`, and the
-  encoder is unblocked (see Encode behaviour above).
+- At the moment of lock: for DVDs the ISO is renamed to `{sanitised_temp_name}.iso` and
+  the encoder is unblocked; for CDs there is no rename — the lock simply unblocks the encoder.
 - If the rip completes while the name is not confirmed (never confirmed, or an unsaved
   edit is pending): the user gets one final Confirm/Save, after which it locks.
 
@@ -263,24 +266,31 @@ of DVD / CD rows in the identification queue.
 
 ### Step 1 — Name confirmation (ripped discs only)
 
-The working title must be confirmed and locked before a disc can be matched to My Movies.
+The working title must be confirmed and locked before encodes start. Applies to both
+DVDs and CDs.
 
 - **On the drive card** while the disc is still inserted: Confirm or Save triggers
-  the lock (if the rip is complete).
+  the lock (if the rip is complete). CDs also show the ♫ button (MusicBrainz/Discogs
+  candidates); picking a candidate fills the working title, then Confirm locks it.
 - **In the Identification tab** if the disc was ejected before confirmation:
-  appears flagged "Name not confirmed"; the same input + Confirm/Save + lock behaviour
-  is available.
+  appears flagged "Name not confirmed"; the same input + ♫ + Confirm/Save + lock
+  behaviour is available.
 
 Imported ISOs are pre-confirmed (`name_confirmed = true`) because their name is
 derived from the ISO filename and there is no drive card to confirm on.
 
-### Step 2 — My Movies match
+### Step 2 — Catalogue match
 
 After name lock (or for imported discs, immediately), the disc appears in the
-Identification tab with an **Identify** button that opens the DvdIdentifyPanel
-to match it to a My Movies catalog entry.
+Identification tab with an **Identify** button:
 
-Discs already matched (`catalog_id IS NOT NULL`) do not appear in the queue.
+- **DVDs**: opens DvdIdentifyPanel to match to a My Movies catalog entry
+  (`catalog_id`).
+- **CDs**: opens CdIdentifyPanel to confirm the MusicBrainz/Discogs match
+  (`album_title`, `album_artist`, tracklist).
+
+Discs already matched (`catalog_id IS NOT NULL` for DVD, `album_title IS NOT NULL`
+for CD) do not appear in the queue.
 
 ---
 

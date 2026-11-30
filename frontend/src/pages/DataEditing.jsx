@@ -43,7 +43,7 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
     setNameValue(disc.temp_name || disc.volume_label || "");
   }, [disc.id, disc.temp_name]);
 
-  const needsName = disc.type === "dvd" && !disc.name_confirmed;
+  const needsName = !disc.name_confirmed;
   const needsCatalog = (disc.type === "dvd" && !disc.catalog_id) ||
                        (disc.type === "cd"  && !disc.album_title);
   const isCompleted = ["ripped", "encoding", "done"].includes(disc.status);
@@ -126,7 +126,7 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
           </button>
         </div>
       )}
-      {needsCatalog && (disc.type !== "dvd" || disc.name_confirmed) && (
+      {disc.name_confirmed && needsCatalog && (
         <button onClick={() => onIdentify(disc)}>Identify</button>
       )}
     </div>

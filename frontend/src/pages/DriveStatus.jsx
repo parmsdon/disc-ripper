@@ -595,7 +595,7 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
       </div>
 
       <div className="drive-row-temp-name">
-        {disc && disc.type === "dvd" && (
+        {disc && (
           <TempNameInput
             disc={disc}
             onSaved={onRefresh}
