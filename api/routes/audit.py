@@ -561,7 +561,7 @@ def run_audit():
     for disc in session.scalars(
         select(Disc).where(
             Disc.type == DiscType.cd,
-            Disc.status.in_([DiscStatus.ripped, DiscStatus.done]),
+            Disc.status.in_([DiscStatus.identifying, DiscStatus.ripped, DiscStatus.encoding, DiscStatus.done]),
             Disc.raw_path.isnot(None),
         )
     ).all():

@@ -304,15 +304,12 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
           ···
         </button>
       )}
-      {disc.type === "cd" && (
-        mbLookupStatus === "found" ||
-        (mbLookupStatus === "not_found" && disc.discogs_configured)
-      ) && (
+      {disc.type === "cd" && mbLookupStatus === "found" && (
         <button
           type="button"
           className="mb-status-btn"
           onClick={onOpenMbPopover}
-          title={mbLookupStatus === "found" ? "MusicBrainz matches available" : "No MusicBrainz matches — search Discogs"}
+          title="MusicBrainz matches available"
         >
           ♫
         </button>
@@ -551,10 +548,7 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
   }, [disc?.id]);
 
   async function handleOpenMbPopover() {
-    const fetcher = disc?.mb_lookup_status === "not_found"
-      ? api.searchDiscogs(disc.id)
-      : api.getDiscCandidates(disc.id);
-    const results = await fetcher.catch(() => []);
+    const results = await api.getDiscCandidates(disc.id).catch(() => []);
     setCandidates(results);
     setMbPopoverOpen(true);
   }
