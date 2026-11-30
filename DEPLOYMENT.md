@@ -837,6 +837,27 @@ cd /projects/ripperdev
 
 ## Notes
 
+- **Discord status board** (optional): The ripper service can maintain a
+  single message in a Discord channel that shows every drive's current state,
+  edited in-place (no notifications) and throttled to at most once every 30 s.
+
+  **Setup:**
+  1. In Discord, open the channel you want the status to appear in.
+  2. Go to **Edit Channel → Integrations → Webhooks → New Webhook**.
+  3. Give it a name (e.g. "Disc Ripper"), optionally set an avatar, then click
+     **Copy Webhook URL**.
+  4. Add the URL to your `config/<env>.yaml` (never commit this — the file is
+     gitignored):
+     ```yaml
+     discord:
+       webhook_url: "https://discord.com/api/webhooks/<id>/<token>"
+     ```
+  5. Restart the ripper service.  On its first poll with a changed drive state
+     a new message is posted; the message ID is stored in the `settings` table
+     so subsequent polls edit it in-place.
+
+  Omit the `discord:` block entirely to disable the feature.
+
 - **Discogs API token**: A personal access token is required for Discogs
   fallback lookups (used when MusicBrainz returns a fuzzy multi-disc match with
   unknown disc position). Generate one at

@@ -70,6 +70,12 @@ mymovies:
 discogs:
   token: "your_discogs_token_here"
 
+# Discord status board (optional).  One message per environment is kept
+# edited in-place so there are no channel notifications.
+# See DEPLOYMENT.md → "Discord status board" for setup steps.
+# discord:
+#   webhook_url: "https://discord.com/api/webhooks/<id>/<token>"
+
 musicbrainz:
   contact_email: "your_email@example.com"
 
