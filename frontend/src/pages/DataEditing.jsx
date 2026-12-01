@@ -33,11 +33,85 @@ function MbStatusBadge({ disc }) {
   return null;
 }
 
+function MbPopover({ candidates, onSelect, onClose }) {
+  useEffect(() => {
+    function onKey(e) { if (e.key === "Escape") onClose(); }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const hasUnknownDisc = candidates.some(
+    (c) => c.medium_count > 1 && c.medium_position == null
+  );
+
+  return (
+    <div className="mb-popover-backdrop" onClick={onClose}>
+      <div className="mb-popover" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-popover-header">
+          <span>CD matches</span>
+          <button className="mb-popover-close" onClick={onClose}>×</button>
+        </div>
+        <div className="mb-popover-list">
+          {candidates.length === 0 ? (
+            <div className="empty-state">No matches found</div>
+          ) : (
+            candidates.map((c) => {
+              const unknownDisc = c.medium_count > 1 && c.medium_position == null;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`mb-popover-item${unknownDisc ? " mb-popover-item--unknown-disc" : ""}`}
+                  onClick={() => {
+                    let title = c.title;
+                    if (c.medium_count > 1) {
+                      const suffix = c.medium_title || `Disc ${c.medium_position ?? "?"} of ${c.medium_count}`;
+                      title = `${title} (${suffix})`;
+                    }
+                    onSelect(title);
+                    onClose();
+                  }}
+                >
+                  <span className="mb-popover-title">
+                    {c.title}
+                    {c.medium_count > 1 && (
+                      <span className="mb-popover-disc">
+                        {" "}({c.medium_title || `Disc ${c.medium_position ?? "?"} of ${c.medium_count}`})
+                      </span>
+                    )}
+                    {c.source === "discogs" && (
+                      <span className="candidate-source-badge candidate-source-badge--discogs">Discogs</span>
+                    )}
+                    {c.source === "musicbrainz" && (
+                      <span className="candidate-source-badge candidate-source-badge--mb">MB</span>
+                    )}
+                  </span>
+                  <span className="mb-popover-meta">
+                    {[c.artist, c.year, c.track_count != null ? `${c.track_count} tracks` : null]
+                      .filter(Boolean).join(" · ")}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+        {hasUnknownDisc && (
+          <div className="mb-popover-unknown-disc-warning">
+            ⚠ Disc number unknown — please edit the ? in the working title before saving
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function QueueEntry({ disc, onIdentify, onRefresh }) {
   const rippedAt = formatRippedAt(disc.ripped_at);
   const [nameValue, setNameValue] = useState(disc.temp_name || disc.volume_label || "");
   const [nameSaving, setNameSaving] = useState(false);
   const [localConfirmed, setLocalConfirmed] = useState(false);
+  const [candidates, setCandidates] = useState(null);
+  const [mbPopoverOpen, setMbPopoverOpen] = useState(false);
 
   // Sync when this entry re-renders after a save.
   useEffect(() => {
@@ -45,6 +119,14 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
   }, [disc.id, disc.temp_name]);
 
   useEffect(() => { setLocalConfirmed(false); }, [disc.id, disc.name_confirmed]);
+
+  useEffect(() => { setCandidates(null); setMbPopoverOpen(false); }, [disc.id]);
+
+  async function handleOpenMbPopover() {
+    const results = await api.getDiscCandidates(disc.id).catch(() => []);
+    setCandidates(results);
+    setMbPopoverOpen(true);
+  }
 
   const needsName = !disc.name_confirmed && !localConfirmed;
   const needsCatalog = (disc.type === "dvd" && !disc.catalog_id) ||
@@ -125,6 +207,21 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
             onChange={(e) => handleNameChange(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && !nameBtnDisabled && handleConfirmName()}
           />
+          {disc.type === "cd" && disc.mb_lookup_status === "pending" && (
+            <button type="button" className="mb-status-btn" disabled title="Looking up in MusicBrainz…">
+              ···
+            </button>
+          )}
+          {disc.type === "cd" && disc.mb_lookup_status === "found" && (
+            <button
+              type="button"
+              className="mb-status-btn"
+              onClick={handleOpenMbPopover}
+              title="MusicBrainz matches available"
+            >
+              ♫
+            </button>
+          )}
           <button
             className={nameBtnClass}
             onClick={handleConfirmName}
@@ -133,6 +230,13 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
             {nameBtnLabel}
           </button>
         </div>
+      )}
+      {mbPopoverOpen && candidates && (
+        <MbPopover
+          candidates={candidates}
+          onSelect={(title) => handleNameChange(title)}
+          onClose={() => setMbPopoverOpen(false)}
+        />
       )}
       {effectivelyConfirmed && needsCatalog && (
         <button onClick={() => onIdentify(disc)}>Identify</button>
