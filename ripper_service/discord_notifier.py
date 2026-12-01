@@ -31,7 +31,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
-from common.models import Disc, DiscStatus, Drive, JobStatus, RipJob, Setting
+from common.models import Disc, Drive, JobStatus, RipJob, Setting
+from ripper_service.disc_status_text import rip_detail
 
 logger = logging.getLogger(__name__)
 
@@ -73,40 +74,16 @@ def _ripping_state_label(session) -> str:
 
 
 def _drive_line(drive: Drive, disc: Disc | None, rip_job: RipJob | None) -> str:
-    dtype = drive.drive_type.value.upper() if drive.drive_type else "?"
     label = drive.label or drive.device_path
 
     if not drive.media_present or disc is None:
+        dtype = drive.drive_type.value.upper() if drive.drive_type else "?"
         return f"**{label}** ({dtype}) — Idle"
 
+    # Use the disc's actual media type, not the drive's capability hint.
+    dtype = disc.type.value.upper() if disc.type else "?"
     title = disc.temp_name or disc.volume_label or f"disc #{disc.id}"
-    status = disc.status
-
-    if status == DiscStatus.queued:
-        detail = "Queued"
-    elif status == DiscStatus.ripping:
-        method = disc.rip_method or "dvdbackup"
-        if rip_job and rip_job.progress_percent is not None:
-            detail = f"Ripping {rip_job.progress_percent}% · {method}"
-        else:
-            detail = f"Ripping · {method}"
-    elif status == DiscStatus.building:
-        detail = "Building ISO"
-    elif status in (DiscStatus.ripped, DiscStatus.identifying, DiscStatus.encoding, DiscStatus.done):
-        if disc.rip_quality == "dirty":
-            detail = "Dirty"
-        elif disc.rip_quality == "clean":
-            detail = "Clean"
-        else:
-            detail = "Done"
-    elif status == DiscStatus.error:
-        detail = "Failed"
-    elif status == DiscStatus.cancelled:
-        detail = "Not ripped"
-    elif status == DiscStatus.protected:
-        detail = "Protected"
-    else:
-        detail = status.value
+    detail = rip_detail(disc, rip_job)
 
     return f"**{label}** ({dtype}) — *{title}* — {detail}"
 
