@@ -132,6 +132,18 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
     setMbPopoverOpen(true);
   }
 
+  async function handleSelectFromPopover(title) {
+    setNameValue(title);
+    setMbPopoverOpen(false);
+    try {
+      await api.saveTempName(disc.id, title.trim() || null);
+      setLocalConfirmed(true);
+      onRefresh();
+    } catch (e) {
+      console.error("Auto-save from popover failed:", e);
+    }
+  }
+
   const needsName = !disc.name_confirmed && !localConfirmed;
   const needsCatalog = (disc.type === "dvd" && !disc.catalog_id) ||
                        (disc.type === "cd"  && !disc.album_title);
@@ -166,13 +178,25 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
     }
   }
 
-  let nameBtnLabel, nameBtnClass;
-  if (nameSaving) { nameBtnLabel = "Saving…"; nameBtnClass = "confirm-btn prominent"; }
-  else if (isUnchanged && effectivelyConfirmed) { nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn confirmed"; }
-  else if (isUnchanged) { nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn prominent"; }
-  else { nameBtnLabel = "Save"; nameBtnClass = "confirm-btn prominent"; }
-
-  const nameBtnDisabled = nameSaving || !hasNameValue || (isUnchanged && effectivelyConfirmed);
+  let nameBtnLabel, nameBtnClass, nameBtnDisabled;
+  if (disc.type === "cd") {
+    nameBtnLabel = nameSaving ? "Saving…" : "Save";
+    if (isLocked) {
+      nameBtnClass = "confirm-btn confirmed"; nameBtnDisabled = true;
+    } else if (isUnchanged || !hasNameValue) {
+      nameBtnClass = "confirm-btn"; nameBtnDisabled = true;
+    } else {
+      nameBtnClass = "confirm-btn prominent"; nameBtnDisabled = nameSaving;
+    }
+  } else if (nameSaving) {
+    nameBtnLabel = "Saving…"; nameBtnClass = "confirm-btn prominent"; nameBtnDisabled = false;
+  } else if (isUnchanged && effectivelyConfirmed) {
+    nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn confirmed"; nameBtnDisabled = true;
+  } else if (isUnchanged) {
+    nameBtnLabel = "Confirm"; nameBtnClass = "confirm-btn prominent"; nameBtnDisabled = !hasNameValue;
+  } else {
+    nameBtnLabel = "Save"; nameBtnClass = "confirm-btn prominent"; nameBtnDisabled = !hasNameValue;
+  }
 
   const isFailed = disc.status === "error" || disc.status === "protected";
   const displayTitle = disc.temp_name || disc.volume_label || `disc_${disc.id}`;
@@ -248,7 +272,7 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
       {mbPopoverOpen && candidates && (
         <MbPopover
           candidates={candidates}
-          onSelect={(title) => handleNameChange(title)}
+          onSelect={handleSelectFromPopover}
           onClose={() => setMbPopoverOpen(false)}
           locked={isLocked}
         />

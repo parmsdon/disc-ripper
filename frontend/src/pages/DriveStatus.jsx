@@ -207,13 +207,10 @@ const _NAMEABLE_DISC_STATUSES = ["queued", "ripping", "building", "identifying",
 
 // value/onChange are lifted to DrivePanel so the MB popover can pre-fill it.
 // mbLookupStatus/onOpenMbPopover drive the small indicator button next to the input.
-function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenMbPopover }) {
+function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenMbPopover, localConfirmed, setLocalConfirmed }) {
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [conflict, setConflict] = useState(null);
-  const [localConfirmed, setLocalConfirmed] = useState(false);
-
-  useEffect(() => { setLocalConfirmed(false); }, [disc.id, disc.name_confirmed]);
 
   // Duplicate-name check for DVDs (fires when value differs from saved temp_name).
   useEffect(() => {
@@ -275,7 +272,19 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
 
   // Button label and style
   let btnLabel, btnClass, btnDisabled;
-  if (isLocked) {
+  if (disc.type === "cd") {
+    btnLabel = saving ? "Saving…" : "Save";
+    if (isLocked) {
+      btnClass = "confirm-btn confirmed";
+      btnDisabled = true;
+    } else if (isUnchanged || !hasValue) {
+      btnClass = "confirm-btn";
+      btnDisabled = true;
+    } else {
+      btnClass = "confirm-btn prominent";
+      btnDisabled = saving;
+    }
+  } else if (isLocked) {
     btnLabel = "Confirm";
     btnClass = "confirm-btn confirmed";
     btnDisabled = true;
@@ -544,17 +553,31 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
   const [tempNameValue, setTempNameValue] = useState("");
   const [mbPopoverOpen, setMbPopoverOpen] = useState(false);
   const [candidates, setCandidates] = useState(null);
+  const [localConfirmed, setLocalConfirmed] = useState(false);
 
   useEffect(() => {
     setTempNameValue(disc?.temp_name || disc?.volume_label || "");
     setMbPopoverOpen(false);
     setCandidates(null);
+    setLocalConfirmed(false);
   }, [disc?.id]);
 
   async function handleOpenMbPopover() {
     const results = await api.getDiscCandidates(disc.id).catch(() => []);
     setCandidates(results);
     setMbPopoverOpen(true);
+  }
+
+  async function handleSelectFromPopover(title) {
+    setTempNameValue(title);
+    setMbPopoverOpen(false);
+    try {
+      await api.saveTempName(disc.id, title.trim() || null);
+      setLocalConfirmed(true);
+      onRefresh();
+    } catch {
+      // save failed — value stays in box, Save button active for manual retry
+    }
   }
 
   return (
@@ -619,6 +642,8 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
             onChange={setTempNameValue}
             mbLookupStatus={disc.mb_lookup_status}
             onOpenMbPopover={handleOpenMbPopover}
+            localConfirmed={localConfirmed}
+            setLocalConfirmed={setLocalConfirmed}
           />
         )}
       </div>
@@ -630,12 +655,12 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
       {mbPopoverOpen && candidates && (
         <MbPopover
           candidates={candidates}
-          onSelect={setTempNameValue}
+          onSelect={handleSelectFromPopover}
           onClose={() => setMbPopoverOpen(false)}
           locked={
             disc != null &&
             ["ripped", "encoding", "done"].includes(disc.status) &&
-            (disc.name_confirmed ?? false) &&
+            (disc.name_confirmed || localConfirmed) &&
             tempNameValue.trim() === (disc.temp_name || "").trim()
           }
         />

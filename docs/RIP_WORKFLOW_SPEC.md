@@ -205,20 +205,31 @@ begins, so it persists on the disc even if MakeMKV fails. The pill condition is 
 ### Working-title input
 
 The input is pre-filled with `disc.temp_name` if set, otherwise `disc.volume_label`.
+The input and the ♫ button (CDs) are visible and usable from disc detection through
+the entire rip (`queued`, `ripping`, `building`, …), not only after the rip completes.
 
-**States:**
+**DVD states:**
 - Input text unchanged, `name_confirmed = false` → **Confirm** button, active (blue).
 - Input text edited (differs from saved name) → **Save** button, active (same blue).
   Editing also immediately unconfirms on the server (`name_confirmed = false`).
 - After Confirm or Save (`name_confirmed = true`, input unchanged, rip not yet complete)
   → **Confirm** disabled/greyed. Stays greyed until text is edited again.
 
+**CD states** (simpler — name is set via ♫ auto-save or typed then saved):
+- Input text unchanged (or empty) → **Save** button disabled/greyed.
+- Input text edited (differs from saved name) → **Save** button active (blue).
+  Editing also immediately unconfirms on the server (`name_confirmed = false`).
+- Picking a candidate from ♫ saves immediately (sets `temp_name` and
+  `name_confirmed = true`) with no extra click. The Save button returns to greyed.
+- After Save (`name_confirmed = true`, input unchanged) → **Save** disabled/greyed.
+
 **Name lock** — when `name_confirmed = true` **AND** `status ∈ {ripped, encoding, done}`:
-- Input becomes read-only; button disabled.
+- Input becomes read-only; Save/Confirm button disabled; ♫ opens read-only (candidates
+  visible but not selectable).
 - At the moment of lock: for DVDs the ISO is renamed to `{sanitised_temp_name}.iso` and
   the encoder is unblocked; for CDs there is no rename — the lock simply unblocks the encoder.
 - If the rip completes while the name is not confirmed (never confirmed, or an unsaved
-  edit is pending): the user gets one final Confirm/Save, after which it locks.
+  edit is pending): the user gets one final Save, after which it locks.
 
 Same lock behaviour in the Identification queue for discs ejected unconfirmed.
 
@@ -269,11 +280,11 @@ of DVD / CD rows in the identification queue.
 The working title must be confirmed and locked before encodes start. Applies to both
 DVDs and CDs.
 
-- **On the drive card** while the disc is still inserted: Confirm or Save triggers
-  the lock (if the rip is complete). CDs also show the ♫ button (MusicBrainz/Discogs
-  candidates); picking a candidate fills the working title, then Confirm locks it.
+- **On the drive card** while the disc is still inserted: Save triggers the lock (if the
+  rip is complete). CDs also show the ♫ button (MusicBrainz/Discogs candidates); picking
+  a candidate auto-saves and locks immediately if the rip is complete.
 - **In the Identification tab** if the disc was ejected before confirmation:
-  appears flagged "Name not confirmed"; the same input + ♫ + Confirm/Save + lock
+  appears flagged "Name not confirmed"; the same input + ♫ + Save + lock
   behaviour is available.
 
 Imported ISOs are pre-confirmed (`name_confirmed = true`) because their name is
