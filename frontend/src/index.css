@@ -2052,6 +2052,20 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.mb-popover-locked-note {
+  padding: 5px 14px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--panel-border);
+  flex-shrink: 0;
+}
+
+.mb-popover-item:disabled {
+  opacity: 0.55;
+  cursor: default;
+  pointer-events: none;
+}
+
 /* Source badges for MB vs Discogs candidates */
 .candidate-source-badge {
   display: inline-block;

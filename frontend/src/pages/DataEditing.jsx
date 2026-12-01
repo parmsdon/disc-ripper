@@ -33,7 +33,7 @@ function MbStatusBadge({ disc }) {
   return null;
 }
 
-function MbPopover({ candidates, onSelect, onClose }) {
+function MbPopover({ candidates, onSelect, onClose, locked = false }) {
   useEffect(() => {
     function onKey(e) { if (e.key === "Escape") onClose(); }
     document.addEventListener("keydown", onKey);
@@ -51,6 +51,9 @@ function MbPopover({ candidates, onSelect, onClose }) {
           <span>CD matches</span>
           <button className="mb-popover-close" onClick={onClose}>×</button>
         </div>
+        {locked && (
+          <div className="mb-popover-locked-note">Name confirmed — read only</div>
+        )}
         <div className="mb-popover-list">
           {candidates.length === 0 ? (
             <div className="empty-state">No matches found</div>
@@ -61,8 +64,9 @@ function MbPopover({ candidates, onSelect, onClose }) {
                 <button
                   key={c.id}
                   type="button"
+                  disabled={locked}
                   className={`mb-popover-item${unknownDisc ? " mb-popover-item--unknown-disc" : ""}`}
-                  onClick={() => {
+                  onClick={locked ? undefined : () => {
                     let title = c.title;
                     if (c.medium_count > 1) {
                       const suffix = c.medium_title || `Disc ${c.medium_position ?? "?"} of ${c.medium_count}`;
@@ -231,11 +235,22 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
           </button>
         </div>
       )}
+      {isLocked && disc.type === "cd" && disc.mb_lookup_status === "found" && (
+        <button
+          type="button"
+          className="mb-status-btn"
+          onClick={handleOpenMbPopover}
+          title="MusicBrainz matches — read only"
+        >
+          ♫
+        </button>
+      )}
       {mbPopoverOpen && candidates && (
         <MbPopover
           candidates={candidates}
           onSelect={(title) => handleNameChange(title)}
           onClose={() => setMbPopoverOpen(false)}
+          locked={isLocked}
         />
       )}
       {effectivelyConfirmed && needsCatalog && (
