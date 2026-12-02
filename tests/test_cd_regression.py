@@ -30,6 +30,7 @@ Scenarios:
  22.  keep_best_no_improvement              – _record_track_result: imperfect→failed keeps imperfect  [Step D]
  23.  rerip_only_improved_tracks_superseded – only quality-improved tracks get superseded encodes      [Step D]
  24.  per_track_wav_deleted_after_flac      – per-track WAV deleted once that track's FLAC is done    [Step G]
+ 25.  failed_to_imperfect_gets_fresh_encodes – failed→imperfect improvement supersedes stale encodes  [Step D fix]
 """
 import os
 import tempfile
@@ -787,12 +788,12 @@ def test_cd_keep_best_no_improvement(db):
 
 def test_cd_rerip_only_improved_tracks_superseded(db, _cd_profile_id):
     """
-    Both tracks were re-ripped (ripped_track_numbers=[1, 2]).
-    Track1 stays imperfect (not improved) — its encode must NOT be superseded.
-    Track2 improves to good — its encode MUST be superseded.
+    Track1 was not ripped this run (not improved — stays imperfect); its encode
+    must NOT be superseded. Track2 improves to good and IS in ripped_track_numbers;
+    its encode MUST be superseded.
 
-    Currently: _finish_cd_job supersedes all ripped tracks regardless of improvement.
-    After Step D: only the improved tracks' encodes are superseded.
+    _run_cd_job_inner only adds tracks to ripped_in_this_run when improved=True,
+    so tracks not in ripped_track_numbers never got a WAV replacement this run.
     """
     session, factory, drive_id, cfg, root = db
     disc = make_cd_disc(session, drive_id, status=DiscStatus.ripped, quality="dirty",
@@ -806,25 +807,24 @@ def test_cd_rerip_only_improved_tracks_superseded(db, _cd_profile_id):
     enc2 = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
                      track_id=tracks[1].id, status=JobStatus.done)
     session.add(enc1); session.add(enc2)
-    # Re-rip: track1 still imperfect (no improvement), track2 → good (improved)
+    # Re-rip: only track2 was ripped and improved to good; track1 not ripped this run
     tracks[1].rip_quality = RipQuality.good
     rerip_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.running)
     disc.status = DiscStatus.ripping
     session.commit()
 
-    # Both tracks were ripped in this run, but only track2 improved
+    # Only track2 improved and is in ripped_track_numbers
     _finish_cd_job(rerip_job.id, "Drive 1", disc.id, factory,
-                   ripped_track_numbers=[tracks[0].track_number, tracks[1].track_number],
+                   ripped_track_numbers=[tracks[1].track_number],
                    cfg=cfg)
 
     session.expire_all()
     enc1_after = session.get(EncodeJob, enc1.id)
     enc2_after = session.get(EncodeJob, enc2.id)
 
-    # Desired: track1 not improved → encode stays done (not superseded)
-    # Current: enc1 is superseded (all ripped_track_numbers are invalidated unconditionally)
+    # track1 not in ripped_track_numbers → its encode untouched
     assert enc1_after.status == JobStatus.done, (
-        "encode for non-improved re-ripped track must stay done, not be superseded"
+        "encode for track not in ripped_track_numbers must stay done"
     )
     # track2 improved → its encode is superseded
     assert enc2_after.status == JobStatus.superseded, (
@@ -872,3 +872,51 @@ def test_cd_per_track_wav_deleted_after_flac(db, _cd_profile_id):
     # Desired: track 1's WAV gone, track 2's WAV still present
     assert not wav1.exists(), "WAV for FLAC-complete track must be deleted"
     assert wav2.exists(), "WAV for not-yet-encoded track must be kept"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 25: failed→imperfect improvement triggers fresh encode jobs [Step D]
+# ---------------------------------------------------------------------------
+
+def test_cd_failed_to_imperfect_gets_fresh_encodes(db, _cd_profile_id):
+    """
+    A track that was previously failed and is re-ripped as imperfect gains
+    usable audio for the first time. _finish_cd_job must supersede any stale
+    encode jobs for that track (here: a done encode left over from a prior
+    partial run) and queue a fresh one.
+    """
+    session, factory, drive_id, cfg, root = db
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.ripped, quality="dirty",
+                        temp_name="Test Album", name_confirmed=True)
+    tracks = sorted(disc.tracks, key=lambda t: t.track_number)
+
+    # Prior state: track1=failed, track2=good with a done encode
+    tracks[0].rip_quality = RipQuality.failed
+    tracks[1].rip_quality = RipQuality.good
+    stale_enc = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
+                          track_id=tracks[0].id, status=JobStatus.done)
+    enc2 = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
+                     track_id=tracks[1].id, status=JobStatus.done)
+    session.add(stale_enc)
+    session.add(enc2)
+
+    # Re-rip: track1 improves from failed → imperfect; track2 untouched
+    tracks[0].rip_quality = RipQuality.imperfect
+    rerip_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    disc.status = DiscStatus.ripping
+    session.commit()
+
+    _finish_cd_job(rerip_job.id, "Drive 1", disc.id, factory,
+                   ripped_track_numbers=[tracks[0].track_number],
+                   cfg=cfg)
+
+    session.expire_all()
+    stale_after = session.get(EncodeJob, stale_enc.id)
+    enc2_after  = session.get(EncodeJob, enc2.id)
+
+    assert stale_after.status == JobStatus.superseded, (
+        "failed→imperfect track gains usable audio; its stale encode must be superseded"
+    )
+    assert enc2_after.status == JobStatus.done, (
+        "untouched track2 encode must remain done"
+    )

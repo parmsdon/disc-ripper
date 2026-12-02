@@ -1293,10 +1293,12 @@ def _finish_cd_job(rip_job_id, label, disc_id, session_factory, ripped_track_num
         if cfg and ripped_track_numbers:
             datastore_root = cfg["storage"]["datastore_root"]
             ripped_set = set(ripped_track_numbers)
-            # Only supersede encodes for tracks whose quality improved to 'good'.
-            # Tracks that were ripped but stayed imperfect keep their existing encodes.
+            # Supersede encodes for any track whose quality improved (good or imperfect).
+            # failed→imperfect gains usable audio so must get fresh encode jobs.
+            # Tracks not in ripped_set had no improvement this run; leave their encodes alone.
             improved_ids = [t.id for t in disc.tracks
-                            if t.track_number in ripped_set and t.rip_quality == RipQuality.good]
+                            if t.track_number in ripped_set
+                            and t.rip_quality in (RipQuality.good, RipQuality.imperfect)]
             n_inv, n_running = invalidate_encode_jobs_for_rerip(
                 session, disc_id, datastore_root, track_ids=improved_ids,
             )
