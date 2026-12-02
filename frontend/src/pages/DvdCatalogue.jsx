@@ -71,24 +71,25 @@ export default function DvdCatalogue() {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
-  const [ripStatus, setRipStatus] = useState(null);   // null | "ripped" | "unripped"
-  const [idStatus, setIdStatus] = useState(null);     // null | "identified" | "unidentified"
-  const [mmStatus, setMmStatus] = useState(null);     // null | "matched" | "unmatched"
-  const [quality, setQuality] = useState(null);       // null | "clean_dvdbackup" | "clean_makemkv" | "dirty" | "failed" | "not_ripped" | "legacy"
+  const [group1, setGroup1] = useState(null);    // null | "ripped" | "unripped" | "matched" | "unmatched"
+  const [idStatus, setIdStatus] = useState(null); // null | "identified" | "unidentified"
+  const [quality, setQuality] = useState(null);   // null | "clean" | "dirty" | "failed" | "legacy"
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("collection");
 
-  const fetchRows = useCallback((rs, is, ms, q, s, so) => {
-    api.getDvdCatalogue({ ripStatus: rs, idStatus: is, mmStatus: ms, quality: q, search: s, sort: so })
+  const fetchRows = useCallback((g1, is, q, s, so) => {
+    const rp = ["ripped", "unripped"].includes(g1) ? g1 : null;
+    const mp = ["matched", "unmatched"].includes(g1) ? g1 : null;
+    api.getDvdCatalogue({ ripStatus: rp, idStatus: is, mmStatus: mp, quality: q, search: s, sort: so })
       .then((data) => { setRows(data); setLoadError(null); })
       .catch((e) => setLoadError(e.message))
       .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
-    const handle = setTimeout(() => fetchRows(ripStatus, idStatus, mmStatus, quality, search, sort), SEARCH_DEBOUNCE_MS);
+    const handle = setTimeout(() => fetchRows(group1, idStatus, quality, search, sort), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(handle);
-  }, [ripStatus, idStatus, mmStatus, quality, search, sort, fetchRows]);
+  }, [group1, idStatus, quality, search, sort, fetchRows]);
 
   const refreshSyncStatus = useCallback(() => {
     api.getSyncStatus().then(setSyncStatus).catch(() => {});
@@ -101,11 +102,11 @@ export default function DvdCatalogue() {
     pollRef.current = setInterval(() => {
       api.getSyncStatus().then((data) => {
         setSyncStatus(data);
-        if (!data.running) fetchRows(ripStatus, idStatus, mmStatus, quality, search, sort);
+        if (!data.running) fetchRows(group1, idStatus, quality, search, sort);
       }).catch(() => {});
     }, POLL_INTERVAL_MS);
     return () => clearInterval(pollRef.current);
-  }, [syncStatus?.running, fetchRows, ripStatus, idStatus, mmStatus, quality, search]);
+  }, [syncStatus?.running, fetchRows, group1, idStatus, quality, search]);
 
   const [deleteDiscId, setDeleteDiscId] = useState(null);
 
@@ -167,69 +168,38 @@ export default function DvdCatalogue() {
         <h2>DVD Catalogue</h2>
         <div className="catalogue-toolbar">
           <div className="catalogue-filter-groups">
-            <div className="catalogue-filter-group-labeled">
-              <span className="catalogue-filter-group-label">Rip:</span>
-              <div className="catalogue-filters">
-                {[[null, "All"], ["ripped", "Ripped"], ["unripped", "Unripped"]].map(([key, label]) => (
-                  <button
-                    key={key ?? "all"}
-                    className={`catalogue-filter-btn${ripStatus === key ? " active" : ""}`}
-                    onClick={() => { setRipStatus(key); setLoading(true); }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+            <div className="catalogue-filters">
+              {[[null, "All"], ["ripped", "Ripped"], ["unripped", "Unripped"], ["matched", "Matched"], ["unmatched", "Unmatched"]].map(([key, label]) => (
+                <button
+                  key={key ?? "all"}
+                  className={`catalogue-filter-btn${group1 === key ? " active" : ""}`}
+                  onClick={() => { setGroup1(key); setLoading(true); }}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
-            <div className="catalogue-filter-group-labeled">
-              <span className="catalogue-filter-group-label">My Movies:</span>
-              <div className="catalogue-filters">
-                {[[null, "All"], ["matched", "Matched"], ["unmatched", "Unmatched"]].map(([key, label]) => (
-                  <button
-                    key={key ?? "all"}
-                    className={`catalogue-filter-btn${mmStatus === key ? " active" : ""}`}
-                    onClick={() => { setMmStatus(key); setLoading(true); }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+            <div className="catalogue-filters">
+              {[[null, "All"], ["identified", "Identified"], ["unidentified", "Unidentified"]].map(([key, label]) => (
+                <button
+                  key={key ?? "all"}
+                  className={`catalogue-filter-btn${idStatus === key ? " active" : ""}`}
+                  onClick={() => { setIdStatus(key); setLoading(true); }}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
-            <div className="catalogue-filter-group-labeled">
-              <span className="catalogue-filter-group-label">Identification:</span>
-              <div className="catalogue-filters">
-                {[[null, "All"], ["identified", "Identified"], ["unidentified", "Unidentified"]].map(([key, label]) => (
-                  <button
-                    key={key ?? "all"}
-                    className={`catalogue-filter-btn${idStatus === key ? " active" : ""}`}
-                    onClick={() => { setIdStatus(key); setLoading(true); }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="catalogue-filter-group-labeled">
-              <span className="catalogue-filter-group-label">Quality:</span>
-              <div className="catalogue-filters">
-                {[
-                  [null, "All"],
-                  ["clean_dvdbackup", "Clean · dvdbackup"],
-                  ["clean_makemkv", "Clean · MakeMKV"],
-                  ["dirty", "Dirty"],
-                  ["failed", "Failed"],
-                  ["not_ripped", "Not ripped"],
-                  ["legacy", "Legacy"],
-                ].map(([key, label]) => (
-                  <button
-                    key={key ?? "all"}
-                    className={`catalogue-filter-btn${quality === key ? " active" : ""}`}
-                    onClick={() => { setQuality(key); setLoading(true); }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+            <div className="catalogue-filters">
+              {[[null, "All"], ["clean", "Clean"], ["dirty", "Dirty"], ["failed", "Failed"], ["legacy", "Legacy"]].map(([key, label]) => (
+                <button
+                  key={key ?? "all"}
+                  className={`catalogue-filter-btn${quality === key ? " active" : ""}`}
+                  onClick={() => { setQuality(key); setLoading(true); }}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
           <div className="catalogue-filters">

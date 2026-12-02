@@ -205,7 +205,7 @@ def dvd_catalogue():
     id_status  = request.args.get("id_status",  "").strip() or None   # "identified" | "unidentified"
     mm_status  = request.args.get("mm_status",  "").strip() or None   # "matched" | "unmatched"
     search     = request.args.get("search", "").strip()
-    quality    = request.args.get("quality",  "").strip() or None     # "clean_dvdbackup" | "clean_makemkv" | "dirty" | "failed" | "not_ripped" | "legacy"
+    quality    = request.args.get("quality",  "").strip() or None     # "clean" | "dirty" | "failed" | "legacy"
 
     # Legacy single ?filter= shim so old bookmarks / callers still work.
     _legacy = request.args.get("filter", "").strip()
@@ -227,16 +227,12 @@ def dvd_catalogue():
         return q.where(Catalog.title.ilike(f"%{search}%")) if search else q
 
     def _apply_quality_filter(q):
-        if quality == "clean_dvdbackup":
-            return q.where(Disc.rip_quality == "clean", Disc.rip_method != "makemkv")
-        if quality == "clean_makemkv":
-            return q.where(Disc.rip_quality == "clean", Disc.rip_method == "makemkv")
+        if quality == "clean":
+            return q.where(Disc.rip_quality == "clean")
         if quality == "dirty":
             return q.where(Disc.rip_quality == "dirty")
         if quality == "failed":
             return q.where(Disc.status == DiscStatus.error)
-        if quality == "not_ripped":
-            return q.where(Disc.status == DiscStatus.cancelled)
         if quality == "legacy":
             return q.where(Disc.imported == True)   # noqa: E712
         return q
