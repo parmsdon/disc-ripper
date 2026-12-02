@@ -44,6 +44,86 @@ Protected scan (HandBrakeCLI)?
             └── not configured → Failed          [method: dvdbackup]
 ```
 
+### CD rip workflow
+
+#### Insertion and reinsertion
+
+| Prior state | Action |
+|---|---|
+| **Unknown** | Create `Disc` (type=cd), `CDTrack` rows from TOC, `RipJob`. Trigger MB lookup. |
+| **Active** (`queued`/`ripping`) | Update `disc.drive_id`. Re-trigger MB lookup if `mb_lookup_status ∈ {None, error}`. No new job. |
+| **Clean** (all tracks good, `rip_quality = "clean"`) | Update `disc.drive_id`. No new job. |
+| **Non-clean** (`rip_quality = "dirty"`, `status = error`, or `status = cancelled`) | Update `disc.drive_id`. Auto-queue new `RipJob` targeting non-good tracks. |
+
+A "non-good" track is one with `rip_quality ∈ {imperfect, failed, None}`.  Good tracks are skipped;
+their `rip_quality` is not changed.
+
+#### MusicBrainz / Discogs lookup
+
+Triggered on insertion of an unknown disc, and on reinsertion when `mb_lookup_status ∈ {None, error}`.
+Runs in a background thread; never blocks the poll loop.
+
+- MB lookup by disc ID (`musicbrainzngs`).  Each result stored as a `LookupCandidate` (source=musicbrainz).
+- **Discogs fallback**: triggered automatically when MB returns results but `mb_medium_position is None AND
+  mb_medium_count > 1` (fuzzy multi-disc match — MB found the album but could not confirm which disc in the
+  set this physical disc is).  Each disc in the Discogs set stored as a separate `LookupCandidate`
+  (source=discogs).  Discogs identification syncs `mb_medium_position`/`mb_medium_count` for tagging.
+- HTTP backoff: `[0, 5, 15, 60]` s on 503/429/network errors.
+
+#### Track rip loop
+
+For each non-good `CDTrack` in ascending track order:
+
+1. Run `cdparanoia` on that track.
+2. Determine per-track outcome: `good` / `imperfect` / `failed`.
+3. **Keep-best-result per track**: update `track.rip_quality` only if the new result is better than
+   the stored one (`good > imperfect > failed > None`).
+4. **Track failure does not abort the disc**: a timeout or non-zero exit marks that track `failed` and
+   the loop continues with the next track.  `_fail_cd_job` is never called mid-loop.
+5. After each track, WAV is moved to NFS: `cd_store/raw/{disc_id}/track{NN:02d}.wav`.
+
+#### CD disc outcomes
+
+Determined after all tracks in the loop have been attempted:
+
+| Outcome | Condition | `disc.rip_quality` | `disc.status` |
+|---|---|---|---|
+| **Clean** | All tracks `good` | `"clean"` | `ripped` |
+| **Dirty** | ≥1 track imperfect or failed; ≥1 track usable (good or imperfect) | `"dirty"` | `ripped` |
+| **Failed** | All tracks `failed` — no usable audio | `None` | `error` |
+
+`disc.status` is **always set to `ripped`** (or `error`) at rip completion.  The `identifying` status
+is not used for CDs; unnamed discs appear in the Identification queue by virtue of
+`album_title IS NULL OR name_confirmed = false`.
+
+#### CD naming and name lock
+
+- Working-title input and ♫ button are visible and usable from detection onwards (queued, ripping, ripped).
+- **♫ pick always auto-saves** `temp_name` and sets `name_confirmed = true` immediately, regardless of
+  whether the rip is complete.  No extra Save click required.
+- **Typing + Save** works at any time.  Editing calls `PATCH unconfirm` (clears `name_confirmed`).
+- **Name lock** = `name_confirmed = true` AND `status ∈ {ripped, encoding, done}`.
+  At lock: for CDs there is no ISO to rename; the lock simply unblocks the encoder.
+
+#### CD encodes
+
+- One `EncodeJob` per enabled profile per `CDTrack`, created at rip completion.
+- Gated on name lock: jobs are queued at rip completion but the encoder will not start them until locked.
+- **Re-rip tracks** (tracks that were non-good and received a new rip result): prior encode jobs are
+  invalidated (output files deleted), fresh encode jobs queued.
+- **Skipped tracks** (already good, not re-ripped): existing encode jobs are untouched.
+
+#### WAV lifecycle
+
+Raw WAVs at `cd_store/raw/{disc_id}/` are deleted **per track** once that track's FLAC encode job
+completes (`status = done`).  WAV deletion is not deferred to whole-disc completion; each track's WAV
+is removed as soon as its FLAC is done, independent of other tracks.
+
+If a track's FLAC encode was invalidated by a re-rip, the WAV is kept until the replacement FLAC
+encode completes.
+
+---
+
 ### Keep-best-result rule
 
 When a re-rip fails (any path → `_fail_job`) **or is cancelled**:
