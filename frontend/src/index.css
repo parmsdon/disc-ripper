@@ -1138,9 +1138,22 @@ button:disabled {
 
 .catalogue-filter-groups {
   display: flex;
-  gap: 12px;
+  gap: 0;
+  row-gap: 6px;
   flex-wrap: wrap;
   align-items: center;
+}
+
+/* Thin vertical divider + ~3× button gap between filter groups */
+.catalogue-filter-groups > .catalogue-filters + .catalogue-filters {
+  margin-left: 9px;
+  padding-left: 9px;
+  border-left: 1px solid var(--panel-border);
+}
+
+/* Push sort buttons + search to the right end of the toolbar */
+.catalogue-toolbar > .catalogue-filters {
+  margin-left: auto;
 }
 
 .catalogue-filter-group-labeled {
