@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from common.config import load_config, get_db_url
 from common.encode_queue import create_encode_jobs
-from common.models import CDTrack, EncodeJob, EncodeProfile, JobStatus, RipQuality, naive_utcnow
+from common.models import CDTrack, Disc, EncodeJob, EncodeProfile, JobStatus, RipQuality, naive_utcnow
 from encoder_service import process_registry
 
 logger = logging.getLogger(__name__)
@@ -286,71 +286,36 @@ def encode_mp3(
         return False
 
 
-def _cleanup_wavs_if_flac_complete(
-    disc_id: int, disc_raw_path: str | None, datastore_root: str, session_factory
-) -> None:
-    """
-    After a FLAC encode job completes, check whether every ripped CDTrack for
-    this disc now has a done FLAC encode job. If so, delete the WAV files from
-    the datastore — they are redundant once lossless encodes exist.
-    Handles FileNotFoundError gracefully (WAVs already gone).
-    """
-    if not disc_raw_path:
-        return
+def _cleanup_wav_for_track(disc_id: int, track_id: int, datastore_root: str, session_factory=None) -> None:
+    """Delete the WAV for one track once its FLAC encode is done."""
+    if session_factory is None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        _cfg = load_config(os.environ.get("DISCRIPPER_ENV"))
+        session_factory = sessionmaker(bind=create_engine(get_db_url(_cfg)))
 
     session = session_factory()
     try:
-        tracks = session.scalars(
-            select(CDTrack).where(CDTrack.disc_id == disc_id)
-        ).all()
-
-        ripped_tracks = [(t.id, t.wav_filename) for t in tracks if t.wav_filename]
-        if not ripped_tracks:
+        track = session.get(CDTrack, track_id)
+        if track is None or not track.wav_filename:
             return
-
-        # If any track failed to rip, keep all WAVs — the disc may be
-        # re-inserted for a selective re-rip and the surviving WAVs must
-        # stay intact for those tracks.
-        if any(t.rip_quality == RipQuality.failed for t in tracks):
+        disc = session.get(Disc, disc_id)
+        if disc is None or not disc.raw_path:
             return
-
-        for track_id, _ in ripped_tracks:
-            done_flac = session.scalars(
-                select(EncodeJob)
-                .join(EncodeJob.profile)
-                .where(
-                    EncodeJob.track_id == track_id,
-                    EncodeJob.status == JobStatus.done,
-                    EncodeProfile.tool == "flac",
-                )
-            ).first()
-            if done_flac is None:
-                return  # at least one track not yet FLAC-encoded
+        wav_path = str(Path(datastore_root) / disc.raw_path / track.wav_filename)
     except Exception:
-        logger.exception("_cleanup_wavs_if_flac_complete: error checking disc #%s", disc_id)
+        logger.exception("_cleanup_wav_for_track: error loading track #%s / disc #%s", track_id, disc_id)
         return
     finally:
         session.close()
 
-    # All ripped tracks have a done FLAC job — safe to delete WAVs.
-    deleted = 0
-    for _, wav_filename in ripped_tracks:
-        wav_path = str(Path(datastore_root) / disc_raw_path / wav_filename)
-        try:
-            os.remove(wav_path)
-            deleted += 1
-        except FileNotFoundError:
-            pass
-        except Exception:
-            logger.warning(
-                "Failed to delete WAV %s for disc #%s", wav_path, disc_id, exc_info=True
-            )
-
-    if deleted:
-        logger.info(
-            "Deleted %d WAV file(s) for disc #%s — all FLAC encodes complete",
-            deleted, disc_id,
-        )
+    try:
+        os.remove(wav_path)
+        logger.info("Deleted WAV %s for track #%s (FLAC encode complete)", wav_path, track_id)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.warning("Failed to delete WAV %s for track #%s", wav_path, track_id, exc_info=True)
 
 
 def encode_cd_track(job_id: int, session_factory) -> None:
@@ -511,4 +476,4 @@ def encode_cd_track(job_id: int, session_factory) -> None:
             session.close()
 
         if tool == "flac":
-            _cleanup_wavs_if_flac_complete(disc_id, disc_raw_path, datastore_root, session_factory)
+            _cleanup_wav_for_track(disc_id, track_id, datastore_root, session_factory=session_factory)

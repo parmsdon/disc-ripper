@@ -836,7 +836,6 @@ def test_cd_rerip_only_improved_tracks_superseded(db, _cd_profile_id):
 # Scenario 24: per-track WAV deleted once that track's FLAC is done [Step G]
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step G: per-track WAV cleanup not yet implemented; whole-disc only")
 def test_cd_per_track_wav_deleted_after_flac(db, _cd_profile_id):
     """
     After track 1's FLAC encode completes, track 1's WAV must be deleted.
@@ -868,7 +867,7 @@ def test_cd_per_track_wav_deleted_after_flac(db, _cd_profile_id):
         pytest.xfail("Step G: _cleanup_wav_for_track not yet in encoder_service/cd_encoder.py")
 
     # Only track 1's FLAC is done
-    _cleanup_wav_for_track(disc.id, tracks[0].id, root)
+    _cleanup_wav_for_track(disc.id, tracks[0].id, root, factory)
 
     # Desired: track 1's WAV gone, track 2's WAV still present
     assert not wav1.exists(), "WAV for FLAC-complete track must be deleted"
