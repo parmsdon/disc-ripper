@@ -53,6 +53,7 @@ from ripper_service.job_starter import (
     _fail_cd_job,
     _finish_cd_job,
     _record_track_result,
+    _run_cd_job_inner,
     start_eligible_rip_jobs,
 )
 from ripper_service.main import _find_existing_disc, _handle_cd_reinsertion
@@ -526,6 +527,62 @@ def test_cd_temp_name_confirm_while_ripping(flask_client):
     disc_after = session.get(Disc, disc.id)
     assert disc_after.name_confirmed is True
     assert disc_after.status == DiscStatus.ripping, "status must remain ripping (not change to ripped)"
+
+
+# ---------------------------------------------------------------------------
+# Integration: re-rip invokes cdparanoia only for non-good tracks; good
+# track's WAV is not rewritten
+# ---------------------------------------------------------------------------
+
+def test_cd_rerip_cdparanoia_skips_good_tracks(db, _cd_profile_id):
+    """
+    Run _run_cd_job_inner in fake_rip_mode for a disc where track1=imperfect
+    and track2=good.  Only track1 must be ripped; track2's existing WAV must
+    be byte-for-byte identical after the job.
+    """
+    import os as _os
+    _os.environ["FAKE_CDPARANOIA_MAX_DURATION_SECONDS"] = "0.1"
+    try:
+        session, factory, drive_id, cfg, root = db
+        disc = make_cd_disc(session, drive_id, status=DiscStatus.ripping,
+                            temp_name="Test Album", name_confirmed=True)
+        tracks = sorted(disc.tracks, key=lambda t: t.track_number)
+        tracks[0].rip_quality = RipQuality.imperfect   # needs re-rip
+        tracks[1].rip_quality = RipQuality.good         # skip
+
+        # Place a sentinel WAV for track2 so we can confirm it isn't rewritten
+        cd_dir = cd_raw_dir(disc.id, root)
+        cd_dir.mkdir(parents=True, exist_ok=True)
+        sentinel = b"GOOD_TRACK_SENTINEL" * 100
+        track2_wav = cd_dir / f"track{tracks[1].track_number:02d}.wav"
+        track2_wav.write_bytes(sentinel)
+        tracks[1].wav_filename = track2_wav.name
+
+        rerip_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+        session.commit()
+
+        # Run synchronously in test thread; /dev/null → fingerprint=None → check passes
+        _run_cd_job_inner(rerip_job.id, "/dev/null", True, "Drive 1", cfg, False, factory)
+
+        session.expire_all()
+        disc_after   = session.get(Disc, disc.id)
+        track1_after = session.get(CDTrack, tracks[0].id)
+        track2_after = session.get(CDTrack, tracks[1].id)
+
+        # cdparanoia ran for track1: WAV should exist in cd_dir
+        track1_wav = cd_dir / f"track{tracks[0].track_number:02d}.wav"
+        assert track1_wav.exists(), "track1 WAV must be created by fake cdparanoia"
+
+        # cdparanoia did NOT run for track2: sentinel bytes intact
+        assert track2_wav.read_bytes() == sentinel, (
+            "track2 WAV must be unchanged — cdparanoia must not run for good tracks"
+        )
+
+        assert track1_after.rip_quality == RipQuality.good, "re-ripped track must be good after clean fake rip"
+        assert track2_after.rip_quality == RipQuality.good, "good track quality must be preserved"
+        assert disc_after.rip_quality == "clean", "disc must be clean when all tracks are good"
+    finally:
+        _os.environ.pop("FAKE_CDPARANOIA_MAX_DURATION_SECONDS", None)
 
 
 # ===========================================================================

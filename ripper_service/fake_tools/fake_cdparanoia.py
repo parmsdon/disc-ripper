@@ -8,11 +8,12 @@ Usage: python3 -m ripper_service.fake_tools.fake_cdparanoia -d <device> -t <trac
 """
 
 import argparse
+import os
 import sys
 import time
-
-_FAKE_DURATION_SECONDS = 10.0
 _PROGRESS_INTERVAL_SECONDS = 0.5
+# Tests set FAKE_CDPARANOIA_MAX_DURATION_SECONDS=0.1 to avoid 10s per-track waits.
+_DEFAULT_FAKE_DURATION = 10.0
 _FAKE_START_SECTOR = 0
 _BYTES_PER_SECTOR = 2352
 _DEFAULT_SECTORS = 20000   # fallback when --total-bytes is 0
@@ -24,6 +25,7 @@ def _err(msg: str, end: str = "\n") -> None:
 
 
 def main() -> None:
+    fake_duration = float(os.environ.get("FAKE_CDPARANOIA_MAX_DURATION_SECONDS", str(_DEFAULT_FAKE_DURATION)))
     parser = argparse.ArgumentParser()
     parser.add_argument("-d", dest="device_path", default=None)
     parser.add_argument("-w", action="store_true")  # accepted, ignored
@@ -51,10 +53,10 @@ def main() -> None:
 
     while True:
         elapsed = time.monotonic() - start_time
-        if elapsed >= _FAKE_DURATION_SECONDS:
+        if elapsed >= fake_duration:
             break
 
-        fraction = elapsed / _FAKE_DURATION_SECONDS
+        fraction = elapsed / fake_duration
         current_sector = _FAKE_START_SECTOR + int(fraction * sector_count)
         progress_line = (
             f" (== PROGRESS == [    >                    | {current_sector:06d} 00 ] == :-) O ==)"
