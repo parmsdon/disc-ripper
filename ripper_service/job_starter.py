@@ -1153,11 +1153,6 @@ def _run_cd_job_inner(rip_job_id, device_path, fake_rip_mode, label, cfg, inject
             working_title=working_title, track_number=track_number,
             outcome=track_outcome, elapsed_seconds=track_elapsed)
 
-        if hard_failure:
-            _fail_cd_job(rip_job_id, label, disc_id, result, session_factory)
-            _cleanup_scratch_dir(str(scratch_subdir))
-            active_jobs.unregister(rip_job_id)
-            return
 
     # Phase 2 (building): move ripped WAVs from scratch to their final NFS
     # location. The disc shows "building" while the move is in progress.
@@ -1264,7 +1259,11 @@ def _finish_cd_job(rip_job_id, label, disc_id, session_factory, ripped_track_num
         disc.rip_quality = "dirty" if any_bad else "clean"
         disc.needs_rerip = any_bad
         disc.ripped_at = naive_utcnow()
-        disc.status = DiscStatus.ripped if disc.temp_name else DiscStatus.identifying
+        has_usable = any(t.rip_quality in (RipQuality.good, RipQuality.imperfect) for t in disc.tracks)
+        if not has_usable and disc.tracks:
+            disc.status = DiscStatus.error
+        else:
+            disc.status = DiscStatus.ripped if disc.temp_name else DiscStatus.identifying
 
         rip_job.status = JobStatus.done
         rip_job.completed_at = naive_utcnow()
@@ -1325,7 +1324,9 @@ def _fail_cd_job(rip_job_id, label, disc_id, result, session_factory) -> None:
         rip_job.dvdbackup_outcome = "not_run"
         rip_job.makemkv_outcome = "not_run"
         if disc is not None:
-            disc.status = DiscStatus.error
+            has_usable = any(t.rip_quality in (RipQuality.good, RipQuality.imperfect) for t in disc.tracks)
+            if not has_usable:
+                disc.status = DiscStatus.error
 
         session.commit()
         logger.warning(

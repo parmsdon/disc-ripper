@@ -673,7 +673,6 @@ def test_cd_cancelled_reinsertion_auto_queues(db):
 # Scenario 19: all tracks failed → disc=error (not ripped/dirty) [Step C]
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step C: _finish_cd_job must set disc=error when all tracks failed (no usable audio)")
 def test_cd_all_tracks_failed_disc_error(db):
     session, factory, drive_id, cfg, root = db
     disc = make_cd_disc(session, drive_id, status=DiscStatus.ripping, temp_name="Test Album")
@@ -697,7 +696,6 @@ def test_cd_all_tracks_failed_disc_error(db):
 # Scenario 20: track hard-fail must not abort the whole disc [Step C]
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step C: _fail_cd_job called on hard-fail aborts disc; must continue loop instead")
 def test_cd_track_hard_fail_no_abort(db):
     """
     Current code: _run_cd_job_inner calls _fail_cd_job on return_code=None → disc=error.
