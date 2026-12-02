@@ -243,9 +243,10 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
             rip_job.status = JobStatus.cancelled
             rip_job.outcome = "cancelled"
             rip_job.error_message = "Disc ejected or swapped before rip could start"
-            if disc.status == DiscStatus.queued:
-                has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
-                disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
+            # Always resolve disc to a terminal state — never leave it in
+            # queued/ripping/building when its job is cancelled.
+            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
+            disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
             session.commit()
             continue
         inject_dirty = fake_dirty_mode and drive.label == _FAKE_DIRTY_DRIVE_LABEL
@@ -1160,7 +1161,7 @@ def _run_cd_job_inner(rip_job_id, device_path, fake_rip_mode, label, cfg, inject
 
     # Phase 2 (building): move ripped WAVs from scratch to their final NFS
     # location. The disc shows "building" while the move is in progress.
-    _mark_cd_building(rip_job_id, disc_id, label, session_factory)
+    _mark_cd_building(rip_job_id, label)
     if not _disc_still_on_drive(disc_id, expected_drive_id, session_factory):
         logger.warning(
             "Disc #%s removed from drive during ripping phase - completing WAV move to NFS anyway",
@@ -1211,16 +1212,10 @@ def _update_rip_job_progress(rip_job_id, percent: int, stage: str, session_facto
         session.close()
 
 
-def _mark_cd_building(rip_job_id, disc_id, label, session_factory) -> None:
-    session = session_factory()
-    try:
-        disc = session.get(Disc, disc_id)
-        if disc is not None:
-            disc.status = DiscStatus.building
-            session.commit()
-        logger.info("CD rip job %s (%s) entering building phase (moving WAVs to NFS)", rip_job_id, label)
-    finally:
-        session.close()
+def _mark_cd_building(rip_job_id, label) -> None:
+    # CDs keep 'ripping' status through the WAV-move phase; 'building' is
+    # DVD-only (constructing the ISO).  No DB change needed here.
+    logger.info("CD rip job %s (%s) entering building phase (moving WAVs to NFS)", rip_job_id, label)
 
 
 def _record_track_result(disc_id, track_number, result, label, session_factory) -> None:

@@ -242,6 +242,17 @@ def run(cfg: dict) -> None:
             )
             rollback_excess_jobs(session, 0, cfg)
 
+        # Clear any stop_ripping_command left over from before the restart.
+        # ripping_enabled is already false (set above), so the command is
+        # redundant; leaving it set would cause the first poll to call
+        # cancel_all_running_jobs, which would cancel jobs the rollback above
+        # just re-queued.
+        stop_cmd = session.get(Setting, "stop_ripping_command")
+        if stop_cmd and stop_cmd.value == "true":
+            stop_cmd.value = ""
+            session.commit()
+            logger.info("Cleared stale stop_ripping_command on startup")
+
     with Session() as session:
         _set_setting(session, _SERVICE_STATUS_KEY, "running")
         session.commit()
