@@ -755,7 +755,6 @@ def test_cd_identifying_not_set(db):
 # Scenario 22: keep-best — not-improved re-rip keeps original quality [Step D]
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step D: _record_track_result must not downgrade track when new result is worse")
 def test_cd_keep_best_no_improvement(db):
     """
     Re-ripping an imperfect track that now fails must keep the imperfect result
@@ -787,7 +786,6 @@ def test_cd_keep_best_no_improvement(db):
 # Scenario 23: only quality-improved tracks get superseded+fresh encodes [Step D]
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step D: _finish_cd_job must only supersede encodes for tracks whose quality improved, not all ripped tracks")
 def test_cd_rerip_only_improved_tracks_superseded(db, _cd_profile_id):
     """
     Both tracks were re-ripped (ripped_track_numbers=[1, 2]).

@@ -1006,6 +1006,7 @@ def _fail_job(
 # ---------------------------------------------------------------------------
 
 _NEEDS_RIP_TRACK_QUALITIES = (None, RipQuality.imperfect, RipQuality.failed)
+_QUALITY_RANK = {None: 0, RipQuality.failed: 1, RipQuality.imperfect: 2, RipQuality.good: 3}
 
 
 def _disc_still_on_drive(disc_id, expected_drive_id, session_factory) -> bool:
@@ -1142,9 +1143,9 @@ def _run_cd_job_inner(rip_job_id, device_path, fake_rip_mode, label, cfg, inject
         # ran: rolled back, or couldn't launch) suggests a deeper
         # drive/device problem worth aborting the whole disc for.
         hard_failure = not result["success"] and result.get("return_code") is None
-        _record_track_result(disc_id, track_number, result, label, session_factory)
+        improved = _record_track_result(disc_id, track_number, result, label, session_factory)
 
-        if result["success"]:
+        if result["success"] and improved:
             ripped_in_this_run.append(track_number)
 
         track_outcome = ("imperfect" if result.get("dirty") else "good") if result["success"] else "failed"
@@ -1213,7 +1214,8 @@ def _mark_cd_building(rip_job_id, label) -> None:
     logger.info("CD rip job %s (%s) entering building phase (moving WAVs to NFS)", rip_job_id, label)
 
 
-def _record_track_result(disc_id, track_number, result, label, session_factory) -> None:
+def _record_track_result(disc_id, track_number, result, label, session_factory) -> bool:
+    """Record the rip result for one track. Returns True if quality improved (keep new WAV)."""
     session = session_factory()
     try:
         track = session.scalars(
@@ -1221,14 +1223,24 @@ def _record_track_result(disc_id, track_number, result, label, session_factory) 
         ).first()
         if track is None:
             logger.warning("CDTrack %s for disc %s vanished - skipping result recording", track_number, disc_id)
-            return
+            return False
+
+        new_quality = (RipQuality.imperfect if result.get("dirty") else RipQuality.good) if result["success"] else RipQuality.failed
+        old_quality = track.rip_quality
+        old_rank = _QUALITY_RANK.get(old_quality, 0)
+        new_rank = _QUALITY_RANK.get(new_quality, 0)
+
+        if old_quality is not None and new_rank <= old_rank:
+            logger.info(
+                "Track %s for disc %s (%s) -> new %s not better than existing %s, keeping existing",
+                track_number, disc_id, label, new_quality.value, old_quality.value,
+            )
+            return False
 
         track.rip_log = result.get("log")
+        track.rip_quality = new_quality
         if result["success"]:
-            track.rip_quality = RipQuality.imperfect if result.get("dirty") else RipQuality.good
             track.wav_filename = f"track{track_number:02d}.wav"
-        else:
-            track.rip_quality = RipQuality.failed
 
         if track.rip_quality in (RipQuality.imperfect, RipQuality.failed):
             disc = session.get(Disc, disc_id)
@@ -1240,6 +1252,7 @@ def _record_track_result(disc_id, track_number, result, label, session_factory) 
         logger.info(
             "Track %s for disc %s (%s) -> %s", track_number, disc_id, label, track.rip_quality.value,
         )
+        return True
     finally:
         session.close()
 
@@ -1280,9 +1293,12 @@ def _finish_cd_job(rip_job_id, label, disc_id, session_factory, ripped_track_num
         if cfg and ripped_track_numbers:
             datastore_root = cfg["storage"]["datastore_root"]
             ripped_set = set(ripped_track_numbers)
-            ripped_ids = [t.id for t in disc.tracks if t.track_number in ripped_set]
+            # Only supersede encodes for tracks whose quality improved to 'good'.
+            # Tracks that were ripped but stayed imperfect keep their existing encodes.
+            improved_ids = [t.id for t in disc.tracks
+                            if t.track_number in ripped_set and t.rip_quality == RipQuality.good]
             n_inv, n_running = invalidate_encode_jobs_for_rerip(
-                session, disc_id, datastore_root, track_ids=ripped_ids,
+                session, disc_id, datastore_root, track_ids=improved_ids,
             )
             if n_inv:
                 logger.info(
