@@ -606,6 +606,67 @@ body {
   flex-shrink: 0;
 }
 
+/* Unified quality badge — sentence case, symbol prefix, method suffix */
+.quality-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.quality-badge.clean {
+  background: rgba(76, 175, 109, 0.15);
+  color: var(--good);
+}
+
+.quality-badge.dirty {
+  background: rgba(217, 161, 60, 0.15);
+  color: var(--warn);
+}
+
+.quality-badge.failed {
+  background: rgba(224, 92, 92, 0.15);
+  color: var(--error);
+}
+
+.quality-badge.not-ripped {
+  background: rgba(154, 163, 178, 0.1);
+  color: var(--text-dim);
+}
+
+.quality-badge.legacy {
+  background: rgba(154, 163, 178, 0.15);
+  color: var(--text-dim);
+}
+
+[data-theme="light"] .quality-badge.clean {
+  background: rgba(22, 101, 52, 0.12);
+  color: #15803d;
+}
+
+[data-theme="light"] .quality-badge.dirty {
+  background: rgba(161, 98, 7, 0.12);
+  color: #b45309;
+}
+
+[data-theme="light"] .quality-badge.failed {
+  background: rgba(185, 28, 28, 0.1);
+  color: #b91c1c;
+}
+
+[data-theme="light"] .quality-badge.not-ripped {
+  background: rgba(100, 100, 100, 0.08);
+  color: #6b7280;
+}
+
+[data-theme="light"] .quality-badge.legacy {
+  background: rgba(100, 100, 100, 0.1);
+  color: #6b7280;
+}
+
 .attempt-badge {
   font-size: 11px;
   color: var(--text-dim);

@@ -51,11 +51,11 @@ def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
         stage = rip_job.progress_stage if rip_job else None
         pct = rip_job.progress_percent if rip_job else None
         if stage and pct is not None:
-            return f"Ripping · {stage} · {pct}%"
+            return f"Ripping · {method} · {stage} · {pct}%"
         if stage:
-            return f"Ripping · {stage}"
+            return f"Ripping · {method} · {stage}"
         if pct is not None:
-            return f"Ripping · {pct}%"
+            return f"Ripping · {method} · {pct}%"
         return f"Ripping · {method}"
 
     if status == DiscStatus.error:

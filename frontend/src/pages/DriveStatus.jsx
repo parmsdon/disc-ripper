@@ -50,7 +50,7 @@ function MaxRippersControl({ maxRippers, driveCount, onChange }) {
       <button onClick={() => update(maxRippers + 1)} disabled={saving}>
         +
       </button>
-      <span className="text-dim">(currently {maxRippers} of {driveCount} drives)</span>
+      <span className="control-bar-label">(currently {maxRippers} of {driveCount} drives)</span>
     </div>
   );
 }

@@ -34,12 +34,12 @@ function CdStatusBadge({ row }) {
 function QualityBadge({ row }) {
   if (!row.disc_id) return <span className="catalogue-dim">—</span>;
   const { disc_status: status, disc_rip_quality: quality, disc_imported: imported } = row;
-  if (status === "error")     return <span className="status-pill error">Failed</span>;
-  if (status === "cancelled") return <span className="status-pill">Not ripped</span>;
-  if (imported)               return <span className="status-pill imported">Imported</span>;
+  if (imported)               return <span className="quality-badge legacy">◇ Legacy</span>;
+  if (status === "error")     return <span className="quality-badge failed">✗ Failed</span>;
+  if (status === "cancelled") return <span className="quality-badge not-ripped">– Not ripped</span>;
   if (status === "protected") return <span className="status-pill protected">Protected</span>;
-  if (quality === "clean")    return <span className="status-pill clean">✓ Clean</span>;
-  if (quality === "dirty")    return <span className="dirty-rip-badge">⚠ dirty</span>;
+  if (quality === "clean")    return <span className="quality-badge clean">✓ Clean · cdparanoia</span>;
+  if (quality === "dirty")    return <span className="quality-badge dirty">⚠ Dirty · cdparanoia</span>;
   return <span className="catalogue-dim">—</span>;
 }
 
