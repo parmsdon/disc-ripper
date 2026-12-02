@@ -6,6 +6,15 @@ Always commit and push at the end of every task, and report the commit hash. A c
 
 After adding a migration, apply it on dev (`alembic upgrade head`) before testing, and say so in your report.
 
+## DVD pipeline protection
+
+**DVD pipeline is the reference implementation** (`docs/RIP_WORKFLOW_SPEC.md`). CD work must use CD-specific code paths. Any change to shared code (`job_starter`, `job_rollback`, `main.py` detection, `encode_queue`, `discs`/`drives` API, `DriveStatus`/`DataEditing` shared components, `disc_status_text`, `models`) must be listed in the plan and approved before it is made. Run the DVD regression suite before every commit and report the result with the commit hash.
+
+```bash
+export DISCRIPPER_ENV=dev
+pytest tests/test_dvd_regression.py -v
+```
+
 ## Library folder rule
 
 **Never remove or recreate `library/` or its section subfolders** (`dvd/iso`, `dvd/plex`, `dvd/iphone`, `cd/flac`, `cd/mp3`, or any other section mounted by a container). The Samba and Plex containers on holly bind-mount these directories; deleting and recreating a mount point leaves the container attached to the old inode, breaking its view of the share.
