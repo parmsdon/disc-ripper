@@ -365,6 +365,11 @@ def check_temp_name():
     return jsonify({"available": True})
 
 
+def _is_name_locked(disc) -> bool:
+    """True when the name is confirmed and the rip is complete — no further edits allowed."""
+    return bool(disc.name_confirmed) and disc.status in _LOCK_STATUSES
+
+
 @discs_bp.route("/<int:disc_id>/temp-name", methods=["PATCH"])
 def update_temp_name(disc_id):
     Session = current_app.config["DB_SESSION"]
@@ -373,6 +378,9 @@ def update_temp_name(disc_id):
     disc = session.get(Disc, disc_id)
     if disc is None:
         return jsonify({"error": "Disc not found"}), 404
+
+    if _is_name_locked(disc):
+        return jsonify({"error": "name is locked"}), 409
 
     body = request.get_json(silent=True) or {}
     if "temp_name" not in body:
@@ -413,6 +421,8 @@ def unconfirm_name(disc_id):
     disc = session.get(Disc, disc_id)
     if disc is None:
         return jsonify({"error": "Disc not found"}), 404
+    if _is_name_locked(disc):
+        return jsonify({"error": "name is locked"}), 409
     disc.name_confirmed = False
     session.commit()
     return jsonify({"name_confirmed": False})

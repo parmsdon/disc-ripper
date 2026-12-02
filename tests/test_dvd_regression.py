@@ -27,7 +27,7 @@ Scenarios:
  19.  timeout_makemkv_fails        – dvdbackup timeout → MakeMKV fails → disc error, raw dir removed
  20.  name_confirmed_during_rip_iso_renamed – name_confirmed at rip → ISO renamed to sanitised title
  21.  name_confirmed_after_rip_iso_renamed  – name_confirmed post-rip → rename_iso_at_lock renames
- 22.  edit_after_lock_frontend_only         – backend has no server-side lock guard
+ 22.  edit_after_lock_rejected             – backend returns 409 on PATCH temp-name when locked
 """
 import os
 import shutil
@@ -62,6 +62,7 @@ from ripper_service.job_starter import (
     start_eligible_rip_jobs,
 )
 from ripper_service.main import _find_existing_disc
+from api.app import create_app as _create_flask_app
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +133,20 @@ def db(_engine, _drive_id):
     session.close()
     trans.rollback()
     conn.close()
+
+
+@pytest.fixture
+def flask_client(db):
+    """Flask test client wired to the same rolled-back DB connection as `db`.
+
+    Overrides DB_SESSION so route handlers see the test's uncommitted data.
+    """
+    session, factory, drive_id, cfg, root = db
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    app.config["DISCRIPPER_CFG"] = cfg
+    return app.test_client(), session, factory, drive_id, cfg, root
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +265,11 @@ def test_dvdbackup_dirty_outcome(db):
 # ---------------------------------------------------------------------------
 
 def test_dvdbackup_protected_disc_no_makemkv(db):
+    """Protection detected via _mark_disc_protected (direct helper, no MakeMKV attempted).
+
+    Distinct from test_protected_makemkv_clean (scenario 18) which exercises the
+    MakeMKV-only path when makemkv_fallback is enabled in cfg.
+    """
     session, factory, drive_id, cfg, root = db
     disc = make_disc(session, drive_id)
     job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
@@ -783,28 +803,37 @@ def test_name_confirmed_after_rip_iso_renamed(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 22: edit after lock is accepted by backend (lock is frontend-only)
+# Scenario 22: PATCH temp-name on a locked disc returns 409
 # ---------------------------------------------------------------------------
 
-def test_edit_after_lock_frontend_only(db):
-    """Lock is frontend-only: the backend accepts name changes even on locked discs.
-
-    If a backend lock guard is ever added, this test will fail and should be
-    updated to assert rejection instead.
+def test_edit_after_lock_rejected(flask_client):
+    """Backend enforces the name lock: PATCH /api/discs/<id>/temp-name returns
+    409 when the disc is locked (name_confirmed=True, status in ripped/encoding/done).
+    Unconfirm on a locked disc also returns 409.
     """
-    session, factory, drive_id, cfg, root = db
+    client, session, factory, drive_id, cfg, root = flask_client
+
     disc = make_disc(session, drive_id, status=DiscStatus.ripped,
                      quality="clean", name_confirmed=True)
     session.commit()
 
-    # Directly modify the locked disc — backend has no guard
-    disc.temp_name = "Changed After Lock"
-    session.commit()
+    # PATCH temp-name on locked disc → 409
+    resp = client.patch(
+        f"/api/discs/{disc.id}/temp-name",
+        json={"temp_name": "Changed After Lock"},
+        content_type="application/json",
+    )
+    assert resp.status_code == 409, (
+        f"Expected 409 for locked disc, got {resp.status_code}: {resp.get_data(as_text=True)}"
+    )
+    assert "locked" in resp.get_json().get("error", "").lower()
 
+    # Unconfirm on locked disc → 409
+    resp2 = client.patch(f"/api/discs/{disc.id}/unconfirm")
+    assert resp2.status_code == 409
+
+    # Disc name must be unchanged
     session.expire_all()
     disc_after = session.get(Disc, disc.id)
-    # Backend accepts this — lock is enforced only in the frontend
-    assert disc_after.temp_name == "Changed After Lock", (
-        "Backend accepted edit after lock (lock is frontend-only; "
-        "no server-side enforcement exists yet)"
-    )
+    assert disc_after.temp_name == "Test Movie"
+    assert disc_after.name_confirmed is True
