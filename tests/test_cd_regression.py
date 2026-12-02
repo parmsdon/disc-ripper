@@ -729,7 +729,6 @@ def test_cd_track_hard_fail_no_abort(db):
 # Scenario 21: `identifying` must never be set for CDs [Step E]
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step E: _finish_cd_job sets identifying when temp_name is None; must always use ripped")
 def test_cd_identifying_not_set(db):
     session, factory, drive_id, cfg, root = db
     # disc has no temp_name — currently causes _finish_cd_job to set identifying

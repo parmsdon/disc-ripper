@@ -1276,7 +1276,7 @@ def _finish_cd_job(rip_job_id, label, disc_id, session_factory, ripped_track_num
         if not has_usable and disc.tracks:
             disc.status = DiscStatus.error
         else:
-            disc.status = DiscStatus.ripped if disc.temp_name else DiscStatus.identifying
+            disc.status = DiscStatus.ripped  # CDs never use identifying; queue filters by album_title/name_confirmed
 
         rip_job.status = JobStatus.done
         rip_job.completed_at = naive_utcnow()
