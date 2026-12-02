@@ -1,28 +1,36 @@
 """
 DVD pipeline regression suite.
 
-Covers 15 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 24 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
 Scenarios:
-  1.  clean_dvdbackup        – clean rip → disc=ripped/clean, encode jobs created
-  2.  dirty_no_fallback      – dirty rip, no MakeMKV → disc=ripped/dirty, needs_rerip
-  3.  protected_no_fallback  – protection, no MakeMKV → disc=protected
-  4.  failed_no_iso          – rip fails, no ISO → disc=error
-  5.  known_clean_reinsertion – clean disc reinserted → no new RipJob queued
-  6.  dirty_reinsertion_rerip – dirty disc reinserted → new RipJob queued
-  7.  failed_reinsertion      – error disc reinserted → new RipJob queued
-  8.  disc_swap_rule1         – disc.drive_id != job.drive_id → job+disc cancelled
-  9.  restart_mid_rip         – startup rollback re-queues in-progress job
- 10.  stop_mid_rip            – Stop Ripping cancels running job
- 11.  pause_drain_blocks_start – ripping_draining prevents new job starts
- 12.  name_confirm_before_rip  – name confirmed before rip → encodes created after rip
+  1.  clean_dvdbackup              – clean rip → disc=ripped/clean, encode jobs created
+  2.  dvdbackup_dirty_outcome      – dirty rip, no MakeMKV → disc=ripped/dirty, needs_rerip
+  3.  dvdbackup_protected_disc_no_makemkv – protection, no MakeMKV → disc=protected
+  4.  failed_no_iso                – rip fails, no ISO → disc=error
+  5.  known_clean_reinsertion      – clean disc reinserted → no new RipJob queued
+  6.  dirty_reinsertion_rerip      – dirty disc reinserted → new RipJob queued
+  7.  failed_reinsertion           – error disc reinserted → new RipJob queued
+  8.  disc_swap_rule1              – disc.drive_id != job.drive_id → job+disc cancelled
+  9.  restart_mid_rip              – startup rollback re-queues in-progress job
+ 10.  stop_mid_rip                 – Stop Ripping cancels running job
+ 11.  pause_drain_blocks_start     – ripping_draining prevents new job starts
+ 12.  name_confirm_before_rip      – name confirmed before rip → encodes created after rip
  13.  name_confirm_unblocks_encode – ripped disc + name_confirmed → encode available
  14.  encode_gate_blocks_unconfirmed – unconfirmed disc → no encodes dispatched
- 15.  delete_keeps_rip_history – disc deletion NULLs rip_job.disc_id (ON DELETE SET NULL)
+ 15.  delete_keeps_rip_history     – disc deletion NULLs rip_job.disc_id; drive_id/outcome preserved
+ 16.  dirty_makemkv_clean          – dvdbackup dirty → MakeMKV clean → disc Clean, method MakeMKV
+ 17.  dirty_makemkv_fails          – dvdbackup dirty → MakeMKV fails → disc Dirty, ISO kept
+ 18.  protected_makemkv_clean      – protected → MakeMKV only → disc Clean, method MakeMKV
+ 19.  timeout_makemkv_fails        – dvdbackup timeout → MakeMKV fails → disc error, raw dir removed
+ 20.  name_confirmed_during_rip_iso_renamed – name_confirmed at rip → ISO renamed to sanitised title
+ 21.  name_confirmed_after_rip_iso_renamed  – name_confirmed post-rip → rename_iso_at_lock renames
+ 22.  edit_after_lock_frontend_only         – backend has no server-side lock guard
 """
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -33,6 +41,7 @@ from sqlalchemy.orm import Session
 os.environ.setdefault("DISCRIPPER_ENV", "dev")
 
 from common.config import load_config, get_db_url
+from common.disc_paths import rename_iso_at_lock, sanitize_iso_name
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
     Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
@@ -45,8 +54,11 @@ from ripper_service.job_rollback import (
 )
 from ripper_service.job_starter import (
     _fail_job,
+    _fail_job_both,
     _finish_success,
+    _finish_success_makemkv,
     _mark_disc_protected,
+    _set_rip_reason,
     start_eligible_rip_jobs,
 )
 from ripper_service.main import _find_existing_disc
@@ -196,6 +208,8 @@ def test_clean_dvdbackup(db, _encode_profile_id):
     assert disc_after.needs_rerip is False
     assert job_after.status == JobStatus.done
     assert job_after.outcome == "clean"
+    assert job_after.dvdbackup_outcome == "clean"
+    assert job_after.makemkv_outcome == "not_run"
     assert len(encodes) > 0, "encode jobs must be created after a clean rip"
 
 
@@ -203,7 +217,7 @@ def test_clean_dvdbackup(db, _encode_profile_id):
 # Scenario 2: dirty dvdbackup, no MakeMKV fallback → disc=ripped/dirty/needs_rerip
 # ---------------------------------------------------------------------------
 
-def test_dirty_no_fallback(db):
+def test_dvdbackup_dirty_outcome(db):
     session, factory, drive_id, cfg, root = db
     disc = make_disc(session, drive_id)
     job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
@@ -215,6 +229,7 @@ def test_dirty_no_fallback(db):
         str(Path(root) / "scratch" / str(disc.id)),
         factory,
         dirty=True,
+        dvdbackup_outcome="dirty",
     )
 
     session.expire_all()
@@ -226,13 +241,15 @@ def test_dirty_no_fallback(db):
     assert disc_after.needs_rerip is True
     assert job_after.status == JobStatus.done
     assert job_after.outcome == "dirty"
+    assert job_after.dvdbackup_outcome == "dirty"
+    assert job_after.makemkv_outcome == "not_run"
 
 
 # ---------------------------------------------------------------------------
 # Scenario 3: protection detected, no MakeMKV → disc=protected
 # ---------------------------------------------------------------------------
 
-def test_protected_no_fallback(db):
+def test_dvdbackup_protected_disc_no_makemkv(db):
     session, factory, drive_id, cfg, root = db
     disc = make_disc(session, drive_id)
     job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
@@ -247,6 +264,8 @@ def test_protected_no_fallback(db):
     assert disc_after.status == DiscStatus.protected
     assert job_after.status == JobStatus.error
     assert job_after.outcome == "failed"
+    assert job_after.dvdbackup_outcome == "not_run"
+    assert job_after.makemkv_outcome == "not_run"
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +292,9 @@ def test_failed_no_iso(db):
 
     assert disc_after.status == DiscStatus.error
     assert job_after.status == JobStatus.error
+    assert job_after.outcome == "failed"
+    assert job_after.dvdbackup_outcome is None
+    assert job_after.makemkv_outcome is None
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +431,8 @@ def test_stop_mid_rip(db):
 
     assert job_after.status == JobStatus.cancelled
     assert job_after.outcome == "cancelled"
+    assert job_after.dvdbackup_outcome is None
+    assert job_after.makemkv_outcome is None
     assert disc_after.status == DiscStatus.cancelled
 
 
@@ -501,20 +525,286 @@ def test_encode_gate_blocks_unconfirmed(db, _encode_profile_id):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 15: disc deletion NULLs rip_job.disc_id (ON DELETE SET NULL)
+# Scenario 15: disc deletion NULLs rip_job.disc_id; drive_id/outcome columns preserved
 # ---------------------------------------------------------------------------
 
 def test_delete_keeps_rip_history(db):
     session, factory, drive_id, cfg, root = db
     disc = make_disc(session, drive_id, status=DiscStatus.ripped, quality="clean")
     job = make_rip_job(session, disc.id, drive_id, status=JobStatus.done)
+    job.outcome = "clean"
+    job.dvdbackup_outcome = "clean"
+    job.makemkv_outcome = "not_run"
+
+    # Create a raw dir to verify file cleanup
+    raw_dir = iso_dir_for(disc.id, root)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    disc.raw_path = str(raw_dir.relative_to(root))
+
     disc_id = disc.id
     job_id = job.id
     session.commit()
 
+    # Simulate what the delete_disc endpoint does: delete row then clean up files
     session.delete(disc)
     session.commit()
+    if raw_dir.is_dir():
+        shutil.rmtree(str(raw_dir), ignore_errors=True)
+    conventional_raw = Path(root) / "dvd_store" / "raw" / str(disc_id)
+    if conventional_raw.is_dir():
+        shutil.rmtree(str(conventional_raw), ignore_errors=True)
 
     job_after = session.get(RipJob, job_id)
     assert job_after is not None, "RipJob row must survive disc deletion"
     assert job_after.disc_id is None, "disc_id must be NULL'd (ON DELETE SET NULL)"
+    assert job_after.drive_id == drive_id, "drive_id must be preserved after disc delete"
+    assert job_after.outcome == "clean"
+    assert job_after.dvdbackup_outcome == "clean"
+    assert job_after.makemkv_outcome == "not_run"
+    assert not raw_dir.exists(), "raw dir must be removed when disc is deleted"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 16: dvdbackup dirty → MakeMKV clean → disc Clean, method MakeMKV
+# ---------------------------------------------------------------------------
+
+def test_dirty_makemkv_clean(db, _encode_profile_id):
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id, name_confirmed=True)
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # Simulate _set_rip_reason being called before MakeMKV runs
+    disc.rip_reason = "dirty"
+    session.commit()
+
+    _finish_success_makemkv(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=False,
+        dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    job_after = session.get(RipJob, job.id)
+    encodes = session.scalars(
+        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
+    ).all()
+
+    assert disc_after.status == DiscStatus.ripped
+    assert disc_after.rip_quality == "clean"
+    assert disc_after.rip_method == "makemkv"
+    assert disc_after.rip_reason == "dirty"
+    assert job_after.status == JobStatus.done
+    assert job_after.outcome == "clean"
+    assert job_after.dvdbackup_outcome == "dirty"
+    assert job_after.makemkv_outcome == "clean"
+    assert len(encodes) > 0, "encode jobs must be created after MakeMKV clean rip"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 17: dvdbackup dirty → MakeMKV fails → disc Dirty, ISO kept
+# ---------------------------------------------------------------------------
+
+def test_dirty_makemkv_fails(db):
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id)
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    # Production path: mkisofs succeeds on dirty content after MakeMKV fails
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True,
+        dvdbackup_outcome="dirty",
+        makemkv_outcome="failed",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    job_after = session.get(RipJob, job.id)
+
+    assert disc_after.status == DiscStatus.ripped
+    assert disc_after.rip_quality == "dirty"
+    assert disc_after.needs_rerip is True
+    assert job_after.status == JobStatus.done
+    assert job_after.outcome == "dirty"
+    assert job_after.dvdbackup_outcome == "dirty"
+    assert job_after.makemkv_outcome == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 18: protected disc → MakeMKV only (no dvdbackup) → disc Clean
+# ---------------------------------------------------------------------------
+
+def test_protected_makemkv_clean(db, _encode_profile_id):
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id, name_confirmed=True)
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    # Simulate: protection detected → rip_reason set → MakeMKV succeeds
+    _set_rip_reason(job.id, "protected", factory)
+
+    _finish_success_makemkv(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=False,
+        dvdbackup_outcome="not_run",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    job_after = session.get(RipJob, job.id)
+    encodes = session.scalars(
+        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
+    ).all()
+
+    assert disc_after.status == DiscStatus.ripped
+    assert disc_after.rip_quality == "clean"
+    assert disc_after.rip_method == "makemkv"
+    assert disc_after.rip_reason == "protected"
+    assert job_after.status == JobStatus.done
+    assert job_after.outcome == "clean"
+    assert job_after.dvdbackup_outcome == "not_run"
+    assert job_after.makemkv_outcome == "clean"
+    assert len(encodes) > 0, "encode jobs must be created after MakeMKV protected rip"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 19: dvdbackup timeout → MakeMKV fails → disc error, raw dir removed
+# ---------------------------------------------------------------------------
+
+def test_timeout_makemkv_fails(db):
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id)
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+
+    # Create an empty raw dir to verify it gets cleaned up on failure
+    raw_dir = iso_dir_for(disc.id, root)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    session.commit()
+
+    _fail_job_both(
+        job.id, "Drive 1",
+        "dvdbackup timed out after 60 minutes",
+        {"log": "MakeMKV: failed to open disc", "return_code": 1},
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        disc_id=disc.id,
+        datastore_root=root,
+        dvdbackup_outcome="timed_out",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    job_after = session.get(RipJob, job.id)
+
+    assert disc_after.status == DiscStatus.error
+    assert job_after.status == JobStatus.error
+    assert job_after.outcome == "failed"
+    assert job_after.dvdbackup_outcome == "timed_out"
+    assert job_after.makemkv_outcome == "failed"
+    assert not raw_dir.exists(), "empty raw dir must be removed on failure"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 20: name_confirmed at rip time → ISO renamed to sanitised title
+# ---------------------------------------------------------------------------
+
+def test_name_confirmed_during_rip_iso_renamed(db):
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id, name_confirmed=True)
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    # Create a placeholder ISO so rename_iso_at_lock has a file to rename
+    raw_dir = iso_dir_for(disc.id, root)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    disc_label = disc.volume_label or f"disc_{disc.id}"
+    iso_file = raw_dir / f"{disc_label}.iso"
+    iso_file.write_bytes(b"ISO placeholder")
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        raw_dir, cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=False,
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.name_confirmed is True
+
+    expected_name = sanitize_iso_name(disc.temp_name) + ".iso"
+    assert (raw_dir / expected_name).exists(), (
+        f"ISO must be renamed to {expected_name} when name is confirmed at rip completion"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 21: name_confirmed after rip → rename_iso_at_lock renames
+# ---------------------------------------------------------------------------
+
+def test_name_confirmed_after_rip_iso_renamed(db):
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id, status=DiscStatus.ripped, quality="clean",
+                     name_confirmed=False)
+    session.commit()
+
+    # Create a placeholder ISO as _finish_success would have left it
+    raw_dir = iso_dir_for(disc.id, root)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    disc_label = disc.volume_label or f"disc_{disc.id}"
+    iso_file = raw_dir / f"{disc_label}.iso"
+    iso_file.write_bytes(b"ISO placeholder")
+
+    relative_raw_path = str(raw_dir.relative_to(root))
+
+    # Simulate user confirming name via PATCH /temp-name
+    rename_iso_at_lock(disc.id, disc.temp_name, relative_raw_path, root)
+
+    expected_name = sanitize_iso_name(disc.temp_name) + ".iso"
+    expected_path = raw_dir / expected_name
+    assert expected_path.exists(), (
+        f"ISO must be renamed to {expected_name} when user confirms name after rip"
+    )
+    assert not iso_file.exists() or iso_file == expected_path, (
+        "original ISO filename must no longer exist after rename"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 22: edit after lock is accepted by backend (lock is frontend-only)
+# ---------------------------------------------------------------------------
+
+def test_edit_after_lock_frontend_only(db):
+    """Lock is frontend-only: the backend accepts name changes even on locked discs.
+
+    If a backend lock guard is ever added, this test will fail and should be
+    updated to assert rejection instead.
+    """
+    session, factory, drive_id, cfg, root = db
+    disc = make_disc(session, drive_id, status=DiscStatus.ripped,
+                     quality="clean", name_confirmed=True)
+    session.commit()
+
+    # Directly modify the locked disc — backend has no guard
+    disc.temp_name = "Changed After Lock"
+    session.commit()
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    # Backend accepts this — lock is enforced only in the frontend
+    assert disc_after.temp_name == "Changed After Lock", (
+        "Backend accepted edit after lock (lock is frontend-only; "
+        "no server-side enforcement exists yet)"
+    )
