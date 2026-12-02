@@ -5,28 +5,31 @@ Covers the CD rip → encode pipeline per docs/RIP_WORKFLOW_SPEC.md §CD rip wor
 All tests run against the dev Postgres DB inside a rolled-back transaction.
 
 Scenarios:
-  1.  new_disc_via_fingerprint          – _find_existing_disc returns nothing for unknown CD
-  2.  clean_reinsertion_ignored         – clean CD, would_rerip=False
-  3.  all_tracks_good_disc_clean        – _finish_cd_job: all good → disc=ripped/clean, encodes created
-  4.  one_imperfect_track_disc_dirty    – _finish_cd_job: 1 imperfect → disc=ripped/dirty/needs_rerip
-  5.  disc_swap_rule1_cancelled         – Rule 1: CD disc ejected before job starts → cancelled
-  6.  restart_mid_rip_requeues          – startup rollback re-queues ripping CD (disc still in drive)
-  7.  stop_mid_rip_cancelled            – Stop Ripping cancels running CD job
-  8.  pause_drain_blocks_start          – ripping_draining prevents CD job start
-  9.  encode_gate_blocks_unconfirmed    – unconfirmed CD disc → no encodes dispatched
- 10.  encode_name_lock_unblocks         – name confirmed → CD encodes available from queue
- 11.  name_lock_server_409              – PATCH temp-name on locked CD → 409
- 12.  keep_best_improved               – _record_track_result: imperfect→good → quality updated
- 13.  outcome_computed_over_all_tracks  – _finish_cd_job: outcome considers pre-existing good tracks
+  1.  new_disc_via_fingerprint              – _find_existing_disc returns nothing for unknown CD
+  2.  clean_reinsertion_ignored             – clean CD, would_rerip=False
+  3.  all_tracks_good_disc_clean            – _finish_cd_job: all good → disc=ripped/clean, encodes created
+  4.  one_imperfect_track_disc_dirty        – _finish_cd_job: 1 imperfect → disc=ripped/dirty/needs_rerip
+  5.  disc_swap_rule1_cancelled             – Rule 1: CD disc ejected before job starts → cancelled
+  6.  restart_mid_rip_requeues              – startup rollback re-queues ripping CD (disc still in drive)
+  7.  stop_mid_rip_cancelled                – Stop Ripping cancels running CD job
+  8.  pause_drain_blocks_start              – ripping_draining prevents CD job start
+  9.  encode_gate_blocks_unconfirmed        – unconfirmed CD disc → no encodes dispatched
+ 10.  encode_name_lock_unblocks             – name confirmed → CD encodes available from queue
+ 11.  name_lock_server_409                  – PATCH temp-name on locked CD → 409
+ 12.  keep_best_improved                    – _record_track_result: imperfect→good → quality updated
+ 13.  outcome_computed_over_all_tracks      – _finish_cd_job: outcome considers pre-existing good tracks
+ 14.  rerip_good_track_encode_untouched     – selective ripped_track_numbers leaves good track's encodes intact
+ 15.  temp_name_confirm_while_ripping       – PATCH temp-name while ripping → 200, name_confirmed=True
  ── xfail ──────────────────────────────────────────────────────────────────────
- 14.  dirty_reinsertion_auto_queues     – dirty CD reinsertion must auto-queue new RipJob  [Step B]
- 15.  error_reinsertion_auto_queues     – error CD reinsertion must auto-queue new RipJob  [Step B]
- 16.  cancelled_reinsertion_auto_queues – cancelled CD reinsertion must auto-queue         [Step B]
- 17.  all_tracks_failed_disc_error      – _finish_cd_job: all failed → disc=error (not ripped/dirty) [Step C]
- 18.  track_hard_fail_no_abort          – hard track failure must not abort disc when other tracks ok [Step C]
- 19.  identifying_not_set               – _finish_cd_job no temp_name → disc=ripped, never identifying [Step E]
- 20.  keep_best_no_improvement          – _record_track_result: imperfect→failed keeps imperfect        [Step D]
- 21.  per_track_wav_deleted_after_flac  – per-track WAV deleted once that track's FLAC is done          [Step G]
+ 16.  dirty_reinsertion_auto_queues         – dirty CD reinsertion must auto-queue new RipJob    [Step B]
+ 17.  error_reinsertion_auto_queues         – error CD reinsertion must auto-queue new RipJob    [Step B]
+ 18.  cancelled_reinsertion_auto_queues     – cancelled CD reinsertion must auto-queue           [Step B]
+ 19.  all_tracks_failed_disc_error          – _finish_cd_job: all failed → disc=error            [Step C]
+ 20.  track_hard_fail_no_abort              – hard track failure must not abort disc              [Step C]
+ 21.  identifying_not_set                   – _finish_cd_job no temp_name → ripped, never identifying [Step E]
+ 22.  keep_best_no_improvement              – _record_track_result: imperfect→failed keeps imperfect  [Step D]
+ 23.  rerip_only_improved_tracks_superseded – only quality-improved tracks get superseded encodes      [Step D]
+ 24.  per_track_wav_deleted_after_flac      – per-track WAV deleted once that track's FLAC is done    [Step G]
 """
 import os
 import tempfile
@@ -445,12 +448,92 @@ def test_cd_outcome_computed_over_all_tracks(db, _cd_profile_id):
     assert disc_after.needs_rerip is False
 
 
+# ---------------------------------------------------------------------------
+# Scenario 14: re-rip with selective ripped_track_numbers leaves good track's
+#               WAV, FLAC and encode jobs completely untouched
+# ---------------------------------------------------------------------------
+
+def test_cd_rerip_good_track_encode_untouched(db, _cd_profile_id):
+    """
+    When a re-rip job completes with ripped_track_numbers=[track1_number only],
+    the good track2's existing done encode must stay done and no new encode is
+    created for it; only track1's encode is superseded and re-queued.
+    """
+    session, factory, drive_id, cfg, root = db
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.ripped, quality="dirty",
+                        temp_name="Test Album", name_confirmed=True)
+    tracks = sorted(disc.tracks, key=lambda t: t.track_number)
+    # Prior state: track1=imperfect (needs re-rip), track2=good (skip)
+    tracks[0].rip_quality = RipQuality.imperfect
+    tracks[1].rip_quality = RipQuality.good
+    # Both have existing done encode jobs (from the first rip)
+    enc1 = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
+                     track_id=tracks[0].id, status=JobStatus.done)
+    enc2 = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
+                     track_id=tracks[1].id, status=JobStatus.done)
+    session.add(enc1); session.add(enc2)
+    # Simulate re-rip: track1 improved to good
+    tracks[0].rip_quality = RipQuality.good
+    rerip_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    disc.status = DiscStatus.ripping
+    session.commit()
+
+    # Only track1 was ripped in this run
+    _finish_cd_job(rerip_job.id, "Drive 1", disc.id, factory,
+                   ripped_track_numbers=[tracks[0].track_number], cfg=cfg)
+
+    session.expire_all()
+    enc1_after = session.get(EncodeJob, enc1.id)
+    enc2_after = session.get(EncodeJob, enc2.id)
+    disc_after = session.get(Disc, disc.id)
+
+    # track2 (good, not re-ripped): encode untouched
+    assert enc2_after.status == JobStatus.done, "good track's encode must stay done after selective re-rip"
+    # track1 (re-ripped): old encode superseded, new one queued
+    assert enc1_after.status == JobStatus.superseded, "re-ripped track's old encode must be superseded"
+    new_enc1 = session.scalar(
+        select(EncodeJob)
+        .where(EncodeJob.disc_id == disc.id, EncodeJob.track_id == tracks[0].id,
+               EncodeJob.status == JobStatus.queued)
+    )
+    assert new_enc1 is not None, "re-ripped track must have a fresh queued encode job"
+    assert disc_after.rip_quality == "clean", "disc should be clean after all tracks reach good"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 15: PATCH temp-name while disc is ripping → 200, name_confirmed=True
+# ---------------------------------------------------------------------------
+
+def test_cd_temp_name_confirm_while_ripping(flask_client):
+    """
+    The ♫ auto-save path in DriveStatus.jsx and DataEditing.jsx calls PATCH
+    /temp-name at any time, including while the disc is still ripping.
+    The endpoint must succeed and set name_confirmed=True immediately.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.ripping,
+                        name_confirmed=False, temp_name=None)
+    session.commit()
+
+    r = client.patch(f"/api/discs/{disc.id}/temp-name", json={"temp_name": "My Album"})
+    assert r.status_code == 200, f"PATCH temp-name while ripping must succeed, got {r.status_code}"
+
+    data = r.get_json()
+    assert data.get("name_confirmed") is True, "name_confirmed must be True after auto-save"
+    assert data.get("temp_name") == "My Album"
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.name_confirmed is True
+    assert disc_after.status == DiscStatus.ripping, "status must remain ripping (not change to ripped)"
+
+
 # ===========================================================================
 # XFAIL TESTS (target spec not yet implemented — strict so accidental passes fail CI)
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# Scenario 14: dirty CD reinsertion → auto-queues new RipJob [Step B]
+# Scenario 16: dirty CD reinsertion → auto-queues new RipJob [Step B]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step B: CD dirty reinsertion must auto-queue new RipJob in main.py")
@@ -475,7 +558,7 @@ def test_cd_dirty_reinsertion_auto_queues(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 15: error CD reinsertion → auto-queues new RipJob [Step B]
+# Scenario 17: error CD reinsertion → auto-queues new RipJob [Step B]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step B: CD error reinsertion must auto-queue new RipJob in main.py")
@@ -497,7 +580,7 @@ def test_cd_error_reinsertion_auto_queues(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 16: cancelled CD reinsertion → auto-queues new RipJob [Step B]
+# Scenario 18: cancelled CD reinsertion → auto-queues new RipJob [Step B]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step B: CD cancelled reinsertion must auto-queue new RipJob in main.py")
@@ -519,7 +602,7 @@ def test_cd_cancelled_reinsertion_auto_queues(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 17: all tracks failed → disc=error (not ripped/dirty) [Step C]
+# Scenario 19: all tracks failed → disc=error (not ripped/dirty) [Step C]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step C: _finish_cd_job must set disc=error when all tracks failed (no usable audio)")
@@ -543,7 +626,7 @@ def test_cd_all_tracks_failed_disc_error(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 18: track hard-fail must not abort the whole disc [Step C]
+# Scenario 20: track hard-fail must not abort the whole disc [Step C]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step C: _fail_cd_job called on hard-fail aborts disc; must continue loop instead")
@@ -577,7 +660,7 @@ def test_cd_track_hard_fail_no_abort(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 19: `identifying` must never be set for CDs [Step E]
+# Scenario 21: `identifying` must never be set for CDs [Step E]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step E: _finish_cd_job sets identifying when temp_name is None; must always use ripped")
@@ -603,7 +686,7 @@ def test_cd_identifying_not_set(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 20: keep-best — not-improved re-rip keeps original quality [Step D]
+# Scenario 22: keep-best — not-improved re-rip keeps original quality [Step D]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step D: _record_track_result must not downgrade track when new result is worse")
@@ -635,7 +718,59 @@ def test_cd_keep_best_no_improvement(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 21: per-track WAV deleted once that track's FLAC is done [Step G]
+# Scenario 23: only quality-improved tracks get superseded+fresh encodes [Step D]
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason="Step D: _finish_cd_job must only supersede encodes for tracks whose quality improved, not all ripped tracks")
+def test_cd_rerip_only_improved_tracks_superseded(db, _cd_profile_id):
+    """
+    Both tracks were re-ripped (ripped_track_numbers=[1, 2]).
+    Track1 stays imperfect (not improved) — its encode must NOT be superseded.
+    Track2 improves to good — its encode MUST be superseded.
+
+    Currently: _finish_cd_job supersedes all ripped tracks regardless of improvement.
+    After Step D: only the improved tracks' encodes are superseded.
+    """
+    session, factory, drive_id, cfg, root = db
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.ripped, quality="dirty",
+                        temp_name="Test Album", name_confirmed=True)
+    tracks = sorted(disc.tracks, key=lambda t: t.track_number)
+    # Prior state: both tracks imperfect
+    tracks[0].rip_quality = RipQuality.imperfect
+    tracks[1].rip_quality = RipQuality.imperfect
+    enc1 = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
+                     track_id=tracks[0].id, status=JobStatus.done)
+    enc2 = EncodeJob(disc_id=disc.id, profile_id=_cd_profile_id,
+                     track_id=tracks[1].id, status=JobStatus.done)
+    session.add(enc1); session.add(enc2)
+    # Re-rip: track1 still imperfect (no improvement), track2 → good (improved)
+    tracks[1].rip_quality = RipQuality.good
+    rerip_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    disc.status = DiscStatus.ripping
+    session.commit()
+
+    # Both tracks were ripped in this run, but only track2 improved
+    _finish_cd_job(rerip_job.id, "Drive 1", disc.id, factory,
+                   ripped_track_numbers=[tracks[0].track_number, tracks[1].track_number],
+                   cfg=cfg)
+
+    session.expire_all()
+    enc1_after = session.get(EncodeJob, enc1.id)
+    enc2_after = session.get(EncodeJob, enc2.id)
+
+    # Desired: track1 not improved → encode stays done (not superseded)
+    # Current: enc1 is superseded (all ripped_track_numbers are invalidated unconditionally)
+    assert enc1_after.status == JobStatus.done, (
+        "encode for non-improved re-ripped track must stay done, not be superseded"
+    )
+    # track2 improved → its encode is superseded
+    assert enc2_after.status == JobStatus.superseded, (
+        "encode for improved re-ripped track must be superseded"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 24: per-track WAV deleted once that track's FLAC is done [Step G]
 # ---------------------------------------------------------------------------
 
 @pytest.mark.xfail(strict=True, reason="Step G: per-track WAV cleanup not yet implemented; whole-disc only")
