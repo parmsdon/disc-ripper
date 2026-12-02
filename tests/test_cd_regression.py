@@ -55,7 +55,7 @@ from ripper_service.job_starter import (
     _record_track_result,
     start_eligible_rip_jobs,
 )
-from ripper_service.main import _find_existing_disc
+from ripper_service.main import _find_existing_disc, _handle_cd_reinsertion
 from api.app import create_app as _create_flask_app
 
 
@@ -533,10 +533,9 @@ def test_cd_temp_name_confirm_while_ripping(flask_client):
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# Scenario 16: dirty CD reinsertion → auto-queues new RipJob [Step B]
+# Scenario 16: dirty CD reinsertion → auto-queues new RipJob [Step B] ✓
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step B: CD dirty reinsertion must auto-queue new RipJob in main.py")
 def test_cd_dirty_reinsertion_auto_queues(db):
     session, factory, drive_id, cfg, root = db
     fp = "cd-fp-dirty-reins-14"
@@ -548,20 +547,23 @@ def test_cd_dirty_reinsertion_auto_queues(db):
     assert completed is not None
     assert completed.rip_quality == "dirty"
 
-    # Step B adds _handle_cd_reinsertion to main.py and the call site here.
-    # Until then: no new RipJob is created → assertion fails.
+    _handle_cd_reinsertion(session, completed, drive_id)
+    session.flush()
+
     session.expire_all()
+    disc_after = session.get(Disc, disc.id)
     new_jobs = session.scalars(
         select(RipJob).where(RipJob.disc_id == disc.id, RipJob.status == JobStatus.queued)
     ).all()
     assert len(new_jobs) == 1, "dirty CD reinsertion must queue exactly one new RipJob"
+    assert disc_after.status == DiscStatus.queued
+    assert disc_after.rip_attempt_count == 2
 
 
 # ---------------------------------------------------------------------------
-# Scenario 17: error CD reinsertion → auto-queues new RipJob [Step B]
+# Scenario 17: error CD reinsertion → auto-queues new RipJob [Step B] ✓
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step B: CD error reinsertion must auto-queue new RipJob in main.py")
 def test_cd_error_reinsertion_auto_queues(db):
     session, factory, drive_id, cfg, root = db
     fp = "cd-fp-error-reins-15"
@@ -572,18 +574,22 @@ def test_cd_error_reinsertion_auto_queues(db):
     assert completed is not None
     assert completed.status == DiscStatus.error
 
+    _handle_cd_reinsertion(session, completed, drive_id)
+    session.flush()
+
     session.expire_all()
+    disc_after = session.get(Disc, disc.id)
     new_jobs = session.scalars(
         select(RipJob).where(RipJob.disc_id == disc.id, RipJob.status == JobStatus.queued)
     ).all()
     assert len(new_jobs) == 1, "error CD reinsertion must queue exactly one new RipJob"
+    assert disc_after.status == DiscStatus.queued
 
 
 # ---------------------------------------------------------------------------
-# Scenario 18: cancelled CD reinsertion → auto-queues new RipJob [Step B]
+# Scenario 18: cancelled CD reinsertion → auto-queues new RipJob [Step B] ✓
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="Step B: CD cancelled reinsertion must auto-queue new RipJob in main.py")
 def test_cd_cancelled_reinsertion_auto_queues(db):
     session, factory, drive_id, cfg, root = db
     fp = "cd-fp-cancelled-reins-16"
@@ -594,11 +600,16 @@ def test_cd_cancelled_reinsertion_auto_queues(db):
     assert completed is not None
     assert completed.status == DiscStatus.cancelled
 
+    _handle_cd_reinsertion(session, completed, drive_id)
+    session.flush()
+
     session.expire_all()
+    disc_after = session.get(Disc, disc.id)
     new_jobs = session.scalars(
         select(RipJob).where(RipJob.disc_id == disc.id, RipJob.status == JobStatus.queued)
     ).all()
     assert len(new_jobs) == 1, "cancelled CD reinsertion must queue exactly one new RipJob"
+    assert disc_after.status == DiscStatus.queued
 
 
 # ---------------------------------------------------------------------------

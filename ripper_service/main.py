@@ -180,6 +180,40 @@ def _get_setting_value(session, key: str, default: str) -> str:
     return setting.value if setting else default
 
 
+def _handle_cd_reinsertion(session, disc, drive_id: int) -> None:
+    """
+    Re-queue a CD disc whose previous rip errored, was cancelled, or came back
+    dirty.  Creates a fresh queued RipJob and bumps rip_attempt_count so the
+    history is visible in the UI.  Called from the CD detection branch of the
+    main polling loop (CD branch only — does not touch DVD discs).
+    """
+    prev_status = disc.status
+    prev_quality = disc.rip_quality
+
+    disc.drive_id = drive_id
+    disc.status = DiscStatus.queued
+    disc.rip_attempt_count = (disc.rip_attempt_count or 1) + 1
+
+    # Clear any other disc that claims this drive so the drive card shows
+    # exactly one disc (same guard as new-disc creation).
+    session.execute(
+        update(Disc)
+        .where(Disc.drive_id == drive_id, Disc.id != disc.id)
+        .values(drive_id=None)
+    )
+
+    session.add(RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.queued,
+    ))
+
+    logger.info(
+        "CD disc #%s re-queued for rip (attempt #%s, previous: status=%s rip_quality=%s)",
+        disc.id, disc.rip_attempt_count, prev_status, prev_quality,
+    )
+
+
 def shutdown(cfg: dict) -> None:
     """
     Clean shutdown: kill/roll back any in-flight rip jobs (subprocess
@@ -501,12 +535,7 @@ def run(cfg: dict) -> None:
                                         existing_completed_disc.status in (DiscStatus.error, DiscStatus.cancelled)
                                         or existing_completed_disc.rip_quality == "dirty"
                                     ):
-                                        existing_completed_disc.drive_id = drive_id
-                                        logger.info(
-                                            "Disc %s previously had errors/dirty rip - disc #%s on "
-                                            "Drive %s, awaiting user action",
-                                            disc_fingerprint, existing_completed_disc.id, label,
-                                        )
+                                        _handle_cd_reinsertion(session, existing_completed_disc, drive_id)
                                         if (
                                             existing_completed_disc.mb_lookup_status in (None, "error")
                                             and existing_completed_disc.mb_disc_id
