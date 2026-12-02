@@ -523,6 +523,8 @@ def cd_catalogue():
             "disc_temp_name": disc.temp_name,
             "disc_ripped_at": disc.ripped_at.isoformat() if disc.ripped_at else None,
             "disc_rip_quality": disc.rip_quality,
+            "disc_status": disc.status.value if disc.status else None,
+            "disc_imported": bool(disc.imported),
             "disc_rip_attempt_count": disc.rip_attempt_count or 1,
             "album_title": disc.album_title,
             "album_artist": disc.album_artist,

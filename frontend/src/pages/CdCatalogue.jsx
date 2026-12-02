@@ -22,11 +22,25 @@ function formatDate(isoStr) {
 }
 
 function CdStatusBadge({ row }) {
+  const noRip = row.disc_status === "cancelled" || row.disc_status === "error";
+  if (noRip)                                   return <span className="status-pill">No Rip</span>;
   if (row.identified)                          return <span className="status-pill done">Identified</span>;
   if (row.mb_lookup_status === "not_found")    return <span className="status-pill error">No Match</span>;
   if (row.mb_lookup_status === "pending")      return <span className="status-pill running">Pending</span>;
   if (row.mb_lookup_status === "error")        return <span className="status-pill error">MB Error</span>;
   return <span className="status-pill queued">Unidentified</span>;
+}
+
+function QualityBadge({ row }) {
+  if (!row.disc_id) return <span className="catalogue-dim">—</span>;
+  const { disc_status: status, disc_rip_quality: quality, disc_imported: imported } = row;
+  if (status === "error")     return <span className="status-pill error">Failed</span>;
+  if (status === "cancelled") return <span className="status-pill">Not ripped</span>;
+  if (imported)               return <span className="status-pill imported">Imported</span>;
+  if (status === "protected") return <span className="status-pill protected">Protected</span>;
+  if (quality === "dirty")    return <span className="dirty-rip-badge">⚠ dirty</span>;
+  if (quality === "clean")    return <span className="status-pill clean">✓ Clean</span>;
+  return <span className="catalogue-dim">—</span>;
 }
 
 function MbCell({ row }) {
@@ -223,11 +237,7 @@ export default function CdCatalogue() {
                         </>
                       ) : <span className="catalogue-dim">—</span>}
                     </td>
-                    <td>
-                      {row.disc_rip_quality === "dirty"
-                        ? <span className="dirty-rip-badge">⚠ dirty</span>
-                        : <span className="catalogue-dim">—</span>}
-                    </td>
+                    <td><QualityBadge row={row} /></td>
                     <td className="catalogue-actions-cell">
                       {row.identified && (
                         <button
