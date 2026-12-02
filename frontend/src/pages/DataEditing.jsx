@@ -183,7 +183,7 @@ function QueueEntry({ disc, onIdentify, onRefresh }) {
     nameBtnLabel = nameSaving ? "Saving…" : "Save";
     if (isLocked) {
       nameBtnClass = "confirm-btn confirmed"; nameBtnDisabled = true;
-    } else if (isUnchanged || !hasNameValue) {
+    } else if (isUnchanged || !hasNameValue || localConfirmed) {
       nameBtnClass = "confirm-btn"; nameBtnDisabled = true;
     } else {
       nameBtnClass = "confirm-btn prominent"; nameBtnDisabled = nameSaving;

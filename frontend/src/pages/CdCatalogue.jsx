@@ -38,8 +38,8 @@ function QualityBadge({ row }) {
   if (status === "cancelled") return <span className="status-pill">Not ripped</span>;
   if (imported)               return <span className="status-pill imported">Imported</span>;
   if (status === "protected") return <span className="status-pill protected">Protected</span>;
-  if (quality === "dirty")    return <span className="dirty-rip-badge">⚠ dirty</span>;
   if (quality === "clean")    return <span className="status-pill clean">✓ Clean</span>;
+  if (quality === "dirty")    return <span className="dirty-rip-badge">⚠ dirty</span>;
   return <span className="catalogue-dim">—</span>;
 }
 

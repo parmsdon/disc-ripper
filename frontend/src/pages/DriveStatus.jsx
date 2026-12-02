@@ -277,7 +277,7 @@ function TempNameInput({ disc, onSaved, value, onChange, mbLookupStatus, onOpenM
     if (isLocked) {
       btnClass = "confirm-btn confirmed";
       btnDisabled = true;
-    } else if (isUnchanged || !hasValue) {
+    } else if (isUnchanged || !hasValue || localConfirmed) {
       btnClass = "confirm-btn";
       btnDisabled = true;
     } else {
