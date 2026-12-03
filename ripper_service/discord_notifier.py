@@ -22,6 +22,7 @@ and swallowed so the main poll loop always continues.
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -31,14 +32,15 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
-from common.models import Disc, Drive, JobStatus, RipJob, Setting
-from ripper_service.disc_status_text import rip_detail
+from common.models import Disc, DiscStatus, Drive, JobStatus, RipJob, Setting
+from ripper_service.disc_status_text import discord_rip_status, rip_method_label
 
 logger = logging.getLogger(__name__)
 
 _SETTING_KEY = "discord_status_msg_id"
 _THROTTLE_SECS = 30
 _HTTP_TIMEOUT = 3  # short enough that a stalled request finishes well inside the poll interval
+_MAX_LINE = 38     # iPhone Discord code-block width
 
 _LONDON_TZ = ZoneInfo("Europe/London")
 
@@ -73,19 +75,81 @@ def _ripping_state_label(session) -> str:
     return "ON" if enabled == "true" else "OFF"
 
 
-def _drive_line(drive: Drive, disc: Disc | None, rip_job: RipJob | None) -> str:
-    label = drive.label or drive.device_path
+def _abridged_step(stage: str | None) -> str:
+    """'Copying Title, part 1/5' → 'Copying 1/5', 'Track 7/12' → 'Track 7/12'."""
+    if not stage:
+        return ""
+    first = stage.split()[0]
+    m = re.search(r"\d+/\d+", stage)
+    return f"{first} {m.group()}" if m else first
+
+
+def _drive_lines(
+    drive: Drive, disc: Disc | None, rip_job: RipJob | None, drive_num: int
+) -> list[str]:
+    """Return one line (idle) or two lines (active disc) for the status board."""
+    n = str(drive_num)
 
     if not drive.media_present or disc is None:
-        dtype = drive.drive_type.value.upper() if drive.drive_type else "?"
-        return f"**{label}** ({dtype}) — Idle"
+        # Idle: "Drv<N>       : idle"
+        # 7 spaces keeps ":" at the same column as the active prefix (" (DVD) : " = 9 chars).
+        return [f"Drv{n}       : idle"]
 
-    # Use the disc's actual media type, not the drive's capability hint.
-    dtype = disc.type.value.upper() if disc.type else "?"
-    title = disc.temp_name or disc.volume_label or f"disc #{disc.id}"
-    detail = rip_detail(disc, rip_job)
+    dtype = disc.type.value.upper() if disc.type else "??"
+    if dtype == "CD":
+        prefix = f"Drv{n} (CD)  : "
+    elif dtype == "DVD":
+        prefix = f"Drv{n} (DVD) : "
+    else:
+        prefix = f"Drv{n} ({dtype[:3]:3}) : "
 
-    return f"**{label}** ({dtype}) — *{title}* — {detail}"
+    prefix_len = len(prefix)
+    indent = " " * prefix_len
+    max_c = _MAX_LINE - prefix_len
+
+    # --- Line 1: tool, abridged step, percent ---
+    tool = ""
+    step = ""
+    pct_str = ""
+
+    if disc.status == DiscStatus.ripping:
+        tool = rip_method_label(disc)
+        stage = rip_job.progress_stage if rip_job else None
+        pct = rip_job.progress_percent if rip_job else None
+        step = _abridged_step(stage)
+        if pct is not None:
+            pct_str = f"{pct}%"
+    elif disc.status == DiscStatus.building:
+        tool = rip_method_label(disc)
+        pct = rip_job.progress_percent if rip_job else None
+        if pct is not None:
+            pct_str = f"{pct}%"
+    elif disc.status not in (
+        DiscStatus.queued, DiscStatus.error, DiscStatus.cancelled, DiscStatus.protected
+    ):
+        tool = rip_method_label(disc)
+
+    parts = [x for x in [tool, step, pct_str] if x]
+    content1 = " ".join(parts)
+    if len(content1) > max_c:
+        # Drop step to recover space; then hard-truncate as last resort.
+        no_step = " ".join(x for x in [tool, pct_str] if x)
+        content1 = no_step if len(no_step) <= max_c else no_step[:max_c - 1] + "…"
+
+    line1 = prefix + content1
+
+    # --- Line 2: status + working title ---
+    status = discord_rip_status(disc)
+    title = disc.temp_name or disc.volume_label or ""
+    max_title = max_c - len(status) - 2  # 2 for the double-space separator
+    if max_title > 1 and title:
+        if len(title) > max_title:
+            title = title[:max_title - 1] + "…"
+        line2 = indent + status + "  " + title
+    else:
+        line2 = indent + status
+
+    return [line1, line2]
 
 
 def _build_body(session, cfg: dict) -> str:
@@ -106,7 +170,7 @@ def _build_body(session, cfg: dict) -> str:
         .order_by(Drive.id)
     ).all()
 
-    for drive in drives:
+    for i, drive in enumerate(drives, 1):
         disc = None
         if drive.media_present:
             disc = session.scalars(
@@ -124,21 +188,23 @@ def _build_body(session, cfg: dict) -> str:
                 .limit(1)
             ).first()
 
-        lines.append(_drive_line(drive, disc, rip_job))
+        lines.extend(_drive_lines(drive, disc, rip_job, i))
 
     return "\n".join(lines)
 
 
 def _build_full_message(body: str, cfg: dict) -> str:
-    """Format the final Discord message.  No DB access — state is extracted
-    from the first line of *body* (written by _build_body)."""
-    env = cfg.get("environment", "?")
+    """Format the final Discord message as a code block.
+    No DB access — state is extracted from the first line of *body*."""
     state_line = body.split("\n", 1)[0]
     state = state_line.split(":", 1)[1] if ":" in state_line else "?"
+    state_label = {"ON": "On", "OFF": "Off", "PAUSING": "Pausing"}.get(state, state.title())
     now_str = datetime.now(_LONDON_TZ).strftime("%H:%M")
-    header = f"**Disc Ripper [{env}]** — Ripping: **{state}** — updated {now_str}"
-    drive_lines = "\n".join(body.split("\n")[1:])
-    return header + ("\n" + drive_lines if drive_lines else "")
+
+    header = f"Disc ripper : {state_label}\nUpdated     : {now_str}"
+    drive_section = "\n".join(body.split("\n")[1:])
+    content = f"{header}\n\n{drive_section}" if drive_section else header
+    return f"```\n{content}\n```"
 
 
 def _do_request(url: str, method: str, payload: dict) -> tuple[int, dict | None]:

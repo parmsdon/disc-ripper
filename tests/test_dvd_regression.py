@@ -112,9 +112,17 @@ def db(_engine, _drive_id):
     trans = conn.begin()
 
     def _factory():
-        return Session(bind=conn)
+        return Session(bind=conn, join_transaction_mode="create_savepoint")
 
     session = _factory()
+
+    # Cancel any pre-existing queued jobs on this drive so tests are not affected
+    # by leftover DB state from prior runs. Rolled back with the outer transaction.
+    for stale in session.scalars(
+        select(RipJob).where(RipJob.status == JobStatus.queued, RipJob.drive_id == _drive_id)
+    ).all():
+        stale.status = JobStatus.cancelled
+    session.flush()
 
     with tempfile.TemporaryDirectory() as tmp:
         datastore_root = tmp

@@ -71,3 +71,20 @@ def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
     if disc.rip_quality == "clean":
         return "Clean"
     return "Done"
+
+
+def discord_rip_status(disc: Disc) -> str:
+    """Short status label for the Discord board (Reading/Ripping/Clean/Dirty/Failed/Not ripped)."""
+    status = disc.status
+    if status == DiscStatus.queued:
+        return "Reading"
+    if status in (DiscStatus.ripping, DiscStatus.building):
+        return "Ripping"
+    if status in (DiscStatus.error, DiscStatus.protected):
+        return "Failed"
+    if status == DiscStatus.cancelled:
+        return "Not ripped"
+    # ripped / identifying / encoding / done
+    if disc.rip_quality == "dirty":
+        return "Dirty"
+    return "Clean"
