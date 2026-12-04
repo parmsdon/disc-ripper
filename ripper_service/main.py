@@ -42,7 +42,7 @@ from ripper_service.drive_registry import sync_physical_drives
 from ripper_service.job_rollback import rollback_excess_jobs, rollback_job
 from ripper_service.job_starter import start_eligible_rip_jobs
 from ripper_service.log_writer import write_log_event
-from ripper_service.discord_notifier import notify_discord
+from ripper_service.discord_notifier import ensure_discord_avatar, notify_discord
 from ripper_service.pending_actions import process_pending_actions
 from ripper_service.tray_status import get_tray_status, tray_open_from_status
 from ripper_service.udev_helper import get_drive_info
@@ -293,6 +293,8 @@ def run(cfg: dict) -> None:
     logger.info("service_status set to running")
 
     logger.info("Ripper service started (env=%s)", cfg["environment"])
+
+    ensure_discord_avatar(Session, cfg)
 
     _last_mb_error_retry: float = 0.0
 

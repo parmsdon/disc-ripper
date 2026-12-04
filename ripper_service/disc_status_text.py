@@ -12,15 +12,15 @@ from common.models import Disc, DiscStatus, DiscType, RipJob
 def rip_method_label(disc: Disc) -> str:
     """
     Returns the method name exactly as the drive card does:
-      'cdparanoia'  for CDs (unless overridden by makemkv)
-      'dvdbackup'   for DVDs (unless overridden by makemkv)
-      'makemkv'     when disc.rip_method == 'makemkv' or disc.rip_reason is set
+      'cd'   for CDs (unless overridden by makemkv)
+      'dvd'  for DVDs (unless overridden by makemkv)
+      'mkv'  when disc.rip_method == 'makemkv' or disc.rip_reason is set
     """
     if disc.rip_method == "makemkv" or disc.rip_reason:
-        return "makemkv"
+        return "mkv"
     if disc.type == DiscType.cd:
-        return "cdparanoia"
-    return "dvdbackup"
+        return "cd"
+    return "dvd"
 
 
 def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
@@ -28,7 +28,7 @@ def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
     Returns the status/progress detail string that matches the drive-card label:
 
       queued              → "Reading"
-      ripping (no data)   → "Ripping · cdparanoia"  (or dvdbackup / makemkv)
+      ripping (no data)   → "Ripping · cd"  (or dvd / mkv)
       ripping (stage+pct) → "Ripping · Track 7/12 · 58%"
       ripping (stage only)→ "Ripping · Track 7/12"
       ripping (pct only)  → "Ripping · 58%"

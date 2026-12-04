@@ -19,9 +19,11 @@ Discord failures never affect ripping: all errors are logged as warnings
 and swallowed so the main poll loop always continues.
 """
 
+import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -38,16 +40,21 @@ from ripper_service.disc_status_text import discord_rip_status, rip_method_label
 logger = logging.getLogger(__name__)
 
 _SETTING_KEY = "discord_status_msg_id"
+_AVATAR_SETTING = "discord_webhook_avatar_hash"
 _THROTTLE_SECS = 30
 _HTTP_TIMEOUT = 3  # short enough that a stalled request finishes well inside the poll interval
-_MAX_LINE = 38     # iPhone Discord code-block width
+_MAX_LINE = 28
 
 _LONDON_TZ = ZoneInfo("Europe/London")
+_WEBHOOK_NAME = "Disc Ripper"
 
 # Module-level throttle state (process-local, reset on restart — acceptable).
 _last_sent_at: float = 0.0
 _last_body_hash: str = ""  # hash of message body (no timestamp) for change detection
 _send_thread: threading.Thread | None = None
+
+# Step word abbreviations for _abridged_step.
+_STEP_ABBREV = {"Copying": "Copy"}
 
 
 def _get_webhook_url(cfg: dict) -> str | None:
@@ -70,16 +77,17 @@ def _set_setting(session, key: str, value: str) -> None:
 def _ripping_state_label(session) -> str:
     draining = _get_setting(session, "ripping_draining")
     if draining == "true":
-        return "PAUSING"
+        return "Pausing"
     enabled = _get_setting(session, "ripping_enabled")
-    return "ON" if enabled == "true" else "OFF"
+    return "On" if enabled == "true" else "Off"
 
 
 def _abridged_step(stage: str | None) -> str:
-    """'Copying Title, part 1/5' → 'Copying 1/5', 'Track 7/12' → 'Track 7/12'."""
+    """'Copying Title, part 1/5' → 'Copy 1/5', 'Track 7/12' → 'Track 7/12'."""
     if not stage:
         return ""
     first = stage.split()[0]
+    first = _STEP_ABBREV.get(first, first)
     m = re.search(r"\d+/\d+", stage)
     return f"{first} {m.group()}" if m else first
 
@@ -91,23 +99,12 @@ def _drive_lines(
     n = str(drive_num)
 
     if not drive.media_present or disc is None:
-        # Idle: "Drv<N>       : idle"
-        # 7 spaces keeps ":" at the same column as the active prefix (" (DVD) : " = 9 chars).
-        return [f"Drv{n}       : idle"]
+        return [f"D{n} —   Idle"]
 
     dtype = disc.type.value.upper() if disc.type else "??"
-    if dtype == "CD":
-        prefix = f"Drv{n} (CD)  : "
-    elif dtype == "DVD":
-        prefix = f"Drv{n} (DVD) : "
-    else:
-        prefix = f"Drv{n} ({dtype[:3]:3}) : "
 
-    prefix_len = len(prefix)
-    indent = " " * prefix_len
-    max_c = _MAX_LINE - prefix_len
+    status = discord_rip_status(disc)
 
-    # --- Line 1: tool, abridged step, percent ---
     tool = ""
     step = ""
     pct_str = ""
@@ -124,30 +121,34 @@ def _drive_lines(
         pct = rip_job.progress_percent if rip_job else None
         if pct is not None:
             pct_str = f"{pct}%"
-    elif disc.status not in (
-        DiscStatus.queued, DiscStatus.error, DiscStatus.cancelled, DiscStatus.protected
-    ):
+    else:
         tool = rip_method_label(disc)
 
-    parts = [x for x in [tool, step, pct_str] if x]
-    content1 = " ".join(parts)
-    if len(content1) > max_c:
-        # Drop step to recover space; then hard-truncate as last resort.
-        no_step = " ".join(x for x in [tool, pct_str] if x)
-        content1 = no_step if len(no_step) <= max_c else no_step[:max_c - 1] + "…"
+    # Line 1: "D{n} {type} {status} [{step}] [{pct}]"
+    parts1 = [f"D{n}", dtype, status]
+    if step:
+        parts1.append(step)
+    if pct_str:
+        parts1.append(pct_str)
+    line1 = " ".join(parts1)
+    if len(line1) > _MAX_LINE:
+        parts_no_step = [f"D{n}", dtype, status]
+        if pct_str:
+            parts_no_step.append(pct_str)
+        line1 = " ".join(parts_no_step)
+        if len(line1) > _MAX_LINE:
+            line1 = line1[:_MAX_LINE - 1] + "…"
 
-    line1 = prefix + content1
-
-    # --- Line 2: status + working title ---
-    status = discord_rip_status(disc)
+    # Line 2: "   {tool} {title}"
     title = disc.temp_name or disc.volume_label or ""
-    max_title = max_c - len(status) - 2  # 2 for the double-space separator
+    tool_prefix = f"   {tool} " if tool else "   "
+    max_title = _MAX_LINE - len(tool_prefix)
     if max_title > 1 and title:
         if len(title) > max_title:
             title = title[:max_title - 1] + "…"
-        line2 = indent + status + "  " + title
+        line2 = tool_prefix + title
     else:
-        line2 = indent + status
+        line2 = tool_prefix.rstrip()
 
     return [line1, line2]
 
@@ -198,13 +199,26 @@ def _build_full_message(body: str, cfg: dict) -> str:
     No DB access — state is extracted from the first line of *body*."""
     state_line = body.split("\n", 1)[0]
     state = state_line.split(":", 1)[1] if ":" in state_line else "?"
-    state_label = {"ON": "On", "OFF": "Off", "PAUSING": "Pausing"}.get(state, state.title())
     now_str = datetime.now(_LONDON_TZ).strftime("%H:%M")
 
-    header = f"Disc ripper : {state_label}\nUpdated     : {now_str}"
+    header = f"Ripper ({now_str}) : {state}"
     drive_section = "\n".join(body.split("\n")[1:])
-    content = f"{header}\n\n{drive_section}" if drive_section else header
+    content = f"{header}\n{drive_section}" if drive_section else header
     return f"```\n{content}\n```"
+
+
+def _do_get(url: str) -> tuple[int, dict | None]:
+    req = urllib.request.Request(url, headers={"User-Agent": "discripper/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+            try:
+                return resp.status, json.loads(resp.read())
+            except Exception:
+                return resp.status, None
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
 
 
 def _do_request(url: str, method: str, payload: dict) -> tuple[int, dict | None]:
@@ -226,6 +240,21 @@ def _do_request(url: str, method: str, payload: dict) -> tuple[int, dict | None]
                 return resp.status, None
     except urllib.error.HTTPError as e:
         return e.code, None
+
+
+def _do_delete_message(webhook_url: str, msg_id: str) -> bool:
+    req = urllib.request.Request(
+        f"{webhook_url}/messages/{msg_id}",
+        method="DELETE",
+        headers={"User-Agent": "discripper/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+            return resp.status in (200, 204)
+    except urllib.error.HTTPError as e:
+        return e.code in (200, 204)
+    except Exception:
+        return False
 
 
 def _do_post_or_patch(webhook_url: str, text: str, known_msg_id: str | None) -> str | None:
@@ -276,6 +305,89 @@ def _send_in_background(
         logger.warning("Discord send thread error (non-fatal)", exc_info=True)
 
 
+def _load_icon_png() -> bytes | None:
+    """Load disc_icon.png from the same directory as this module."""
+    icon_path = os.path.join(os.path.dirname(__file__), "disc_icon.png")
+    try:
+        with open(icon_path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def ensure_discord_avatar(session_factory, cfg: dict) -> None:
+    """
+    On startup: set the webhook's name to 'Disc Ripper' and avatar to
+    disc_icon.png, but only if either differs from what was last set.
+    If the avatar is updated, the existing board message is deleted so
+    the next notify_discord call re-posts it with the new avatar.
+
+    Never raises — all errors are logged as warnings.
+    """
+    webhook_url = _get_webhook_url(cfg)
+    if not webhook_url:
+        return
+
+    try:
+        png_bytes = _load_icon_png()
+        if not png_bytes:
+            logger.warning("disc_icon.png not found — skipping avatar setup")
+            return
+
+        png_hash = hashlib.sha256(png_bytes).hexdigest()
+
+        session = session_factory()
+        try:
+            stored_hash = _get_setting(session, _AVATAR_SETTING)
+            known_msg_id = _get_setting(session, _SETTING_KEY)
+        finally:
+            session.close()
+
+        # GET current webhook to check its name.
+        wh_status, wh_body = _do_get(webhook_url)
+        if wh_status != 200 or not wh_body:
+            logger.warning("Discord GET webhook returned HTTP %d — skipping avatar setup", wh_status)
+            return
+
+        current_name = wh_body.get("name", "")
+        name_ok = current_name == _WEBHOOK_NAME
+        hash_ok = stored_hash == png_hash
+
+        if name_ok and hash_ok:
+            return  # nothing to do
+
+        avatar_b64 = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+        patch_status, _ = _do_request(
+            webhook_url,
+            "PATCH",
+            {"name": _WEBHOOK_NAME, "avatar": avatar_b64},
+        )
+        if patch_status not in (200, 204):
+            logger.warning("Discord PATCH webhook returned HTTP %d — avatar not updated", patch_status)
+            return
+
+        logger.info("Discord webhook avatar/name updated")
+
+        # Store new hash so we don't re-patch on the next restart.
+        session = session_factory()
+        try:
+            _set_setting(session, _AVATAR_SETTING, png_hash)
+            if known_msg_id:
+                # Delete old board message so it reposts with the new avatar.
+                deleted = _do_delete_message(webhook_url, known_msg_id)
+                if deleted:
+                    logger.info("Discord board message deleted for avatar refresh (id=%s)", known_msg_id)
+                    _set_setting(session, _SETTING_KEY, "")
+                else:
+                    logger.warning("Discord DELETE message returned failure for id=%s", known_msg_id)
+            session.commit()
+        finally:
+            session.close()
+
+    except Exception:
+        logger.warning("Discord avatar setup error (non-fatal)", exc_info=True)
+
+
 def notify_discord(session_factory, cfg: dict) -> None:
     """
     Post or edit the Discord status board.
@@ -295,7 +407,7 @@ def notify_discord(session_factory, cfg: dict) -> None:
         session = session_factory()
         try:
             body = _build_body(session, cfg)
-            known_msg_id = _get_setting(session, _SETTING_KEY)
+            known_msg_id = _get_setting(session, _SETTING_KEY) or None
         finally:
             session.close()
 
