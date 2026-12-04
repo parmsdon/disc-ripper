@@ -92,11 +92,21 @@ def _abridged_step(stage: str | None) -> str:
     return f"{first} {m.group()}" if m else first
 
 
+def _drive_num(drive: Drive) -> str:
+    """Extract the numeric part of the drive label (e.g. 'Drive 2' → '2').
+    Falls back to the device path, then to the DB id."""
+    for src in (drive.label or "", drive.device_path or ""):
+        m = re.search(r"\d+", src)
+        if m:
+            return str(int(m.group()))  # strip leading zeros
+    return str(drive.id)
+
+
 def _drive_lines(
-    drive: Drive, disc: Disc | None, rip_job: RipJob | None, drive_num: int
+    drive: Drive, disc: Disc | None, rip_job: RipJob | None
 ) -> list[str]:
     """Return one line (idle) or two lines (active disc) for the status board."""
-    n = str(drive_num)
+    n = _drive_num(drive)
 
     if not drive.media_present or disc is None:
         return [f"D{n} —   Idle"]
@@ -121,7 +131,8 @@ def _drive_lines(
         pct = rip_job.progress_percent if rip_job else None
         if pct is not None:
             pct_str = f"{pct}%"
-    else:
+    elif disc.status != DiscStatus.queued:
+        # Show tool once rip has started or finished; omit while Reading.
         tool = rip_method_label(disc)
 
     # Line 1: "D{n} {type} {status} [{step}] [{pct}]"
@@ -171,7 +182,7 @@ def _build_body(session, cfg: dict) -> str:
         .order_by(Drive.id)
     ).all()
 
-    for i, drive in enumerate(drives, 1):
+    for drive in drives:
         disc = None
         if drive.media_present:
             disc = session.scalars(
@@ -189,7 +200,7 @@ def _build_body(session, cfg: dict) -> str:
                 .limit(1)
             ).first()
 
-        lines.extend(_drive_lines(drive, disc, rip_job, i))
+        lines.extend(_drive_lines(drive, disc, rip_job))
 
     return "\n".join(lines)
 
