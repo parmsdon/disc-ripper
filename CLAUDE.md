@@ -11,9 +11,10 @@ After adding a migration, apply it on dev (`alembic upgrade head`) before testin
 **DVD pipeline is the reference implementation** (`docs/RIP_WORKFLOW_SPEC.md`). CD work must use CD-specific code paths. Any change to shared code (`job_starter`, `job_rollback`, `main.py` detection, `encode_queue`, `discs`/`drives` API, `DriveStatus`/`DataEditing` shared components, `disc_status_text`, `models`) must be listed in the plan and approved before it is made. Run **both** regression suites before every commit and report the result with the commit hash.
 
 ```bash
-export DISCRIPPER_ENV=dev
-venv/bin/python3 -m pytest tests/test_dvd_regression.py tests/test_cd_regression.py -v
+scripts/run_regression.sh
 ```
+
+Tests run against the dedicated `discripper_test` database — **never** `discripper_dev` or `discripper_prod`. `tests/conftest.py` creates and migrates that database automatically on first run; no manual setup is needed. Do not set `DISCRIPPER_ENV=dev` when running the regression suites.
 
 ## Library folder rule
 

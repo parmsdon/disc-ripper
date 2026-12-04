@@ -36,12 +36,8 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-
-os.environ.setdefault("DISCRIPPER_ENV", "dev")
-
-from common.config import load_config, get_db_url
 from common.disc_paths import rename_iso_at_lock, sanitize_iso_name
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
@@ -70,37 +66,6 @@ from api.app import create_app as _create_flask_app
 # Fixtures
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(scope="module")
-def _engine():
-    cfg = load_config("dev")
-    return create_engine(get_db_url(cfg))
-
-
-@pytest.fixture(scope="module")
-def _drive_id(_engine):
-    """Return the id of an existing dev drive (Drive 1)."""
-    with _engine.connect() as conn:
-        row = conn.execute(
-            select(Drive.id).where(Drive.env == "dev").order_by(Drive.id).limit(1)
-        ).first()
-    assert row is not None, "No dev drive found in DB — run seed.py first"
-    return row[0]
-
-
-@pytest.fixture(scope="module")
-def _encode_profile_id(_engine):
-    """Return the id of an existing DVD encode profile."""
-    with _engine.connect() as conn:
-        row = conn.execute(
-            select(EncodeProfile.id)
-            .where(EncodeProfile.media_type == "dvd", EncodeProfile.enabled == True)
-            .order_by(EncodeProfile.id)
-            .limit(1)
-        ).first()
-    assert row is not None, "No enabled DVD encode profile found — run seed.py first"
-    return row[0]
-
-
 @pytest.fixture
 def db(_engine, _drive_id):
     """
@@ -128,7 +93,7 @@ def db(_engine, _drive_id):
     with tempfile.TemporaryDirectory() as tmp:
         datastore_root = tmp
         cfg = {
-            "environment": "dev",
+            "environment": "test",
             "storage": {
                 "datastore_root": datastore_root,
                 "scratch_dir": str(Path(tmp) / "scratch"),

@@ -1,0 +1,28 @@
+# Disc Ripper - Test environment configuration
+# Used exclusively by the regression test suites; never pointed at real hardware.
+# tests/conftest.py creates this file automatically from config/dev.yaml on first run.
+# If you need to override anything, copy this file to config/test.yaml and edit it.
+# config/test.yaml is gitignored — never commit it.
+
+environment: test
+
+database:
+  host: "localhost"
+  port: 5432
+  name: "discripper_test"
+  user: "discripper"
+  password: "changeme"
+
+storage:
+  datastore_root: "/tmp/discripper_test_data"
+  dvd_store: "dvd_store"
+  cd_store: "cd_store"
+  raw_subfolder: "raw"
+  scratch_dir: "/tmp/discripper_test_scratch"
+
+drives: []
+
+api:
+  host: "0.0.0.0"
+  port: 5000
+  debug: true

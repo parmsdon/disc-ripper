@@ -37,12 +37,8 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-
-os.environ.setdefault("DISCRIPPER_ENV", "dev")
-
-from common.config import get_db_url, load_config
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
     CDTrack, Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
@@ -65,35 +61,6 @@ from api.app import create_app as _create_flask_app
 # Fixtures
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(scope="module")
-def _engine():
-    cfg = load_config("dev")
-    return create_engine(get_db_url(cfg))
-
-
-@pytest.fixture(scope="module")
-def _drive_id(_engine):
-    with _engine.connect() as conn:
-        row = conn.execute(
-            select(Drive.id).where(Drive.env == "dev").order_by(Drive.id).limit(1)
-        ).first()
-    assert row is not None, "No dev drive found in DB — run seed.py first"
-    return row[0]
-
-
-@pytest.fixture(scope="module")
-def _cd_profile_id(_engine):
-    with _engine.connect() as conn:
-        row = conn.execute(
-            select(EncodeProfile.id)
-            .where(EncodeProfile.media_type == "cd", EncodeProfile.enabled.is_(True))
-            .order_by(EncodeProfile.id)
-            .limit(1)
-        ).first()
-    assert row is not None, "No enabled CD encode profile found — run seed.py first"
-    return row[0]
-
-
 @pytest.fixture
 def db(_engine, _drive_id):
     """Rolled-back transaction fixture. Yields (session, factory, drive_id, cfg, root)."""
@@ -115,7 +82,7 @@ def db(_engine, _drive_id):
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = {
-            "environment": "dev",
+            "environment": "test",
             "storage": {
                 "datastore_root": tmp,
                 "scratch_dir": str(Path(tmp) / "scratch"),

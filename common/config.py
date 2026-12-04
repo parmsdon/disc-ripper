@@ -31,8 +31,8 @@ def load_config(env: str | None = None) -> dict:
     """
     env = env or os.environ.get("DISCRIPPER_ENV", "dev")
 
-    if env not in ("dev", "prod"):
-        raise ConfigError(f"Unknown environment '{env}' (expected 'dev' or 'prod')")
+    if env not in ("dev", "prod", "test"):
+        raise ConfigError(f"Unknown environment '{env}' (expected 'dev', 'prod', or 'test')")
 
     config_path = CONFIG_DIR / f"{env}.yaml"
 
