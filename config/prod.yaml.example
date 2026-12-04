@@ -75,6 +75,7 @@ discogs:
 # See DEPLOYMENT.md → "Discord status board" for setup steps.
 # discord:
 #   webhook_url: "https://discord.com/api/webhooks/<id>/<token>"
+#   min_interval_seconds: 10   # minimum seconds between board updates (default 10, minimum 3)
 
 musicbrainz:
   contact_email: "your_email@example.com"

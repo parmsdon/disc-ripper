@@ -41,7 +41,8 @@ logger = logging.getLogger(__name__)
 
 _SETTING_KEY = "discord_status_msg_id"
 _AVATAR_SETTING = "discord_webhook_avatar_hash"
-_THROTTLE_SECS = 30
+_MIN_INTERVAL_DEFAULT = 10   # seconds between board updates when no config key is set
+_MIN_INTERVAL_MINIMUM = 3    # hard floor regardless of config
 _HTTP_TIMEOUT = 3  # short enough that a stalled request finishes well inside the poll interval
 _MAX_LINE = 28
 
@@ -52,6 +53,7 @@ _WEBHOOK_NAME = "Disc Ripper"
 _last_sent_at: float = 0.0
 _last_body_hash: str = ""  # hash of message body (no timestamp) for change detection
 _send_thread: threading.Thread | None = None
+_backoff_until: float = 0.0  # set on HTTP 429; notifier skips sends until this time
 
 # Step word abbreviations for _abridged_step.
 _STEP_ABBREV = {"Copying": "Copy"}
@@ -59,6 +61,16 @@ _STEP_ABBREV = {"Copying": "Copy"}
 
 def _get_webhook_url(cfg: dict) -> str | None:
     return cfg.get("discord", {}).get("webhook_url") or None
+
+
+def _get_min_interval(cfg: dict) -> float:
+    """Return the configured minimum send interval, clamped to _MIN_INTERVAL_MINIMUM."""
+    raw = cfg.get("discord", {}).get("min_interval_seconds", _MIN_INTERVAL_DEFAULT)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = float(_MIN_INTERVAL_DEFAULT)
+    return max(_MIN_INTERVAL_MINIMUM, val)
 
 
 def _get_setting(session, key: str) -> str | None:
@@ -250,7 +262,10 @@ def _do_request(url: str, method: str, payload: dict) -> tuple[int, dict | None]
             except Exception:
                 return resp.status, None
     except urllib.error.HTTPError as e:
-        return e.code, None
+        try:
+            return e.code, json.loads(e.read())
+        except Exception:
+            return e.code, None
 
 
 def _do_delete_message(webhook_url: str, msg_id: str) -> bool:
@@ -270,15 +285,23 @@ def _do_delete_message(webhook_url: str, msg_id: str) -> bool:
 
 def _do_post_or_patch(webhook_url: str, text: str, known_msg_id: str | None) -> str | None:
     """PATCH the existing message or POST a new one.
-    Returns the new message ID if a fresh message was created, else None."""
+    Returns the new message ID if a fresh message was created, else None.
+    Sets _backoff_until on HTTP 429."""
+    global _backoff_until
+
     if known_msg_id:
-        status, _ = _do_request(
+        status, body = _do_request(
             f"{webhook_url}/messages/{known_msg_id}",
             "PATCH",
             {"content": text},
         )
         if status in (200, 204):
             return None  # success, no new ID to store
+        if status == 429:
+            retry = float((body or {}).get("retry_after", 60))
+            _backoff_until = time.monotonic() + retry + 1.0
+            logger.warning("Discord rate-limited (PATCH); backing off %.1fs", retry)
+            return None
         if status == 404:
             logger.info("Discord status message deleted; will recreate")
         else:
@@ -293,6 +316,11 @@ def _do_post_or_patch(webhook_url: str, text: str, known_msg_id: str | None) -> 
     )
     if status == 200 and body and body.get("id"):
         return str(body["id"])
+    if status == 429:
+        retry = float((body or {}).get("retry_after", 60))
+        _backoff_until = time.monotonic() + retry + 1.0
+        logger.warning("Discord rate-limited (POST); backing off %.1fs", retry)
+        return None
     logger.warning("Discord POST returned HTTP %d — could not create message", status)
     return None
 
@@ -427,7 +455,11 @@ def notify_discord(session_factory, cfg: dict) -> None:
             return  # nothing changed
 
         now = time.monotonic()
-        if now - _last_sent_at < _THROTTLE_SECS:
+        if now < _backoff_until:
+            return  # rate-limited; wait for backoff to expire
+
+        min_interval = _get_min_interval(cfg)
+        if now - _last_sent_at < min_interval:
             return  # changed but within throttle window; next poll will catch it
 
         if _send_thread and _send_thread.is_alive():
