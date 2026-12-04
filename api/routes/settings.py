@@ -7,9 +7,13 @@ set_fake_rip_mode/set_fake_dirty_mode below for why prod is hard-blocked
 from ever enabling them).
 """
 
+import logging
+
 from flask import Blueprint, jsonify, current_app, request
 
 from common.models import Setting
+
+logger = logging.getLogger(__name__)
 
 settings_bp = Blueprint("settings", __name__)
 
@@ -232,10 +236,15 @@ def set_ripping_draining():
 
     value_str = "true" if raw else "false"
     setting = session.get(Setting, _RIPPING_DRAINING_KEY)
+    was_draining = (setting.value == "true") if setting else False
+
     if setting:
         setting.value = value_str
     else:
         session.add(Setting(key=_RIPPING_DRAINING_KEY, value=value_str))
+
+    if not raw and was_draining:
+        logger.info("Pause cancelled")
 
     session.commit()
     return jsonify({"ripping_draining": raw})

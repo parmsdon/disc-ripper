@@ -202,12 +202,12 @@ A second button in the control bar.
 | `ripping_enabled = false` | Pause Ripping | disabled |
 | `ripping_enabled = true`, no rip running | Pause Ripping | disabled |
 | `ripping_enabled = true`, ≥1 rip running | Pause Ripping | **enabled** |
-| `ripping_draining = true` | Stopping… | disabled (amber border) |
+| `ripping_draining = true` | Stopping… | **enabled** (amber border, tooltip: "Click to cancel the pause and keep ripping") |
 
 **Behaviour when clicked** (enabled state):
 
-1. Sets `ripping_draining = true` in the DB. Button label changes to **"Stopping…"** (disabled,
-   amber border).
+1. Sets `ripping_draining = true` in the DB. Button label changes to **"Stopping…"** (amber
+   border, still clickable — see Cancellation below).
 2. The ripper service detects drain mode on its next 3-second poll and logs
    `"Ripping paused: waiting for N running rip(s)"`. No new rip jobs start.
 3. Running rips continue to completion (clean, dirty, failed, or cancelled — all count).
@@ -215,9 +215,11 @@ A second button in the control bar.
    `ripping_enabled = false` automatically and logs `"Ripping stopped after pause"`.
 5. The button returns to **"Pause Ripping"** greyed out (ripping is now disabled).
 
-**Cancellation**: pressing **Stop Ripping** or **Start Ripping** at any point clears the drain
-flag immediately — Stop Ripping behaves as it always did; Start Ripping re-enables ripping
-without waiting.
+**Cancellation**: clicking the **"Stopping…"** button while draining sets `ripping_draining = false`
+and logs `"Pause cancelled"`. Ripping continues; queued jobs can start again on the next poll. The
+button returns to **"Pause Ripping"** (enabled if rips are still running). Pressing **Stop Ripping**
+or **Start Ripping** also clears the drain flag — Stop Ripping behaves as it always did; Start
+Ripping re-enables ripping without waiting.
 
 **Persistence**: the drain state is stored in the `settings` table so it survives API and ripper
 restarts. The ripper re-checks it on its first poll after a restart.

@@ -68,10 +68,15 @@ function RippingToggle({ rippingEnabled, saving, onToggle }) {
   );
 }
 
-function PauseRippingButton({ rippingEnabled, rippingDraining, hasRunningRips, saving, onPause }) {
+function PauseRippingButton({ rippingEnabled, rippingDraining, hasRunningRips, saving, onPause, onCancelPause }) {
   if (rippingDraining) {
     return (
-      <button className="ripping-pause active" disabled>
+      <button
+        className="ripping-pause active"
+        onClick={onCancelPause}
+        disabled={saving}
+        title="Click to cancel the pause and keep ripping"
+      >
         Stopping…
       </button>
     );
@@ -724,6 +729,16 @@ export default function DriveStatus() {
     }
   }
 
+  async function handleCancelPause() {
+    setSavingPause(true);
+    try {
+      await api.setRippingDraining(false);
+      setRippingDraining(false);
+    } finally {
+      setSavingPause(false);
+    }
+  }
+
   const hasRunningRips = drives
     ? drives.some(
         (d) => !d.tray_open && d.current_disc &&
@@ -784,6 +799,7 @@ export default function DriveStatus() {
             hasRunningRips={hasRunningRips}
             saving={savingPause}
             onPause={handlePauseRipping}
+            onCancelPause={handleCancelPause}
           />
         </div>
       </div>

@@ -28,6 +28,7 @@ Scenarios:
  20.  name_confirmed_during_rip_iso_renamed – name_confirmed at rip → ISO renamed to sanitised title
  21.  name_confirmed_after_rip_iso_renamed  – name_confirmed post-rip → rename_iso_at_lock renames
  22.  edit_after_lock_rejected             – backend returns 409 on PATCH temp-name when locked
+ 23.  pause_cancel_unblocks_start          – drain set → cancelled → queued job starts
 """
 import os
 import shutil
@@ -845,3 +846,52 @@ def test_edit_after_lock_rejected(flask_client):
     disc_after = session.get(Disc, disc.id)
     assert disc_after.temp_name == "Test Movie"
     assert disc_after.name_confirmed is True
+
+
+# ---------------------------------------------------------------------------
+# Scenario 23: drain set → cancelled → queued job starts
+# ---------------------------------------------------------------------------
+
+def test_pause_cancel_unblocks_start(db):
+    """Clearing ripping_draining (UI cancels the pause) lets job_starter
+    process queued jobs again on the next call.
+
+    Design: a running job keeps drain open (prevents _finish_drain from
+    disabling ripping immediately).  The queued disc has drive_id=None so
+    Rule 1 cancels it synchronously — no subprocess, no race.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    # In-progress rip: holds drain open (running_count > 0 → _finish_drain won't fire)
+    running_disc = make_disc(session, drive_id, status=DiscStatus.ripping,
+                             fingerprint="fp-drain-running")
+    running_job = make_rip_job(session, running_disc.id, drive_id, status=JobStatus.running)
+
+    # Queued disc with no drive: Rule 1 will cancel it synchronously once drain is cleared
+    queued_disc = make_disc(session, None, fingerprint="fp-cancel-pause")
+    queued_job = make_rip_job(session, queued_disc.id, drive_id)
+
+    set_setting(session, "ripping_enabled", "true")
+    set_setting(session, "ripping_draining", "true")
+    set_setting(session, "max_rippers", "2")  # allow running + queued slots
+    session.commit()
+
+    # While draining: job_starter returns early; queued job is not touched
+    start_eligible_rip_jobs(session, cfg, factory)
+    session.expire_all()
+    assert session.get(RipJob, queued_job.id).status == JobStatus.queued
+
+    # Cancel the pause (simulates UI clicking "Stopping…")
+    set_setting(session, "ripping_draining", "false")
+    session.commit()
+
+    # After cancellation: job_starter enters the job loop, Rule 1 fires for the
+    # queued job (disc.drive_id=None ≠ job.drive_id) → job becomes cancelled
+    start_eligible_rip_jobs(session, cfg, factory)
+    session.expire_all()
+    job_after = session.get(RipJob, queued_job.id)
+    disc_after = session.get(Disc, queued_disc.id)
+    assert job_after.status == JobStatus.cancelled, (
+        f"expected cancelled (Rule 1 after drain cleared), got {job_after.status}"
+    )
+    assert disc_after.status == DiscStatus.cancelled

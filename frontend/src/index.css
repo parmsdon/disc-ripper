@@ -723,6 +723,13 @@ button:disabled {
 .max-rippers-input {
   width: 3em;
   text-align: center;
+  -moz-appearance: textfield;
+}
+
+.max-rippers-input::-webkit-outer-spin-button,
+.max-rippers-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 
 .theme-toggle,
