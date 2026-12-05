@@ -337,6 +337,24 @@ def test_dvd_catalogue_queued_disc_never_shows_clean(ui_page):
         "Unripped filter must not show .quality-badge.clean — queued disc cannot be Clean"
 
 
+def test_dvd_catalogue_imported_disc_shows_unmatched_rip(ui_page):
+    """Imported (legacy) unmatched disc with rip_quality=NULL must show
+    'Unmatched Rip' + '◇ Legacy', not 'No Rip' + '◇ Legacy'."""
+    _goto(ui_page, "/dvd-catalogue")
+    rows = ui_page.locator(".catalogue-row")
+    found = False
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        if (row.locator(".status-pill.imperfect").count() >= 1 and
+                row.locator(".quality-badge.legacy").count() >= 1):
+            found = True
+            break
+    assert found, (
+        "DVD catalogue must have at least one row with both "
+        ".status-pill.imperfect (Unmatched Rip) and .quality-badge.legacy (◇ Legacy)"
+    )
+
+
 # ---------------------------------------------------------------------------
 # CD Catalogue
 # ---------------------------------------------------------------------------

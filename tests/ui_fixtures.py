@@ -129,7 +129,7 @@ def seed_ui_fixtures(engine) -> dict:
               rip_quality=None, rip_method=None, rip_reason=None,
               error_message=None, catalog=None, album_title=None,
               album_artist=None, mb_lookup_status=None, volume_label=None,
-              disc_fingerprint=None):
+              disc_fingerprint=None, imported=False):
         created = _ago(hours=2)
         ripped = _ago(minutes=30) if status in (
             DiscStatus.ripped, DiscStatus.encoding, DiscStatus.done,
@@ -153,6 +153,7 @@ def seed_ui_fixtures(engine) -> dict:
             mb_lookup_status=mb_lookup_status,
             volume_label=volume_label or (temp_name.upper().replace(" ", "_") if temp_name else None),
             disc_fingerprint=disc_fingerprint,
+            imported=imported,
         )
         s.add(d)
         s.flush()
@@ -345,6 +346,12 @@ def seed_ui_fixtures(engine) -> dict:
     # ------------------------------------------------------------------
     # Catalogue quality badge test discs
     # ------------------------------------------------------------------
+    # Imported (legacy) disc: no rip_quality but ISO exists via import.
+    # Must show "Unmatched Rip" + "◇ Legacy", NOT "No Rip".
+    _disc(None, DiscType.dvd, DiscStatus.done,
+          imported=True,
+          temp_name="LegacyImport", name_confirmed=True,
+          volume_label="LEGACY_IMPORT")
     # MakeMKV method + queued + no quality: reproduces the prod BRAVE bug
     # pattern where method alone previously produced a Clean badge.
     _disc(None, DiscType.dvd, DiscStatus.queued,
