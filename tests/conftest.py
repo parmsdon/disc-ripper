@@ -104,6 +104,9 @@ _DEFAULT_SETTINGS = [
 ]
 
 
+_EXTERNAL_SERVICE_KEYS = ("discord", "discogs", "musicbrainz")
+
+
 def _write_test_config(dev_cfg: dict) -> None:
     """
     Write config/test.yaml from the dev config, substituting discripper_test
@@ -116,10 +119,33 @@ def _write_test_config(dev_cfg: dict) -> None:
         "database": {**dev_cfg["database"], "name": _TEST_DB_NAME},
         "drives": [],
     }
-    # Remove keys that are irrelevant / risky in a test context
-    test_cfg.pop("discord", None)
+    # Strip external-service keys that must never fire in tests
+    # (Discord webhooks, Discogs API, MusicBrainz contact)
+    for key in _EXTERNAL_SERVICE_KEYS:
+        test_cfg.pop(key, None)
     with open(test_config_path, "w") as fh:
         yaml.dump(test_cfg, fh, default_flow_style=False, sort_keys=False)
+
+
+def _assert_no_external_credentials(test_cfg_path: Path) -> None:
+    """Fail fast if the test config still contains credentials for external services."""
+    with open(test_cfg_path) as fh:
+        raw = yaml.safe_load(fh) or {}
+    webhook_url = (raw.get("discord") or {}).get("webhook_url", "")
+    assert not webhook_url, (
+        "Test config must not contain discord.webhook_url — "
+        "tests could post to a real Discord channel."
+    )
+    discogs_token = (raw.get("discogs") or {}).get("token", "")
+    assert not discogs_token, (
+        "Test config must not contain discogs.token — "
+        "tests could call the real Discogs API."
+    )
+    mb_email = (raw.get("musicbrainz") or {}).get("contact_email", "")
+    assert not mb_email, (
+        "Test config must not contain musicbrainz.contact_email — "
+        "tests could call the real MusicBrainz API."
+    )
 
 
 def _ensure_test_db(dev_cfg: dict) -> None:
@@ -242,6 +268,7 @@ def _test_engine():
 
     dev_cfg = load_config("dev")
     _write_test_config(dev_cfg)
+    _assert_no_external_credentials(PROJECT_ROOT / "config" / "test.yaml")
     _ensure_test_db(dev_cfg)
     _run_migrations()
 
