@@ -514,7 +514,9 @@ def test_discord_board_text(ui_engine):
             .limit(1)
         ).first()
         if disc is None:
-            lines.append(f"{drive.label}: idle")
+            state = "Open" if drive.tray_open else "Idle"
+            lines.append(f"{drive.label}: {state}")
+            lines.append("   (no disc)")
             continue
         rip_job = session.scalars(
             select(RipJob)

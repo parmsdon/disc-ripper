@@ -124,7 +124,8 @@ def _drive_lines(
     n = _drive_num(drive)
 
     if not drive.media_present or disc is None:
-        return [f"D{n} —   Idle"]
+        state = "Open" if drive.tray_open else "Idle"
+        return [f"D{n} —   {state}", "   (no disc)"]
 
     dtype = disc.type.value.upper() if disc.type else "??"
 

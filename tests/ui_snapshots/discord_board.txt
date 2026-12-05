@@ -1,4 +1,5 @@
-Drive 1: idle
+Drive 1: Idle
+   (no disc)
 Drive 2: Reading | Reading
 Drive 3: Ripping · dvd · Copying Title, part 2/4 · 45% | Ripping
 Drive 4: Ripping · mkv · Saving title 1/3 · 72% | Ripping
@@ -7,4 +8,5 @@ Drive 6: Clean | Clean
 Drive 7: Dirty | Dirty
 Drive 8: Failed | Failed
 Drive 9: Not ripped | Not ripped
-Drive 10: idle
+Drive 10: Open
+   (no disc)
