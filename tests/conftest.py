@@ -330,3 +330,145 @@ def _cd_profile_id(_engine):
         ).first()
     assert row is not None, "No enabled CD encode profile in test DB — setup failed"
     return row[0]
+
+
+# ---------------------------------------------------------------------------
+# UI regression fixtures (session-scoped; used by test_ui_regression.py)
+# ---------------------------------------------------------------------------
+
+_UI_API_PORT = 5099
+
+
+def _create_ui_flask_app():
+    """Create a Flask app that serves both the API and the built frontend dist."""
+    import os
+    from flask import abort, send_from_directory
+    from api.app import create_app as _create_api_app
+
+    os.environ["DISCRIPPER_ENV"] = _TEST_ENV
+    app = _create_api_app(_TEST_ENV)
+    dist = PROJECT_ROOT / "frontend" / "dist"
+
+    @app.route("/", defaults={"path": ""})
+    @app.route("/<path:path>")
+    def _serve_frontend(path):
+        if path.startswith("api"):
+            abort(404)
+        target = dist / path
+        if path and target.is_file():
+            return send_from_directory(str(dist), path)
+        return send_from_directory(str(dist), "index.html")
+
+    return app
+
+
+@pytest.fixture(scope="session")
+def ui_engine(_test_engine):
+    """Seed UI fixture data into test DB; clean up after the UI test session."""
+    from tests.ui_fixtures import cleanup_ui_fixtures, seed_ui_fixtures
+
+    ui_ids = seed_ui_fixtures(_test_engine)
+    yield _test_engine
+    cleanup_ui_fixtures(_test_engine, ui_ids)
+
+
+@pytest.fixture(scope="session")
+def ui_server(ui_engine):
+    """Build the frontend once, start Flask+frontend on _UI_API_PORT, yield, shutdown."""
+    import subprocess
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from werkzeug.serving import make_server
+
+    # Build the React frontend (idempotent — only rebuilds when source changes).
+    build = subprocess.run(
+        ["npm", "run", "build"],
+        cwd=str(PROJECT_ROOT / "frontend"),
+        capture_output=True,
+        text=True,
+    )
+    if build.returncode != 0:
+        pytest.fail(f"npm run build failed:\n{build.stderr}")
+
+    app = _create_ui_flask_app()
+    server = make_server("127.0.0.1", _UI_API_PORT, app)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    # Wait up to 15 s for the server to accept connections.
+    for _ in range(30):
+        try:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{_UI_API_PORT}/api/ping", timeout=1
+            )
+            break
+        except (urllib.error.URLError, ConnectionRefusedError):
+            time.sleep(0.5)
+    else:
+        pytest.fail(f"UI test server did not start on port {_UI_API_PORT}")
+
+    yield server
+    server.shutdown()
+
+
+@pytest.fixture(scope="session")
+def _ui_playwright():
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        yield p
+
+
+@pytest.fixture(scope="session")
+def _ui_browser(_ui_playwright):
+    browser = _ui_playwright.chromium.launch(headless=True)
+    yield browser
+    browser.close()
+
+
+_UI_FROZEN_TS_MS = 1796472000000  # 2026-12-05T12:00:00Z
+_UI_VIEWPORT = {"width": 1920, "height": 1080}
+
+_UI_FREEZE_SCRIPT = f"""
+(function() {{
+  const FROZEN_TS = {_UI_FROZEN_TS_MS};
+  const OrigDate = Date;
+  class FrozenDate extends OrigDate {{
+    constructor(...a) {{ a.length ? super(...a) : super(FROZEN_TS); }}
+    static now() {{ return FROZEN_TS; }}
+    static parse(...a) {{ return OrigDate.parse(...a); }}
+    static UTC(...a) {{ return OrigDate.UTC(...a); }}
+  }}
+  globalThis.Date = FrozenDate;
+  // Suppress large-interval setIntervals to avoid stale-data re-renders.
+  const _origSI = globalThis.setInterval;
+  globalThis.setInterval = function(fn, delay, ...args) {{
+    if (typeof delay === 'number' && delay >= 500) return 0;
+    return _origSI(fn, delay, ...args);
+  }};
+}})();
+"""
+
+_UI_ANIM_SCRIPT = """
+document.addEventListener('DOMContentLoaded', function() {
+  var s = document.createElement('style');
+  s.textContent = '*, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; animation-delay: 0s !important; }';
+  document.head.appendChild(s);
+});
+"""
+
+
+@pytest.fixture
+def ui_page(_ui_browser, ui_server):
+    """Per-test Playwright page with frozen time, 1920×1080, animations disabled."""
+    context = _ui_browser.new_context(
+        viewport=_UI_VIEWPORT,
+        timezone_id="Europe/London",
+    )
+    page = context.new_page()
+    page.add_init_script(_UI_FREEZE_SCRIPT)
+    page.add_init_script(_UI_ANIM_SCRIPT)
+    yield page
+    context.close()
