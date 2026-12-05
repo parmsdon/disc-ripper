@@ -125,12 +125,13 @@ def test_drive_1_idle(ui_page):
     assert re_read.is_disabled(), "Re-read region should be disabled when no disc present"
 
 
-def test_drive_2_reading(ui_page):
-    """Drive 2: queued disc → .status-pill.queued (Reading)."""
+def test_drive_2_queued(ui_page):
+    """Drive 2: queued disc → .status-pill.queued labelled 'Queued'."""
     _goto(ui_page, "/drive-status")
     row = _drive_row(ui_page, "Drive 2")
-    # queued → Reading pill
-    assert row.locator(".status-pill.queued").count() >= 1
+    queued_pill = row.locator(".status-pill.queued")
+    assert queued_pill.count() >= 1
+    assert queued_pill.first.inner_text().strip().upper() == "QUEUED"
 
 
 def test_drive_3_ripping_dvdbackup(ui_page):

@@ -1,6 +1,6 @@
 Drive 1: Idle
    (no disc)
-Drive 2: Reading | Reading
+Drive 2: Queued | Queued
 Drive 3: Ripping · dvd · Copying Title, part 2/4 · 45% | Ripping
 Drive 4: Ripping · mkv · Saving title 1/3 · 72% | Ripping
 Drive 5: Ripping · cd · Track 7/10 · 61% | Ripping

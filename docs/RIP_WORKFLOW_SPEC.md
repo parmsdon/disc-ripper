@@ -258,9 +258,15 @@ appear in the tooltip on hover.
 
 ### Status pill
 
+Three in-progress states use the same light-orange colour family:
+
+- **Reading** — disc detected but identity not yet read (no Disc row exists yet, or fingerprint/label/TOC still being read by the ripper). No pill is shown at this point since there is no Disc record.
+- **Queued** — Disc row exists and its rip job is queued (waiting for a free rip slot, or ripping is off/paused).
+- **Ripping** — rip job has started (including protection pre-scan) through to completion.
+
 | Disc state | Pill label | Colour |
 |---|---|---|
-| `status = queued` | Reading | light orange |
+| `status = queued` | Queued | light orange |
 | `status = ripping` or `building` | Ripping | light orange |
 | `status = error` or `protected` | Failed | light red |
 | `rip_quality = dirty` (ripped/encoding/done) | Dirty | amber |

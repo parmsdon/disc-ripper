@@ -27,7 +27,7 @@ def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
     """
     Returns the status/progress detail string that matches the drive-card label:
 
-      queued              → "Reading"
+      queued              → "Queued"
       ripping (no data)   → "Ripping · cd"  (or dvd / mkv)
       ripping (stage+pct) → "Ripping · Track 7/12 · 58%"
       ripping (stage only)→ "Ripping · Track 7/12"
@@ -41,7 +41,7 @@ def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
     status = disc.status
 
     if status == DiscStatus.queued:
-        return "Reading"
+        return "Queued"
 
     if status == DiscStatus.building:
         return "Building ISO"
@@ -74,10 +74,10 @@ def rip_detail(disc: Disc, rip_job: RipJob | None) -> str:
 
 
 def discord_rip_status(disc: Disc) -> str:
-    """Short status label for the Discord board (Reading/Ripping/Clean/Dirty/Failed/Not ripped)."""
+    """Short status label for the Discord board (Queued/Ripping/Clean/Dirty/Failed/Not ripped)."""
     status = disc.status
     if status == DiscStatus.queued:
-        return "Reading"
+        return "Queued"
     if status in (DiscStatus.ripping, DiscStatus.building):
         return "Ripping"
     if status in (DiscStatus.error, DiscStatus.protected):

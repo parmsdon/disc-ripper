@@ -397,11 +397,11 @@ function DeleteDiscButton({ disc, onRefresh }) {
 function DiscStatusZone({ disc }) {
   const inProgress = _IN_PROGRESS_DISC_STATUSES.includes(disc.status);
 
-  // Status pill: spec states Reading → Ripping → Clean | Dirty | Failed
+  // Status pill: spec states Reading (pre-disc) → Queued → Ripping → Clean | Dirty | Failed
   let statusClass, statusLabel;
   if (disc.status === "queued") {
     statusClass = "queued";
-    statusLabel = "Reading";
+    statusLabel = "Queued";
   } else if (disc.status === "ripping" || disc.status === "building") {
     statusClass = "ripping";
     statusLabel = "Ripping";
