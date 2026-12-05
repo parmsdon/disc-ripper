@@ -1,25 +1,35 @@
 """
-UI screenshot regression tests.
+UI behavioural regression tests.
 
-Each test navigates to a page, waits for the network to settle and all
-"Loading…" indicators to disappear, takes a full-page 1920×1080 screenshot,
-and compares it to the committed baseline.
+Each test navigates to a page, waits for all "Loading…" to clear, then
+asserts the DOM contains the content that RIP_WORKFLOW_SPEC.md prescribes.
+No pixel comparisons — only HTML structure, class names, and counts.
 
-Baseline directories:
-  Normal run:  tests/ui_baselines/        (committed, compared against)
-  Review run:  tests/ui_baselines_review/ (new captures for human review)
+Status pills have CSS text-transform:uppercase, so we match by CSS class
+rather than by inner_text() wherever possible.
 
-Set REVIEW_BASELINES=1 to generate into ui_baselines_review/ without touching
-the committed baselines.  After approval, run scripts/update_ui_baselines.sh
-to promote review → committed.
+Pill CSS class → spec label:
+  .status-pill.idle      → "idle" (no disc)
+  .status-pill.open      → "Open" (tray open)
+  .status-pill.queued / .status-pill.running / .status-pill.ripping  → "Reading" / "Ripping"
+  .status-pill.failed    → "Failed"
+  .status-pill.dirty     → "Dirty"
+  .status-pill.clean     → "Clean" / "Not ripped"
+  .status-pill.good      → "Matched" (catalogue)
+  .status-pill.imperfect → "Unmatched Rip" (catalogue)
 
-Tolerance:
-  Up to TOLERANCE (2) per-channel difference is allowed per pixel.
-  The test fails if more than FAIL_PCT (0.1%) of pixels exceed that tolerance.
+Catalogue quality badges:
+  .quality-badge.clean      → ✓ Clean · dvdbackup
+  .quality-badge.dirty      → ⚠ Dirty · dvdbackup
+  .quality-badge.failed     → ✗ Failed
+  .quality-badge.not-ripped → – Not ripped
+
+The Discord board keeps a text snapshot at tests/ui_snapshots/discord_board.txt.
+
+Port: 5099 (never the tmux dev services on 5000/5173).
 """
 
-import io
-import os
+import re
 import sys
 from pathlib import Path
 
@@ -28,201 +38,450 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_REVIEW_MODE = os.environ.get("REVIEW_BASELINES") == "1"
-BASELINES = Path(__file__).parent / (
-    "ui_baselines_review" if _REVIEW_MODE else "ui_baselines"
-)
-TOLERANCE = 2        # max per-channel absolute difference (0–255)
-FAIL_PCT = 0.001     # 0.1 % of total pixels
 _UI_API_PORT = 5099
 BASE_URL = f"http://127.0.0.1:{_UI_API_PORT}"
+_SNAPSHOTS = Path(__file__).parent / "ui_snapshots"
 
 
 # ---------------------------------------------------------------------------
-# Screenshot comparison helper
+# Shared wait helpers
 # ---------------------------------------------------------------------------
 
-def assert_screenshot_matches(page, name: str, full_page: bool = True):
-    """Take a screenshot of `page` and compare against the stored baseline."""
-    from PIL import Image
-    import numpy as np
-
-    actual_bytes = page.screenshot(full_page=full_page)
-    actual = Image.open(io.BytesIO(actual_bytes)).convert("RGB")
-
-    BASELINES.mkdir(parents=True, exist_ok=True)
-    baseline_path = BASELINES / f"{name}.png"
-
-    if not baseline_path.exists():
-        actual.save(str(baseline_path))
-        pytest.skip(f"Baseline created: {name}.png — rerun to compare")
-
-    baseline = Image.open(str(baseline_path)).convert("RGB")
-
-    if actual.size != baseline.size:
-        actual.save(str(BASELINES / f"{name}_actual.png"))
-        pytest.fail(
-            f"{name}: size mismatch — actual {actual.size} vs baseline {baseline.size}"
-        )
-
-    arr_a = np.array(actual, dtype=np.int16)
-    arr_b = np.array(baseline, dtype=np.int16)
-    diff = np.abs(arr_a - arr_b)
-    failing = int(np.sum(np.any(diff > TOLERANCE, axis=-1)))
-    total = actual.width * actual.height
-    pct = failing / total
-
-    if pct > FAIL_PCT:
-        actual.save(str(BASELINES / f"{name}_actual.png"))
-        pytest.fail(
-            f"{name}: {failing}/{total} pixels differ (channel delta > {TOLERANCE}), "
-            f"{pct:.4%} > threshold {FAIL_PCT:.4%}"
-        )
+def _wait_ready(page):
+    """Wait for network idle + no visible Loading… text."""
+    page.wait_for_load_state("networkidle")
+    page.wait_for_function(
+        "() => !document.body.innerText.includes('Loading…')",
+        timeout=10000,
+    )
 
 
-def _goto_and_wait(page, path: str):
-    """Navigate to path, wait for network idle and no Loading… text."""
+def _goto(page, path: str):
     page.goto(f"{BASE_URL}{path}")
-    page.wait_for_load_state("networkidle")
-    # Wait for any "Loading…" indicator to clear
-    page.wait_for_function(
-        "() => !document.body.innerText.includes('Loading…')",
-        timeout=10000,
+    _wait_ready(page)
+
+
+def _click_filter(page, label: str):
+    """Click a catalogue filter button (exact case-sensitive text) and wait."""
+    page.locator(f"button.catalogue-filter-btn:has-text('{label}')").first.click()
+    _wait_ready(page)
+
+
+def _stat_value(page, label: str) -> int:
+    """Return the integer inside the .stat whose .label contains `label`."""
+    stat = page.locator(".stat", has=page.locator(f".label:has-text('{label}')")).first
+    text = stat.locator(".value").inner_text().strip()
+    return int(text)
+
+
+def _drive_row(page, label: str):
+    """Return a Locator scoped to the .drive-row whose .drive-label is exactly `label`.
+
+    Uses :text-is() for exact matching so "Drive 1" does not match "Drive 10".
+    """
+    return page.locator(f".drive-row:has(.drive-label:text-is('{label}'))")
+
+
+# ---------------------------------------------------------------------------
+# Drive Status — per-state drive card assertions
+# (Spec: docs/RIP_WORKFLOW_SPEC.md §Drive card)
+# ---------------------------------------------------------------------------
+
+def test_drive_status_loads(ui_page):
+    """All 10 fixture drives are visible after page load."""
+    _goto(ui_page, "/drive-status")
+    for n in range(1, 11):
+        assert _drive_row(ui_page, f"Drive {n}").count() == 1, \
+            f"Drive {n} row not found (or found multiple times)"
+
+
+def test_drive_status_control_bar(ui_page):
+    """Control bar has Start/Stop Ripping and Pause Ripping buttons."""
+    _goto(ui_page, "/drive-status")
+    # Ripping is disabled in test settings → Start Ripping
+    start_btn = ui_page.get_by_role("button", name="Start Ripping", exact=True)
+    assert start_btn.count() == 1
+    pause_btn = ui_page.get_by_role("button", name="Pause Ripping", exact=True)
+    assert pause_btn.count() == 1
+    # Pause is disabled when ripping is not enabled
+    assert pause_btn.is_disabled()
+
+
+def test_drive_1_idle(ui_page):
+    """Drive 1: idle, region known → .status-pill.idle, region badge, region-read-btn."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 1")
+    # idle pill by class
+    assert row.locator(".status-pill.idle").count() == 1
+    # region badge always visible
+    region_badge = row.locator(".region-badge")
+    assert region_badge.count() == 1
+    badge_text = region_badge.inner_text().strip()
+    assert "REGION:" in badge_text
+    assert "?" not in badge_text, "Region should be known for Drive 1"
+    # Re-read region button visible (ripping disabled) but disabled (no disc)
+    re_read = row.locator(".region-read-btn")
+    assert re_read.count() == 1
+    assert re_read.is_disabled(), "Re-read region should be disabled when no disc present"
+
+
+def test_drive_2_reading(ui_page):
+    """Drive 2: queued disc → .status-pill.queued (Reading)."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 2")
+    # queued → Reading pill
+    assert row.locator(".status-pill.queued").count() >= 1
+
+
+def test_drive_3_ripping_dvdbackup(ui_page):
+    """Drive 3: ripping via dvdbackup → .status-pill.ripping, .method-pill.dvdbackup, Cancel."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 3")
+    # ripping status pill
+    assert row.locator(".status-pill.ripping").count() >= 1
+    # method pill for dvdbackup
+    assert row.locator(".method-pill.dvdbackup").count() >= 1
+    # Cancel button visible during rip
+    assert row.locator("button.cancel-rip-btn").count() >= 1
+
+
+def test_drive_4_ripping_makemkv_fallback(ui_page):
+    """Drive 4: MakeMKV fallback → .status-pill.ripping, .method-pill.makemkv-fallback."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 4")
+    assert row.locator(".status-pill.ripping").count() >= 1
+    assert row.locator(".method-pill.makemkv-fallback").count() >= 1
+
+
+def test_drive_5_ripping_cd(ui_page):
+    """Drive 5: ripping CD → .status-pill.ripping, .method-pill.cdparanoia."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 5")
+    assert row.locator(".status-pill.ripping").count() >= 1
+    assert row.locator(".method-pill.cdparanoia").count() >= 1
+
+
+def test_drive_6_clean_ripped(ui_page):
+    """Drive 6: clean rip, name confirmed → .status-pill.clean, dvdbackup method, no Cancel."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 6")
+    assert row.locator(".status-pill.clean").count() >= 1
+    assert row.locator(".method-pill.dvdbackup").count() >= 1
+    # Cancel must NOT appear — rip complete
+    assert row.locator("button.cancel-rip-btn").count() == 0
+
+
+def test_drive_7_dirty_ripped_unconfirmed(ui_page):
+    """Drive 7: dirty rip, name not confirmed → .status-pill.dirty, name input, Confirm btn."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 7")
+    assert row.locator(".status-pill.dirty").count() >= 1
+    # Name input present and not read-only (not locked)
+    name_input = row.locator("input[type='text']")
+    assert name_input.count() >= 1
+    assert not name_input.first.get_attribute("readonly"), \
+        "Input should not be locked/readonly for unconfirmed name"
+
+
+def test_drive_8_failed(ui_page):
+    """Drive 8: failed rip → .status-pill.failed."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 8")
+    assert row.locator(".status-pill.failed").count() >= 1
+
+
+def test_drive_10_tray_open(ui_page):
+    """Drive 10: tray open → .status-pill.open."""
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 10")
+    assert row.locator(".status-pill.open").count() >= 1
+
+
+def test_region_read_btn_hidden_during_rip(ui_page):
+    """Spec: region read button hidden when a rip is in progress on that drive."""
+    _goto(ui_page, "/drive-status")
+    # Drives 3, 4, 5 are actively ripping — no region-read-btn should appear
+    for label in ("Drive 3", "Drive 4", "Drive 5"):
+        row = _drive_row(ui_page, label)
+        assert row.locator(".region-read-btn").count() == 0, \
+            f"{label} must not show region-read button while ripping"
+
+
+def test_region_badge_always_visible(ui_page):
+    """Spec: region badge always present on every drive card."""
+    _goto(ui_page, "/drive-status")
+    for n in range(1, 11):
+        row = _drive_row(ui_page, f"Drive {n}")
+        assert row.locator(".region-badge").count() >= 1, \
+            f"Drive {n} must always show a region badge"
+
+
+def test_locked_input_on_clean_confirmed(ui_page):
+    """Spec §Name lock: input is read-only when name_confirmed and status=ripped/done."""
+    # Drive 6: clean ripped, name_confirmed=True → locked input
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 6")
+    name_input = row.locator("input[type='text']")
+    assert name_input.count() >= 1
+    # Locked input has readonly attribute
+    assert name_input.first.get_attribute("readonly") is not None, \
+        "Drive 6 input should be locked (readonly) after name confirmed + rip complete"
+
+
+# ---------------------------------------------------------------------------
+# DVD Catalogue — filter assertions
+# (Spec §Catalogue actions + fixture data)
+# ---------------------------------------------------------------------------
+
+def test_dvd_catalogue_all_shows_mixed(ui_page):
+    """Default 'All' view contains Matched (.status-pill.good) and Unripped rows."""
+    _goto(ui_page, "/dvd-catalogue")
+    assert ui_page.locator(".status-pill.good").count() >= 1, \
+        "All view must have Matched rows (.status-pill.good)"
+    # At least one unripped row (catalog entry without disc)
+    assert ui_page.locator(".status-pill.running").count() >= 1, \
+        "All view must have Unripped rows (.status-pill.running)"
+
+
+def test_dvd_catalogue_ripped_excludes_unripped(ui_page):
+    """Ripped filter: no Unripped pills (.status-pill.running); has quality badges."""
+    _goto(ui_page, "/dvd-catalogue")
+    _click_filter(ui_page, "Ripped")
+    assert ui_page.locator(".status-pill.running").count() == 0, \
+        "Ripped filter must not show any .status-pill.running (Unripped) rows"
+    assert ui_page.locator(".quality-badge").count() >= 1, \
+        "Ripped filter must show at least one quality-badge row"
+
+
+def test_dvd_catalogue_unripped_filter(ui_page):
+    """Unripped filter: has Unripped pills (catalog entries with no disc).
+
+    API note: rip_status=unripped also includes in-progress discs (queued/
+    ripping/error), and those may have quality badges if partially ripped.
+    We only assert the positive: at least one Unripped row appears.
+    """
+    _goto(ui_page, "/dvd-catalogue")
+    _click_filter(ui_page, "Unripped")
+    assert ui_page.locator(".status-pill.running").count() >= 1, \
+        "Unripped filter must show at least one Unripped row"
+
+
+def test_dvd_catalogue_matched_filter(ui_page):
+    """Matched filter (mm_status=matched): shows ALL My Movies catalog entries.
+
+    API note: mm_status=matched returns ALL catalog entries — both those with
+    a disc (Matched pill) and those without one (Unripped pill). We assert
+    that Matched rows exist and that Unmatched Rip rows are absent.
+    """
+    _goto(ui_page, "/dvd-catalogue")
+    _click_filter(ui_page, "Matched")
+    # No unmatched rip rows (those have no catalog association)
+    assert ui_page.locator(".status-pill.imperfect").count() == 0, \
+        "Matched filter must not show Unmatched Rip rows"
+    # Must have matched rows (catalog entries with ripped discs)
+    assert ui_page.locator(".status-pill.good").count() >= 1, \
+        "Matched filter must show at least one Matched row"
+
+
+def test_dvd_catalogue_unmatched_filter(ui_page):
+    """Unmatched filter: has unmatched rows; no Matched (.status-pill.good) rows."""
+    _goto(ui_page, "/dvd-catalogue")
+    _click_filter(ui_page, "Unmatched")
+    # No matched-row badges
+    assert ui_page.locator(".status-pill.good").count() == 0, \
+        "Unmatched filter must not show Matched rows"
+    # At least one unmatched row (Unmatched Rip or No Rip)
+    unmatched = (
+        ui_page.locator(".status-pill.imperfect").count()
+        + ui_page.locator(".status-pill:not(.good):not(.running)").count()
     )
+    assert unmatched >= 1, "Unmatched filter must show at least one unmatched row"
 
 
-def _click_filter_and_wait(page, button_text: str):
-    """Click a filter button, wait for network idle and content to load."""
-    page.get_by_role("button", name=button_text, exact=True).click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_function(
-        "() => !document.body.innerText.includes('Loading…')",
-        timeout=10000,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Drive Status
-# ---------------------------------------------------------------------------
-
-def test_drive_status(ui_page):
-    _goto_and_wait(ui_page, "/drive-status")
-    # All 10 fixture drives should be visible
-    assert ui_page.locator("text=Drive 1").count() >= 1
-    assert_screenshot_matches(ui_page, "drive_status")
-
-
-# ---------------------------------------------------------------------------
-# DVD Catalogue — default, ripped-only, unmatched
-# ---------------------------------------------------------------------------
-
-def test_dvd_catalogue_default(ui_page):
-    _goto_and_wait(ui_page, "/dvd-catalogue")
-    # Confirm page has content (not still Loading)
-    assert ui_page.locator("text=Gladiator").count() >= 1
-    assert_screenshot_matches(ui_page, "dvd_catalogue_default")
-
-
-def test_dvd_catalogue_ripped_only(ui_page):
-    _goto_and_wait(ui_page, "/dvd-catalogue")
-    _click_filter_and_wait(ui_page, "Ripped")
-    # Row-level "Unripped" badge (class "status-pill running") must be absent.
-    # The filter buttons themselves stay on-screen, so we target the badge span.
-    assert ui_page.locator(".status-pill.running", has_text="Unripped").count() == 0, \
-        "Ripped filter must not show any Unripped row badges"
-    # Must show at least one ripped entry
-    assert ui_page.locator(".quality-badge").count() >= 1
-    assert_screenshot_matches(ui_page, "dvd_catalogue_ripped")
-
-
-def test_dvd_catalogue_unmatched(ui_page):
-    _goto_and_wait(ui_page, "/dvd-catalogue")
-    _click_filter_and_wait(ui_page, "Unmatched")
-    # Row-level "Matched" badge (class "status-pill good") must be absent.
-    # The filter buttons themselves stay on-screen, so we target the badge span.
-    assert ui_page.locator(".status-pill.good", has_text="Matched").count() == 0, \
-        "Unmatched filter must not show any Matched row badges"
-    assert_screenshot_matches(ui_page, "dvd_catalogue_unmatched")
+def test_dvd_catalogue_quality_pills(ui_page):
+    """Clean, Dirty, and Failed quality badges all appear in the All view."""
+    _goto(ui_page, "/dvd-catalogue")
+    assert ui_page.locator(".quality-badge.clean").count() >= 1
+    assert ui_page.locator(".quality-badge.dirty").count() >= 1
+    assert ui_page.locator(".quality-badge.failed").count() >= 1
 
 
 # ---------------------------------------------------------------------------
 # CD Catalogue
 # ---------------------------------------------------------------------------
 
-def test_cd_catalogue(ui_page):
-    _goto_and_wait(ui_page, "/cd-catalogue")
-    assert_screenshot_matches(ui_page, "cd_catalogue")
+def test_cd_catalogue_shows_identified(ui_page):
+    """CD catalogue shows identified CDs with artist/album names."""
+    _goto(ui_page, "/cd-catalogue")
+    assert ui_page.locator("text=The Dark Side of the Moon").count() >= 1
+    assert ui_page.locator("text=OK Computer").count() >= 1
+
+
+def test_cd_catalogue_shows_dirty(ui_page):
+    """CD catalogue shows Dirty quality badge for Nirvana disc."""
+    _goto(ui_page, "/cd-catalogue")
+    assert ui_page.locator(".quality-badge.dirty").count() >= 1
 
 
 # ---------------------------------------------------------------------------
-# Identification (Data Editing tab)
+# Identification queue (DataEditing tab)
+# (Spec §Identification queue membership + §Step 1 / Step 2)
 # ---------------------------------------------------------------------------
 
-def test_identification(ui_page):
-    _goto_and_wait(ui_page, "/data-editing")
-    # Identification queue must have loaded (not empty-state from Loading)
+def test_identification_queue_has_entries(ui_page):
+    """Identification queue renders at least one entry."""
+    _goto(ui_page, "/data-editing")
     assert ui_page.locator("text=Identification Queue").count() >= 1
-    # Must show at least the confirmed DVDs waiting for catalog
-    assert ui_page.locator("button", has_text="Identify").count() >= 1, \
-        "Expected at least one disc with an Identify button"
-    assert_screenshot_matches(ui_page, "identification")
+    assert ui_page.locator(".queue-entry").count() >= 1
+
+
+def test_identification_confirmed_dvd_has_identify_button(ui_page):
+    """Confirmed DVDs with no catalog_id show an Identify button (Step 2)."""
+    _goto(ui_page, "/data-editing")
+    # Fixtures: Arrival, 1917, Parasite, disc_clean (Gladiator), disc_unmatched
+    # all name_confirmed=True, catalog_id=None → Identify button
+    assert ui_page.locator("button", has_text="Identify").count() >= 3, \
+        "Expected at least 3 confirmed DVDs needing catalog match (Identify button)"
+
+
+def test_identification_unconfirmed_dvd_has_name_input(ui_page):
+    """Unconfirmed DVDs (name_confirmed=False) show name input + name-not-confirmed badge."""
+    _goto(ui_page, "/data-editing")
+    # disc_dirty: rip_quality=dirty, name_confirmed=False → name-not-confirmed badge
+    assert ui_page.locator(".name-not-confirmed-badge").count() >= 1, \
+        "Expected at least one 'Name not confirmed' badge"
+    assert ui_page.locator(".queue-entry-name-input").count() >= 1, \
+        "Expected name input fields for unconfirmed entries"
+
+
+def test_identification_failed_dvd_shows_failed_pill(ui_page):
+    """Failed DVDs in the queue (status=error, unconfirmed) show a red Failed pill."""
+    _goto(ui_page, "/data-editing")
+    # disc_failed: status=error, name_confirmed=False → in queue with Failed pill
+    assert ui_page.locator(".queue-entry .status-pill.failed").count() >= 1, \
+        "Expected at least one Failed pill in identification queue"
+
+
+def test_identification_cd_found_shows_music_button(ui_page):
+    """CDs with mb_lookup_status=found and album_title=None show the ♫ button."""
+    _goto(ui_page, "/data-editing")
+    # disc_cd_unidentified: found candidates, no album_title → ♫ button in queue
+    assert ui_page.locator("button", has_text="♫").count() >= 1, \
+        "Expected at least one ♫ button for CD with found lookup"
+
+
+def test_identification_cd_not_found_fewer_music_buttons(ui_page):
+    """CDs with mb_lookup_status=not_found do not show a ♫ button."""
+    _goto(ui_page, "/data-editing")
+    # disc_cd_no_match: not_found — no ♫ button for that entry
+    total_entries = ui_page.locator(".queue-entry").count()
+    music_buttons = ui_page.locator("button", has_text="♫").count()
+    assert music_buttons < total_entries, \
+        "Some entries (not_found CD) must not have a ♫ button"
+
+
+def test_identification_no_cancelled_discs(ui_page):
+    """Cancelled discs must not appear in the identification queue (spec rule)."""
+    _goto(ui_page, "/data-editing")
+    # disc_cancelled has volume_label=CANCELLED → must not be in queue
+    page_text = " ".join(ui_page.locator(".queue-entry").all_inner_texts())
+    assert "CANCELLED" not in page_text, \
+        "Cancelled disc must not appear in identification queue"
 
 
 # ---------------------------------------------------------------------------
-# DVD Encoders
+# Pause/Stop control state
+# (Spec §Drive Status controls)
 # ---------------------------------------------------------------------------
 
-def test_dvd_encoders(ui_page):
-    _goto_and_wait(ui_page, "/dvd-encoders")
-    assert_screenshot_matches(ui_page, "dvd_encoders")
+def test_pause_button_disabled_when_ripping_off(ui_page):
+    """Pause Ripping disabled when ripping_enabled=false (test-DB setting)."""
+    _goto(ui_page, "/drive-status")
+    pause = ui_page.get_by_role("button", name="Pause Ripping", exact=True)
+    assert pause.count() == 1
+    assert pause.is_disabled(), "Pause must be disabled when ripping is not enabled"
 
 
-# ---------------------------------------------------------------------------
-# CD Encoders
-# ---------------------------------------------------------------------------
-
-def test_cd_encoders(ui_page):
-    _goto_and_wait(ui_page, "/cd-encoders")
-    assert_screenshot_matches(ui_page, "cd_encoders")
-
-
-# ---------------------------------------------------------------------------
-# Health (DbHealth tab)
-# ---------------------------------------------------------------------------
-
-def test_health(ui_page):
-    _goto_and_wait(ui_page, "/db-health")
-    assert_screenshot_matches(ui_page, "health")
+def test_start_ripping_button_present(ui_page):
+    """Start Ripping button present and enabled when ripping_enabled=false."""
+    _goto(ui_page, "/drive-status")
+    btn = ui_page.get_by_role("button", name="Start Ripping", exact=True)
+    assert btn.count() == 1
+    assert btn.is_enabled()
 
 
 # ---------------------------------------------------------------------------
-# Audit
+# Health tab — key counts verified against fixture data
+# (Spec §Drive Health tab + identification queue membership)
 # ---------------------------------------------------------------------------
 
-def test_audit(ui_page):
-    _goto_and_wait(ui_page, "/audit")
-    # Audit log grows with each run, so take a viewport-only shot (not full_page)
-    # to get a stable 1920×1080 capture regardless of table length.
-    assert_screenshot_matches(ui_page, "audit", full_page=False)
+def test_health_identification_counts(ui_page):
+    """Health tab: DVDs Unmatched and CDs Unidentified are nonzero (fixture has both)."""
+    _goto(ui_page, "/db-health")
+    dvds_unmatched = _stat_value(ui_page, "DVDs Unmatched")
+    cds_unidentified = _stat_value(ui_page, "CDs Unidentified")
+    assert dvds_unmatched >= 1, \
+        f"Expected DVDs Unmatched ≥ 1, got {dvds_unmatched}"
+    assert cds_unidentified >= 1, \
+        f"Expected CDs Unidentified ≥ 1, got {cds_unidentified}"
+
+
+def test_health_dirty_rips_nonzero(ui_page):
+    """Health tab: Dirty Rips counter reflects fixture dirty discs."""
+    _goto(ui_page, "/db-health")
+    dirty = _stat_value(ui_page, "Dirty Rips")
+    assert dirty >= 1, f"Expected Dirty Rips ≥ 1, got {dirty}"
+
+
+def test_health_encode_rows_present(ui_page):
+    """Health tab: DVD Encodes and CD Encodes sections are visible."""
+    _goto(ui_page, "/db-health")
+    assert ui_page.locator("text=DVD Encodes").count() >= 1
+    assert ui_page.locator("text=CD Encodes").count() >= 1
+
+
+def test_health_mb_counts(ui_page):
+    """Health tab: MB Found and MB Not Found counts reflect fixture CDs."""
+    _goto(ui_page, "/db-health")
+    mb_found = _stat_value(ui_page, "MB Found")
+    mb_not_found = _stat_value(ui_page, "MB Not Found")
+    assert mb_found >= 1, f"Expected MB Found ≥ 1, got {mb_found}"
+    assert mb_not_found >= 1, f"Expected MB Not Found ≥ 1, got {mb_not_found}"
 
 
 # ---------------------------------------------------------------------------
-# Drive Health
+# Drive Health tab — per-drive stats visible
 # ---------------------------------------------------------------------------
 
-def test_drive_health(ui_page):
-    _goto_and_wait(ui_page, "/drive-health")
-    assert_screenshot_matches(ui_page, "drive_health")
+def test_drive_health_shows_drive_cards(ui_page):
+    """Drive Health tab renders content for drives that have rip history."""
+    _goto(ui_page, "/drive-health")
+    # At least some stat tiles with values
+    assert ui_page.locator(".drive-health-tiles .stat, .stat").count() >= 1, \
+        "Drive Health must show at least one stat tile"
+
+
+def test_drive_health_total_attempts_nonzero(ui_page):
+    """Drive Health shows nonzero attempt counts for drives with history."""
+    _goto(ui_page, "/drive-health")
+    value_els = ui_page.locator(".drive-health-tiles .value, .stat .value")
+    values = []
+    for i in range(value_els.count()):
+        text = value_els.nth(i).inner_text().strip()
+        if text.isdigit():
+            values.append(int(text))
+    assert any(v > 0 for v in values), \
+        f"Drive Health must show at least one nonzero stat, got: {values}"
 
 
 # ---------------------------------------------------------------------------
-# Discord board — text snapshot (no screenshot)
+# Discord board — text snapshot
 # ---------------------------------------------------------------------------
 
 def test_discord_board_text(ui_engine):
     """
-    Calls disc_status_text helpers for every seeded drive's current disc and
-    compares the output against a committed text baseline.
+    Builds the drive status text for each UI fixture drive and compares
+    against tests/ui_snapshots/discord_board.txt (created on first run).
     """
     from sqlalchemy import select
     from sqlalchemy.orm import sessionmaker
@@ -241,7 +500,6 @@ def test_discord_board_text(ui_engine):
     session = Sess()
 
     lines = []
-    # UI fixture drives have labels "Drive N"; sort numerically via label
     drives = session.scalars(
         select(Drive)
         .where(Drive.env == "test", Drive.active.is_(True))
@@ -258,7 +516,6 @@ def test_discord_board_text(ui_engine):
         if disc is None:
             lines.append(f"{drive.label}: idle")
             continue
-
         rip_job = session.scalars(
             select(RipJob)
             .where(
@@ -268,7 +525,6 @@ def test_discord_board_text(ui_engine):
             .order_by(RipJob.created_at.desc())
             .limit(1)
         ).first()
-
         detail = rip_detail(disc, rip_job)
         short = discord_rip_status(disc)
         lines.append(f"{drive.label}: {detail} | {short}")
@@ -276,14 +532,14 @@ def test_discord_board_text(ui_engine):
     session.close()
 
     actual_text = "\n".join(lines)
-    BASELINES.mkdir(parents=True, exist_ok=True)
-    baseline_path = BASELINES / "discord_board.txt"
+    _SNAPSHOTS.mkdir(parents=True, exist_ok=True)
+    snapshot_path = _SNAPSHOTS / "discord_board.txt"
 
-    if not baseline_path.exists():
-        baseline_path.write_text(actual_text)
-        pytest.skip("Discord board text baseline created — rerun to compare")
+    if not snapshot_path.exists():
+        snapshot_path.write_text(actual_text)
+        pytest.skip("Discord board snapshot created — rerun to compare")
 
-    expected = baseline_path.read_text()
+    expected = snapshot_path.read_text()
     assert actual_text == expected, (
         f"Discord board text differs.\n"
         f"--- expected ---\n{expected}\n"

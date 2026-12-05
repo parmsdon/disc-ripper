@@ -12,10 +12,9 @@
 # After that, tests/conftest.py migrates the test DB and seeds reference data
 # automatically on each session start.
 #
-# UI baselines: if tests/ui_baselines/ is empty the UI suite skips each test
-# and writes the initial baselines; re-run once more to compare.
-# To intentionally update baselines, run scripts/update_ui_baselines.sh (must
-# be listed and approved in the plan first).
+# UI suite: behavioural/content assertions via Playwright (no pixel comparison).
+# Discord board text snapshot lives in tests/ui_snapshots/discord_board.txt;
+# first run creates it, second run compares.
 
 set -euo pipefail
 

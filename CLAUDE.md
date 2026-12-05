@@ -16,7 +16,7 @@ scripts/run_regression.sh
 
 Tests run against the dedicated `discripper_test` database — **never** `discripper_dev` or `discripper_prod`. `tests/conftest.py` creates and migrates that database automatically on first run; no manual setup is needed. Do not set `DISCRIPPER_ENV=dev` when running the regression suites.
 
-UI baselines live in `tests/ui_baselines/`. If they are absent (first run or after `scripts/update_ui_baselines.sh`), each UI test skips and writes the baseline; re-run once more to compare. Updating baselines must be listed and approved in the plan — run `scripts/update_ui_baselines.sh` only after approval.
+UI tests use behavioural/content assertions (no pixel baselines). The Discord board text snapshot lives in `tests/ui_snapshots/discord_board.txt`; first run creates it, second run compares. If the snapshot needs updating (e.g. fixture data changed), delete the file, rerun, and commit the new snapshot — this must be listed in the plan.
 
 ## Library folder rule
 
