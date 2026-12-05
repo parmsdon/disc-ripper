@@ -93,8 +93,10 @@ def _cancel_queued_jobs_for_disc(session, disc) -> None:
     """Cancel any queued (not-yet-started) rip jobs for a disc being ejected.
 
     Rule 2: when a disc is ejected, its queued job must be cancelled so it
-    cannot start against whatever disc is next inserted.  Keep-best-result:
-    if the disc already has a usable ISO, leave disc status as-is.
+    cannot start against whatever disc is next inserted.  Disc status is
+    restored from the last completed job when one exists — a service restart
+    re-queues errored discs still in the drive, so cancelling that retry job
+    on eject must not permanently hide the prior failure.
     """
     queued_jobs = session.scalars(
         select(RipJob).where(
@@ -111,11 +113,23 @@ def _cancel_queued_jobs_for_disc(session, disc) -> None:
             job.id, disc.id, disc.disc_fingerprint,
         )
     if queued_jobs and disc.status == DiscStatus.queued:
-        has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
-        if has_usable_iso:
-            disc.status = DiscStatus.ripped
+        # If a prior completed job exists, restore its outcome rather than
+        # marking the disc cancelled — the queued job may be a retry that
+        # was never started (e.g. queued by service-restart re-detection).
+        last_done = session.scalars(
+            select(RipJob)
+            .where(
+                RipJob.disc_id == disc.id,
+                RipJob.status.in_([JobStatus.done, JobStatus.error]),
+            )
+            .order_by(RipJob.created_at.desc())
+            .limit(1)
+        ).first()
+        if last_done is not None:
+            disc.status = DiscStatus.ripped if last_done.outcome in ("clean", "dirty") else DiscStatus.error
         else:
-            disc.status = DiscStatus.cancelled
+            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
+            disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
 
 
 def _find_existing_disc(session, disc_fingerprint):

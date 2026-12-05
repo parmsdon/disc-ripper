@@ -31,6 +31,8 @@ Scenarios:
  23.  rerip_only_improved_tracks_superseded – only quality-improved tracks get superseded encodes      [Step D]
  24.  per_track_wav_deleted_after_flac      – per-track WAV deleted once that track's FLAC is done    [Step G]
  25.  failed_to_imperfect_gets_fresh_encodes – failed→imperfect improvement supersedes stale encodes  [Step D fix]
+ 26.  eject_failed_cd_stays_error          – failed CD re-queued by restart; eject keeps error status
+ 27.  eject_clean_cd_stays_ripped          – clean CD re-queued by restart; eject keeps ripped/clean status
 """
 import os
 import tempfile
@@ -53,7 +55,7 @@ from ripper_service.job_starter import (
     _run_cd_job_inner,
     start_eligible_rip_jobs,
 )
-from ripper_service.main import _find_existing_disc, _handle_cd_reinsertion
+from ripper_service.main import _cancel_queued_jobs_for_disc, _find_existing_disc, _handle_cd_reinsertion
 from api.app import create_app as _create_flask_app
 
 
@@ -895,3 +897,81 @@ def test_cd_failed_to_imperfect_gets_fresh_encodes(db, _cd_profile_id):
     assert enc2_after.status == JobStatus.done, (
         "untouched track2 encode must remain done"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 26: failed CD re-queued by service restart; eject keeps error
+# ---------------------------------------------------------------------------
+
+def test_cd_eject_failed_disc_stays_error(db):
+    """Failed CD: service restart re-queues it; user ejects before retry starts
+    → disc must stay error, not become cancelled.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.error, quality=None,
+                        fingerprint="fp-cd-eject-failed")
+    track = CDTrack(disc_id=disc.id, track_number=1)
+    session.add(track)
+
+    failed_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.error)
+    failed_job.outcome = "failed"
+    session.flush()
+
+    # Simulate service-restart re-detection
+    disc.status = DiscStatus.queued
+    retry_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.queued)
+    session.flush()
+    session.commit()
+
+    disc.drive_id = None
+    _cancel_queued_jobs_for_disc(session, disc)
+    session.flush()
+
+    disc_after = session.get(Disc, disc.id)
+    retry_job_after = session.get(RipJob, retry_job.id)
+
+    assert retry_job_after.status == JobStatus.cancelled, "retry job must be cancelled"
+    assert disc_after.status == DiscStatus.error, (
+        f"failed CD must stay error after eject, got {disc_after.status.value}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 27: clean CD re-queued by service restart; eject keeps ripped/clean
+# ---------------------------------------------------------------------------
+
+def test_cd_eject_clean_disc_stays_ripped(db):
+    """Clean CD that was re-queued by service restart; eject before retry
+    → disc must stay ripped/clean, not become cancelled.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.ripped, quality="clean",
+                        fingerprint="fp-cd-eject-clean")
+    track = CDTrack(disc_id=disc.id, track_number=1)
+    session.add(track)
+
+    clean_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.done)
+    clean_job.outcome = "clean"
+    session.flush()
+
+    # Simulate service-restart re-detection (rip_quality="dirty" triggers re-queue;
+    # for the test purpose we just set up the state directly)
+    disc.status = DiscStatus.queued
+    retry_job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.queued)
+    session.flush()
+    session.commit()
+
+    disc.drive_id = None
+    _cancel_queued_jobs_for_disc(session, disc)
+    session.flush()
+
+    disc_after = session.get(Disc, disc.id)
+    retry_job_after = session.get(RipJob, retry_job.id)
+
+    assert retry_job_after.status == JobStatus.cancelled, "retry job must be cancelled"
+    assert disc_after.status == DiscStatus.ripped, (
+        f"clean CD must stay ripped after eject, got {disc_after.status.value}"
+    )
+    assert disc_after.rip_quality == "clean"

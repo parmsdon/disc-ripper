@@ -29,6 +29,8 @@ Scenarios:
  21.  name_confirmed_after_rip_iso_renamed  – name_confirmed post-rip → rename_iso_at_lock renames
  22.  edit_after_lock_rejected             – backend returns 409 on PATCH temp-name when locked
  23.  pause_cancel_unblocks_start          – drain set → cancelled → queued job starts
+ 24.  eject_failed_disc_stays_error        – failed disc re-queued by restart; eject keeps error status
+ 25.  eject_dirty_disc_stays_ripped        – dirty disc re-queued by restart; eject keeps ripped/dirty status
 """
 import os
 import shutil
@@ -58,7 +60,7 @@ from ripper_service.job_starter import (
     _set_rip_reason,
     start_eligible_rip_jobs,
 )
-from ripper_service.main import _find_existing_disc
+from ripper_service.main import _cancel_queued_jobs_for_disc, _find_existing_disc
 from api.app import create_app as _create_flask_app
 
 
@@ -860,3 +862,76 @@ def test_pause_cancel_unblocks_start(db):
         f"expected cancelled (Rule 1 after drain cleared), got {job_after.status}"
     )
     assert disc_after.status == DiscStatus.cancelled
+
+# ---------------------------------------------------------------------------
+# Scenario 24: failed disc re-queued by service restart; eject keeps error
+# ---------------------------------------------------------------------------
+
+def test_eject_failed_disc_stays_error(db):
+    """MONSTERS_VS_ALIENS pattern: rip fails → service restarts → disc re-queued
+    → user ejects → disc must stay error, not become cancelled.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, status=DiscStatus.error, quality=None,
+                     fingerprint="fp-eject-failed")
+    # Completed failed job (the one that actually ran)
+    failed_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.error)
+    failed_job.outcome = "failed"
+    session.flush()
+
+    # Simulate service-restart re-detection: disc re-queued, new queued job created
+    disc.status = DiscStatus.queued
+    retry_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.queued)
+    session.flush()
+    session.commit()
+
+    # User ejects the disc (drive_id already cleared by removal handler)
+    disc.drive_id = None
+    _cancel_queued_jobs_for_disc(session, disc)
+    session.flush()
+
+    disc_after = session.get(Disc, disc.id)
+    retry_job_after = session.get(RipJob, retry_job.id)
+
+    assert retry_job_after.status == JobStatus.cancelled, "retry job must be cancelled"
+    assert disc_after.status == DiscStatus.error, (
+        f"failed disc must stay error after eject, got {disc_after.status.value}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 25: dirty disc re-queued by service restart; eject keeps ripped/dirty
+# ---------------------------------------------------------------------------
+
+def test_eject_dirty_disc_stays_ripped(db):
+    """Dirty disc with an existing ISO: service restart re-queues it; user ejects
+    before retry starts → disc must stay ripped/dirty, not become cancelled.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, status=DiscStatus.ripped, quality="dirty",
+                     fingerprint="fp-eject-dirty", raw_path="dvd_store/raw/9001")
+    # Completed dirty job (the one that actually ran)
+    dirty_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.done)
+    dirty_job.outcome = "dirty"
+    session.flush()
+
+    # Simulate service-restart re-detection: disc re-queued
+    disc.status = DiscStatus.queued
+    retry_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.queued)
+    session.flush()
+    session.commit()
+
+    disc.drive_id = None
+    _cancel_queued_jobs_for_disc(session, disc)
+    session.flush()
+
+    disc_after = session.get(Disc, disc.id)
+    retry_job_after = session.get(RipJob, retry_job.id)
+
+    assert retry_job_after.status == JobStatus.cancelled, "retry job must be cancelled"
+    assert disc_after.status == DiscStatus.ripped, (
+        f"dirty disc must stay ripped after eject, got {disc_after.status.value}"
+    )
+    assert disc_after.rip_quality == "dirty"

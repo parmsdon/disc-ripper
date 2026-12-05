@@ -243,10 +243,22 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
             rip_job.status = JobStatus.cancelled
             rip_job.outcome = "cancelled"
             rip_job.error_message = "Disc ejected or swapped before rip could start"
-            # Always resolve disc to a terminal state — never leave it in
-            # queued/ripping/building when its job is cancelled.
-            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
-            disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
+            # Restore disc status from the last completed job if one exists;
+            # this job may be a retry queued by service-restart re-detection.
+            last_done = session.scalars(
+                select(RipJob)
+                .where(
+                    RipJob.disc_id == disc.id,
+                    RipJob.status.in_([JobStatus.done, JobStatus.error]),
+                )
+                .order_by(RipJob.created_at.desc())
+                .limit(1)
+            ).first()
+            if last_done is not None:
+                disc.status = DiscStatus.ripped if last_done.outcome in ("clean", "dirty") else DiscStatus.error
+            else:
+                has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
+                disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
             session.commit()
             continue
         inject_dirty = fake_dirty_mode and drive.label == _FAKE_DIRTY_DRIVE_LABEL
