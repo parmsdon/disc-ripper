@@ -115,6 +115,11 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    if (env === null) return;
+    document.title = env === "dev" ? "Disc Ripper (dev)" : "Disc Ripper";
+  }, [env]);
+
+  useEffect(() => {
     if (env !== "dev") return;
     api.getFakeRipMode()
       .then((data) => setFakeRipMode(data.fake_rip_mode))
