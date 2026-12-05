@@ -23,7 +23,7 @@ function formatDate(isoStr) {
 
 function CdStatusBadge({ row }) {
   const noRip = row.disc_status === "cancelled" || row.disc_status === "error";
-  if (noRip)                                   return <span className="status-pill">No Rip</span>;
+  if (noRip)                                   return <span className="status-pill no-rip">No Rip</span>;
   if (row.identified)                          return <span className="status-pill done">Identified</span>;
   if (row.mb_lookup_status === "not_found")    return <span className="status-pill error">No Match</span>;
   if (row.mb_lookup_status === "pending")      return <span className="status-pill running">Pending</span>;
@@ -35,6 +35,12 @@ function QualityBadge({ row }) {
   if (!row.disc_id) return <span className="catalogue-dim">—</span>;
   const { disc_status: status, disc_rip_quality: quality, disc_imported: imported } = row;
   if (imported)               return <span className="quality-badge legacy">◇ Legacy</span>;
+  if (status === "queued" || status === "ripping" || status === "building") {
+    if (!quality) return <span className="quality-badge pending">◌ Pending</span>;
+    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · cdparanoia · re-ripping</span>;
+    if (quality === "clean") return <span className="quality-badge clean">✓ Clean · cdparanoia · re-ripping</span>;
+    return <span className="quality-badge pending">◌ Pending</span>;
+  }
   if (status === "error")     return <span className="quality-badge failed">✗ Failed</span>;
   if (status === "cancelled") return <span className="quality-badge not-ripped">– Not ripped</span>;
   if (status === "protected") return <span className="status-pill protected">Protected</span>;

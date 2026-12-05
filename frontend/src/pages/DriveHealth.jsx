@@ -85,29 +85,17 @@ function DriveCard({ drive }) {
       </div>
 
       <div className="drive-health-tiles">
-        <Tile value={drive.total_attempts} label="Attempts" />
-        <Tile value={drive.clean}          label="Clean"    accent="good" />
-        <Tile value={drive.dirty}          label="Dirty"    accent={drive.dirty > 0 ? "warn" : null} />
-        <Tile value={drive.failed}         label="Failed"   accent={drive.failed > 0 ? "error" : null} />
-        {drive.unknown > 0 && (
-          <Tile value={drive.unknown} label="Unknown" tooltip="Jobs ripped before outcome tracking was added. Excluded from success rate but counted in total attempts." />
-        )}
-        {drive.timed_out > 0 && (
-          <Tile value={drive.timed_out} label="Timed out" accent="warn" tooltip="Jobs where dvdbackup exceeded the timeout. Not double-counted against other outcome totals." />
-        )}
+        <Tile value={drive.total_attempts}  label="Attempts" />
+        <Tile value={drive.clean}           label="Clean"      accent="good" />
+        <Tile value={drive.dirty}           label="Dirty"      accent={drive.dirty > 0 ? "warn" : null} />
+        <Tile value={drive.failed}          label="Failed"     accent={drive.failed > 0 ? "error" : null} />
+        <Tile value={drive.unknown ?? 0}    label="Unknown"    tooltip="Jobs ripped before outcome tracking was added. Excluded from success rate but counted in total attempts." />
+        <Tile value={drive.timed_out ?? 0}  label="Timed out"  accent={(drive.timed_out ?? 0) > 0 ? "warn" : null} tooltip="Jobs where dvdbackup exceeded the timeout. Not double-counted against other outcome totals." />
         <Tile value={fmtPct(sr)} label="Success" accent={srAccent} tooltip="Clean ÷ (Clean + Dirty + Failed). Jobs with unknown or imported outcomes are excluded." />
-        {drive.avg_clean_dvdbackup_seconds != null && (
-          <Tile value={fmtDuration(drive.avg_clean_dvdbackup_seconds)} label="dvdbackup avg" />
-        )}
-        {drive.avg_clean_makemkv_seconds != null && (
-          <Tile value={fmtDuration(drive.avg_clean_makemkv_seconds)} label="MakeMKV avg" />
-        )}
-        {drive.avg_read_speed_dvdbackup_mbps != null && (
-          <Tile value={fmtSpeed(drive.avg_read_speed_dvdbackup_mbps)} label="dvdbackup MB/s" tooltip="Average read speed for clean dvdbackup jobs with a recorded disc size." />
-        )}
-        {drive.avg_read_speed_makemkv_mbps != null && (
-          <Tile value={fmtSpeed(drive.avg_read_speed_makemkv_mbps)} label="MakeMKV MB/s" tooltip="Average read speed for clean MakeMKV jobs with a recorded disc size." />
-        )}
+        <Tile value={fmtDuration(drive.avg_clean_dvdbackup_seconds)} label="dvdbackup avg" />
+        <Tile value={fmtDuration(drive.avg_clean_makemkv_seconds)}   label="MakeMKV avg" />
+        <Tile value={fmtSpeed(drive.avg_read_speed_dvdbackup_mbps)} label="dvdbackup MB/s" tooltip="Average read speed for clean dvdbackup jobs with a recorded disc size." />
+        <Tile value={fmtSpeed(drive.avg_read_speed_makemkv_mbps)}   label="MakeMKV MB/s" tooltip="Average read speed for clean MakeMKV jobs with a recorded disc size." />
       </div>
 
       {drive.failed_here_ok_elsewhere > 0 && (
@@ -170,8 +158,8 @@ export default function DriveHealth() {
 
   return (
     <div className="page-content">
-      <div className="drive-health-header">
-        <h2 className="page-title">Drive Health</h2>
+      <div className="panel">
+        <h2>Drive Health</h2>
       </div>
 
       {loading && <p className="drive-health-loading">Loading…</p>}

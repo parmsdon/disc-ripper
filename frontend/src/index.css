@@ -466,6 +466,16 @@ body {
   color: #c2560e;
 }
 
+.status-pill.no-rip {
+  background: rgba(154, 163, 178, 0.15);
+  color: var(--text-dim);
+}
+
+[data-theme="light"] .status-pill.no-rip {
+  background: rgba(100, 100, 100, 0.1);
+  color: #6b7280;
+}
+
 /* Method pill — dvdbackup = blue, MakeMKV = green */
 .method-pill {
   display: inline-block;
@@ -665,6 +675,16 @@ body {
 [data-theme="light"] .quality-badge.legacy {
   background: rgba(100, 100, 100, 0.1);
   color: #6b7280;
+}
+
+.quality-badge.pending {
+  background: rgba(94, 143, 207, 0.15);
+  color: #7b9cca;
+}
+
+[data-theme="light"] .quality-badge.pending {
+  background: rgba(37, 99, 235, 0.08);
+  color: #2563eb;
 }
 
 .attempt-badge {

@@ -787,6 +787,9 @@ export default function DriveStatus() {
 
   return (
     <div>
+      <div className="panel">
+        <h2>Drive Status</h2>
+      </div>
       <div className="control-bar">
         <MaxRippersControl
           maxRippers={maxRippers ?? 1}

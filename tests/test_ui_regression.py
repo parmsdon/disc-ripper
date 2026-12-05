@@ -307,6 +307,36 @@ def test_dvd_catalogue_quality_pills(ui_page):
     assert ui_page.locator(".quality-badge.failed").count() >= 1
 
 
+def test_dvd_catalogue_no_rip_pill_has_colour(ui_page):
+    """'No Rip' type badge uses .status-pill.no-rip, not an unstyled pill."""
+    _goto(ui_page, "/dvd-catalogue")
+    assert ui_page.locator(".status-pill.no-rip").count() >= 1, \
+        "DVD catalogue must show at least one .status-pill.no-rip badge"
+
+
+def test_dvd_catalogue_pending_quality_badge(ui_page):
+    """In-progress disc with no prior rip result shows ◌ Pending quality badge."""
+    _goto(ui_page, "/dvd-catalogue")
+    assert ui_page.locator(".quality-badge.pending").count() >= 1, \
+        "DVD catalogue must show at least one .quality-badge.pending for in-progress discs"
+
+
+def test_dvd_catalogue_rerip_quality_badge(ui_page):
+    """Re-ripping disc (queued + existing dirty quality) appends ' · re-ripping' to badge."""
+    _goto(ui_page, "/dvd-catalogue")
+    rerip_badges = ui_page.locator(".quality-badge").filter(has_text="re-ripping")
+    assert rerip_badges.count() >= 1, \
+        "DVD catalogue must show at least one quality badge with 're-ripping' suffix"
+
+
+def test_dvd_catalogue_queued_disc_never_shows_clean(ui_page):
+    """Failed-then-queued disc must never show a Clean badge (the makemkv+queued bug)."""
+    _goto(ui_page, "/dvd-catalogue")
+    _click_filter(ui_page, "Unripped")
+    assert ui_page.locator(".quality-badge.clean").count() == 0, \
+        "Unripped filter must not show .quality-badge.clean — queued disc cannot be Clean"
+
+
 # ---------------------------------------------------------------------------
 # CD Catalogue
 # ---------------------------------------------------------------------------
@@ -322,6 +352,13 @@ def test_cd_catalogue_shows_dirty(ui_page):
     """CD catalogue shows Dirty quality badge for Nirvana disc."""
     _goto(ui_page, "/cd-catalogue")
     assert ui_page.locator(".quality-badge.dirty").count() >= 1
+
+
+def test_cd_catalogue_no_rip_pill_has_colour(ui_page):
+    """CD catalogue 'No Rip' status badge uses .status-pill.no-rip (not unstyled)."""
+    _goto(ui_page, "/cd-catalogue")
+    assert ui_page.locator(".status-pill.no-rip").count() >= 1, \
+        "CD catalogue must show at least one .status-pill.no-rip badge"
 
 
 # ---------------------------------------------------------------------------

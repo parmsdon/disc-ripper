@@ -343,6 +343,21 @@ def seed_ui_fixtures(engine) -> dict:
                           disc_fingerprint="ifo:cc33dd44ee55ff66")
 
     # ------------------------------------------------------------------
+    # Catalogue quality badge test discs
+    # ------------------------------------------------------------------
+    # MakeMKV method + queued + no quality: reproduces the prod BRAVE bug
+    # pattern where method alone previously produced a Clean badge.
+    _disc(None, DiscType.dvd, DiscStatus.queued,
+          rip_method="makemkv",
+          temp_name="MkvQueued", name_confirmed=True,
+          volume_label="MKV_QUEUED")
+    # Previously ripped dirty, now re-queued: tests re-ripping badge suffix.
+    _disc(None, DiscType.dvd, DiscStatus.queued,
+          rip_method="dvdbackup", rip_quality="dirty",
+          temp_name="RipAgain", name_confirmed=True,
+          volume_label="RIP_AGAIN")
+
+    # ------------------------------------------------------------------
     # CD discs (various identification states)
     # ------------------------------------------------------------------
     disc_cd_identified = _disc(None, DiscType.cd, DiscStatus.done,
@@ -392,6 +407,9 @@ def seed_ui_fixtures(engine) -> dict:
                           temp_name="Nevermind",
                           name_confirmed=True,
                           disc_fingerprint="cddb:ddeeff00")
+    # Cancelled CD — tests that CdStatusBadge shows .status-pill.no-rip
+    _disc(None, DiscType.cd, DiscStatus.cancelled,
+          volume_label="CD_CANCELLED")
 
     # ------------------------------------------------------------------
     # CDTrack rows for identified CDs

@@ -179,6 +179,9 @@ export default function DbHealth() {
         </Modal>
       )}
 
+      <div className="panel">
+        <h2>Health</h2>
+      </div>
       <div className="health-table">
         <div className="health-row">
           <div className="health-row-label">Library</div>

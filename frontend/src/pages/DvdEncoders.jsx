@@ -340,6 +340,7 @@ export default function DvdEncoders() {
       </div>
 
       <div className="panel">
+        <h2>DVD Encoders</h2>
         <div className="encoder-filter-row">
           {STATUS_FILTERS.map((f) => (
             <button

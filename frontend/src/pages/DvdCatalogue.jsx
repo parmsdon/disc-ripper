@@ -20,11 +20,36 @@ function QualityBadge({ row }) {
   if (imported) {
     return <span className="quality-badge legacy">◇ Legacy</span>;
   }
-  if (status === "error") {
-    return <span className="quality-badge failed">✗ Failed</span>;
+
+  // In-progress: check status first so method/quality can't produce a stale Clean badge
+  if (status === "queued" || status === "ripping" || status === "building") {
+    if (!quality) {
+      return <span className="quality-badge pending">◌ Pending</span>;
+    }
+    // Has an existing rip result — show it with re-ripping suffix
+    if (method === "makemkv") {
+      const isClean = quality !== "dirty";
+      const tooltipReason =
+        reason === "protected"        ? "disc was copy-protected; re-ripped with MakeMKV" :
+        reason === "dirty"            ? "dvdbackup reported a dirty rip; re-ripped with MakeMKV" :
+        reason === "dvdbackup_failed" ? "dvdbackup failed; re-ripped with MakeMKV" :
+        "ripped with MakeMKV";
+      return (
+        <span className={`quality-badge ${isClean ? "clean" : "dirty"}`} title={tooltipReason}>
+          {isClean ? "✓ Clean · MakeMKV · re-ripping" : "⚠ Dirty · MakeMKV · re-ripping"}
+        </span>
+      );
+    }
+    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · re-ripping</span>;
+    if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · re-ripping</span>;
+    return <span className="quality-badge pending">◌ Pending</span>;
   }
+
   if (status === "cancelled") {
     return <span className="quality-badge not-ripped">– Not ripped</span>;
+  }
+  if (status === "error") {
+    return <span className="quality-badge failed">✗ Failed</span>;
   }
   if (status === "protected") {
     return <span className="status-pill protected">Protected</span>;
@@ -51,13 +76,12 @@ function QualityBadge({ row }) {
   return <span className="catalogue-dim">—</span>;
 }
 
-function RowTypeBadge({ type, discStatus }) {
+function RowTypeBadge({ type, discRipQuality }) {
   if (type === "matched")      return <span className="status-pill good">Matched</span>;
   if (type === "unripped")     return <span className="status-pill running">Unripped</span>;
   if (type === "unmatched_rip") {
-    const noRip = discStatus === "cancelled" || discStatus === "error";
-    return noRip
-      ? <span className="status-pill">No Rip</span>
+    return !discRipQuality
+      ? <span className="status-pill no-rip">No Rip</span>
       : <span className="status-pill imperfect">Unmatched Rip</span>;
   }
   return null;
@@ -265,7 +289,7 @@ export default function DvdCatalogue() {
                   key={`${row.row_type}-${row.catalog_id ?? "nc"}-${row.disc_id ?? i}`}
                   className="catalogue-row"
                 >
-                  <td><RowTypeBadge type={row.row_type} discStatus={row.disc_status} /></td>
+                  <td><RowTypeBadge type={row.row_type} discRipQuality={row.disc_rip_quality} /></td>
                   <td className="catalogue-collection-num">
                     {row.catalog_collection_number != null
                       ? <span className="catalog-result-num">#{row.catalog_collection_number}</span>

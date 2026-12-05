@@ -251,6 +251,7 @@ export default function CdEncoders() {
       </div>
 
       <div className="panel">
+        <h2>CD Encoders</h2>
         <div className="encoder-filter-row">
           {STATUS_FILTERS.map((f) => (
             <button
