@@ -18,16 +18,17 @@ Usage:
 """
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from common.config import get_db_url
-from common.models import Disc, DiscStatus, JobStatus, RipJob
+from common.config import get_db_url, load_config
+from common.models import Disc, DiscStatus
 
 
 FIND_CANDIDATES_SQL = text("""
@@ -57,8 +58,9 @@ def main():
     args = parser.parse_args()
 
     dry_run = not args.apply
-    db_url = get_db_url()
-    engine = create_engine(db_url)
+    env = os.environ.get("DISCRIPPER_ENV", "dev")
+    cfg = load_config(env)
+    engine = create_engine(get_db_url(cfg))
 
     with Session(engine) as session:
         rows = session.execute(FIND_CANDIDATES_SQL).fetchall()
@@ -96,8 +98,6 @@ def main():
         print(f"\nDry run — {len(changes)} disc(s) would be updated. Pass --apply to commit.")
         return
 
-    db_url = get_db_url()
-    engine = create_engine(db_url)
     with Session(engine) as session:
         for disc_id, new_status in changes:
             disc = session.get(Disc, disc_id)

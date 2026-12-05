@@ -21,9 +21,10 @@ run_suite() {
     fi
 }
 
-run_suite "DVD"  "tests/test_dvd_regression.py"
-run_suite "CD"   "tests/test_cd_regression.py"
-run_suite "UI"   "tests/test_ui_regression.py"
+run_suite "DVD"     "tests/test_dvd_regression.py"
+run_suite "CD"      "tests/test_cd_regression.py"
+run_suite "UI"      "tests/test_ui_regression.py"
+run_suite "Scripts" "tests/test_script_smoke.py"
 
 if [ ${#FAILED[@]} -gt 0 ]; then
     echo ""

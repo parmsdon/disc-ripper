@@ -26,4 +26,5 @@ venv/bin/python3 -m pytest \
   tests/test_dvd_regression.py \
   tests/test_cd_regression.py \
   tests/test_ui_regression.py \
+  tests/test_script_smoke.py \
   -v "$@"
