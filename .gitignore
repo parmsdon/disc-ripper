@@ -42,3 +42,7 @@ deploy/holly/holly.secrets.prod
 
 # Filesystem
 lost+found/
+
+# UI test diff artifacts (generated on baseline mismatch, never committed)
+tests/ui_baselines/*_actual.png
+tests/ui_baselines_review/*_actual.png

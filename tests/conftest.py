@@ -433,6 +433,9 @@ _UI_VIEWPORT = {"width": 1920, "height": 1080}
 
 _UI_FREEZE_SCRIPT = f"""
 (function() {{
+  // Light theme — must be set before App.jsx calls loadStoredTheme().
+  localStorage.setItem('discripper-theme', 'light');
+
   const FROZEN_TS = {_UI_FROZEN_TS_MS};
   const OrigDate = Date;
   class FrozenDate extends OrigDate {{

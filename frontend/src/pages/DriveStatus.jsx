@@ -588,7 +588,13 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
   return (
     <div className="drive-row">
       <div className="drive-row-identity">
-        <span className="drive-icon">💽</span>
+        <span className="drive-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 22 22" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="11" cy="11" r="9.5" stroke="currentColor" strokeWidth="1.5"/>
+            <circle cx="11" cy="11" r="3.5" stroke="currentColor" strokeWidth="1.5"/>
+            <circle cx="11" cy="11" r="1.2" fill="currentColor"/>
+          </svg>
+        </span>
         <div className="drive-identity-text">
           <div className="drive-label">{drive.label || drive.device_path}</div>
           <div className="device-path">{drive.device_path}</div>

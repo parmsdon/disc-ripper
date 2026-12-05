@@ -1735,6 +1735,7 @@ button:disabled {
   font-size: 11px;
   color: var(--text-dim);
   margin-top: 2px;
+  white-space: nowrap;
 }
 
 /* DVD identification panel */

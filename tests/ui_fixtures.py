@@ -6,12 +6,19 @@ seed_ui_fixtures(engine) -> dict:
     every UI page has non-trivial, stable content to screenshot.
     Returns a dict of inserted IDs for use by cleanup_ui_fixtures.
 
-cleanup_ui_fixtures(engine) -> None:
-    Deletes all rows inserted by seed_ui_fixtures.
+cleanup_ui_fixtures(engine, ids) -> None:
+    Deletes all rows inserted by seed_ui_fixtures and restores any drives that
+    were deactivated for isolation.
+
+Isolation: existing active drives with env='test' are set to active=False for
+the duration of the UI session so they don't appear alongside the UI fixture
+drives.  They are restored in cleanup.
 
 The seeded data covers every visible state in the UI:
   Drives:    idle, Reading, Ripping dvd/mkv/cd, Clean, Dirty, Failed, Not ripped, tray open
   Catalogue: matched, unmatched, unripped rows; every quality pill
+  Identification queue: confirmed DVDs needing catalog, unconfirmed DVD, failed DVD,
+                        CDs with found/not_found/pending lookups
   CD:        identified, unidentified, mb_found, mb_not_found, mb_pending, mb_error
   Encodes:   queued, running, error, superseded, done
   RipJobs:   historical outcomes for Drive Health stats
@@ -19,10 +26,10 @@ The seeded data covers every visible state in the UI:
 FROZEN_NOW is the timestamp all relative dates are anchored to.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
-from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
 
 from common.models import (
     Catalog, CDTrack, Disc, DiscStatus, DiscType, Drive, EncodeJob,
@@ -50,26 +57,41 @@ def seed_ui_fixtures(engine) -> dict:
         "encode_jobs": [],
         "cd_tracks": [],
         "lookup_candidates": [],
+        "deactivated_drive_ids": [],   # restored in cleanup
     }
+
+    # ------------------------------------------------------------------
+    # Isolate: deactivate existing test drives so they don't appear
+    # alongside the UI fixture drives in the Drive Status screenshot.
+    # ------------------------------------------------------------------
+    existing_drives = s.scalars(
+        select(Drive).where(Drive.env == "test", Drive.active.is_(True))
+    ).all()
+    for drv in existing_drives:
+        drv.active = False
+        ids["deactivated_drive_ids"].append(drv.id)
+    s.flush()
 
     # ------------------------------------------------------------------
     # Encode profiles (need IDs for encode jobs)
     # ------------------------------------------------------------------
     dvd_profile = s.scalar(
-        select(EncodeProfile).where(EncodeProfile.media_type == "dvd", EncodeProfile.enabled == True)
+        select(EncodeProfile)
+        .where(EncodeProfile.media_type == "dvd", EncodeProfile.enabled.is_(True))
         .order_by(EncodeProfile.id)
     )
     cd_profile = s.scalar(
-        select(EncodeProfile).where(EncodeProfile.media_type == "cd", EncodeProfile.enabled == True)
+        select(EncodeProfile)
+        .where(EncodeProfile.media_type == "cd", EncodeProfile.enabled.is_(True))
         .order_by(EncodeProfile.id)
     )
 
     # ------------------------------------------------------------------
     # PhysicalDrive rows (for region display)
     # ------------------------------------------------------------------
-    def _phys(region, known=True):
+    def _phys(region, known=True, suffix=""):
         pd = PhysicalDrive(
-            hardware_id=f"ui-test-hw-{region}-{known}",
+            hardware_id=f"ui-test-hw-{region}-{known}{suffix}",
             region=region,
             region_known=known,
         )
@@ -79,10 +101,10 @@ def seed_ui_fixtures(engine) -> dict:
         return pd
 
     phys_known = _phys("2", known=True)
-    phys_unknown = _phys(None, known=False)
+    phys_unknown = _phys(None, known=False, suffix="-unk")
 
     # ------------------------------------------------------------------
-    # Drive factory
+    # Drive factory — labels are "Drive N" (state is in the data)
     # ------------------------------------------------------------------
     def _drive(label, media_present=False, tray_open=False, phys=None, pending_action=None):
         d = Drive(
@@ -129,7 +151,7 @@ def seed_ui_fixtures(engine) -> dict:
             album_title=album_title,
             album_artist=album_artist,
             mb_lookup_status=mb_lookup_status,
-            volume_label=volume_label or (temp_name.upper() if temp_name else None),
+            volume_label=volume_label or (temp_name.upper().replace(" ", "_") if temp_name else None),
             disc_fingerprint=disc_fingerprint,
         )
         s.add(d)
@@ -168,29 +190,29 @@ def seed_ui_fixtures(engine) -> dict:
     # ------------------------------------------------------------------
     # Drive 1 — idle, region known, no disc
     # ------------------------------------------------------------------
-    d1 = _drive("UI Drive 1 · Idle", media_present=False, phys=phys_known)
+    d1 = _drive("Drive 1", media_present=False, phys=phys_known)
 
     # ------------------------------------------------------------------
-    # Drive 2 — Reading (queued disc)
+    # Drive 2 — Reading (queued disc, region known)
     # ------------------------------------------------------------------
-    d2 = _drive("UI Drive 2 · Reading", media_present=True, phys=phys_known)
+    d2 = _drive("Drive 2", media_present=True, phys=phys_known)
     disc_reading = _disc(d2, DiscType.dvd, DiscStatus.queued,
                          volume_label="DISC_READING")
     _rip_job(disc_reading, d2, JobStatus.queued)
 
     # ------------------------------------------------------------------
-    # Drive 3 — Ripping DVD (dvdbackup 45%)
+    # Drive 3 — Ripping DVD via dvdbackup, 45%
     # ------------------------------------------------------------------
-    d3 = _drive("UI Drive 3 · Ripping DVD", media_present=True, phys=phys_known)
+    d3 = _drive("Drive 3", media_present=True, phys=phys_known)
     disc_rip_dvd = _disc(d3, DiscType.dvd, DiscStatus.ripping,
                          rip_method="dvdbackup", volume_label="GLADIATOR_SE")
     _rip_job(disc_rip_dvd, d3, JobStatus.running,
              progress_percent=45, progress_stage="Copying Title, part 2/4")
 
     # ------------------------------------------------------------------
-    # Drive 4 — Ripping MKV fallback (72%)
+    # Drive 4 — Ripping via MakeMKV fallback (dirty reason), 72%
     # ------------------------------------------------------------------
-    d4 = _drive("UI Drive 4 · Ripping MKV", media_present=True, phys=phys_known)
+    d4 = _drive("Drive 4", media_present=True, phys=phys_known)
     disc_rip_mkv = _disc(d4, DiscType.dvd, DiscStatus.ripping,
                          rip_method="makemkv", rip_reason="dirty",
                          temp_name="Interstellar", volume_label="INTERSTELLAR")
@@ -198,35 +220,37 @@ def seed_ui_fixtures(engine) -> dict:
              progress_percent=72, progress_stage="Saving title 1/3")
 
     # ------------------------------------------------------------------
-    # Drive 5 — Ripping CD (61%)
+    # Drive 5 — Ripping CD via cdparanoia, 61%
     # ------------------------------------------------------------------
-    d5 = _drive("UI Drive 5 · Ripping CD", media_present=True, phys=phys_known)
+    d5 = _drive("Drive 5", media_present=True, phys=phys_known)
     disc_rip_cd = _disc(d5, DiscType.cd, DiscStatus.ripping,
                         volume_label="DARKSIDE", mb_lookup_status="pending")
     _rip_job(disc_rip_cd, d5, JobStatus.running,
              progress_percent=61, progress_stage="Track 7/10")
 
     # ------------------------------------------------------------------
-    # Drive 6 — Clean (name confirmed)
+    # Drive 6 — Clean rip, name confirmed; appears in identification queue
+    # with Identify button (no catalog_id yet)
     # ------------------------------------------------------------------
-    d6 = _drive("UI Drive 6 · Clean", media_present=True, phys=phys_known)
+    d6 = _drive("Drive 6", media_present=True, phys=phys_known)
     disc_clean = _disc(d6, DiscType.dvd, DiscStatus.ripped,
                        rip_method="dvdbackup", rip_quality="clean",
                        temp_name="Gladiator", name_confirmed=True,
                        volume_label="GLADIATOR")
 
     # ------------------------------------------------------------------
-    # Drive 7 — Dirty (name not confirmed)
+    # Drive 7 — Dirty rip, name NOT confirmed; appears in identification
+    # queue with name input
     # ------------------------------------------------------------------
-    d7 = _drive("UI Drive 7 · Dirty", media_present=True, phys=phys_known)
+    d7 = _drive("Drive 7", media_present=True, phys=phys_known)
     disc_dirty = _disc(d7, DiscType.dvd, DiscStatus.ripped,
                        rip_method="dvdbackup", rip_quality="dirty",
                        temp_name="Alien", volume_label="ALIEN")
 
     # ------------------------------------------------------------------
-    # Drive 8 — Failed
+    # Drive 8 — Failed rip; appears in identification queue with Failed badge
     # ------------------------------------------------------------------
-    d8 = _drive("UI Drive 8 · Failed", media_present=True, phys=phys_known)
+    d8 = _drive("Drive 8", media_present=True, phys=phys_known)
     disc_failed = _disc(d8, DiscType.dvd, DiscStatus.error,
                         error_message="dvdbackup exited with status 1",
                         volume_label="UNKNOWN")
@@ -234,14 +258,14 @@ def seed_ui_fixtures(engine) -> dict:
     # ------------------------------------------------------------------
     # Drive 9 — Not ripped (cancelled)
     # ------------------------------------------------------------------
-    d9 = _drive("UI Drive 9 · Cancelled", media_present=False, phys=phys_known)
+    d9 = _drive("Drive 9", media_present=False, phys=phys_known)
     disc_cancelled = _disc(d9, DiscType.dvd, DiscStatus.cancelled,
                            volume_label="CANCELLED")
 
     # ------------------------------------------------------------------
     # Drive 10 — Tray open
     # ------------------------------------------------------------------
-    d10 = _drive("UI Drive 10 · Tray Open", media_present=False,
+    d10 = _drive("Drive 10", media_present=False,
                  tray_open=True, phys=phys_known)
 
     # ------------------------------------------------------------------
@@ -251,7 +275,7 @@ def seed_ui_fixtures(engine) -> dict:
         c = Catalog(
             title=title,
             year=year,
-            mymovies_id=mymovies_id or f"ui-{title[:8].replace(' ', '')}",
+            mymovies_id=mymovies_id or f"ui-{title[:10].replace(' ', '')}",
             media_type="movie",
             synced_at=_ago(hours=12),
             collection_number=collection_number,
@@ -261,13 +285,13 @@ def seed_ui_fixtures(engine) -> dict:
         ids["catalog"].append(c.id)
         return c
 
-    cat_gladiator = _cat("Gladiator", 2000, collection_number=1)
-    cat_alien = _cat("Alien", 1979, collection_number=2)
-    cat_inception = _cat("Inception", 2010, collection_number=3)
-    cat_matrix = _cat("The Matrix", 1999, collection_number=4)
+    cat_gladiator   = _cat("Gladiator", 2000, collection_number=1)
+    cat_alien       = _cat("Alien", 1979, collection_number=2)
+    cat_inception   = _cat("Inception", 2010, collection_number=3)
+    cat_matrix      = _cat("The Matrix", 1999, collection_number=4)
     cat_dark_knight = _cat("The Dark Knight", 2008, collection_number=5)
-    cat_unripped_a = _cat("Avatar", 2009, collection_number=6)
-    cat_unripped_b = _cat("Blade Runner 2049", 2017, collection_number=7)
+    cat_unripped_a  = _cat("Avatar", 2009, collection_number=6)
+    cat_unripped_b  = _cat("Blade Runner 2049", 2017, collection_number=7)
 
     # ------------------------------------------------------------------
     # DVD discs for the catalogue (not drive-associated, fully ripped)
@@ -288,17 +312,35 @@ def seed_ui_fixtures(engine) -> dict:
                            temp_name="Inception", name_confirmed=True,
                            catalog=cat_inception,
                            disc_fingerprint="ifo:1122334455667788")
+    # name_confirmed=True so it stays out of the identification queue
     disc_matrix_err = _disc(None, DiscType.dvd, DiscStatus.error,
                             error_message="Protected disc, MakeMKV failed",
-                            temp_name="The Matrix",
+                            temp_name="The Matrix", name_confirmed=True,
                             catalog=cat_matrix,
                             disc_fingerprint="ifo:aabbccddeeff0011")
-    # Unmatched rip (no catalog_id)
+    # Unmatched rip, name confirmed → Identify button in queue
     disc_unmatched = _disc(None, DiscType.dvd, DiscStatus.ripped,
                            rip_method="dvdbackup", rip_quality="clean",
-                           temp_name="Unknown Title",
+                           temp_name="Unknown Title", name_confirmed=True,
                            disc_fingerprint="ifo:deadbeefdeadbeef")
     # cat_unripped_a and cat_unripped_b have no disc rows — appear as "unripped"
+
+    # ------------------------------------------------------------------
+    # Additional standalone discs for a richer identification queue:
+    # confirmed DVDs, no catalog_id → Identify button
+    # ------------------------------------------------------------------
+    disc_arrival = _disc(None, DiscType.dvd, DiscStatus.done,
+                         rip_method="dvdbackup", rip_quality="clean",
+                         temp_name="Arrival", name_confirmed=True,
+                         disc_fingerprint="ifo:aa11bb22cc33dd44")
+    disc_1917 = _disc(None, DiscType.dvd, DiscStatus.done,
+                      rip_method="dvdbackup", rip_quality="clean",
+                      temp_name="1917", name_confirmed=True,
+                      disc_fingerprint="ifo:bb22cc33dd44ee55")
+    disc_parasite = _disc(None, DiscType.dvd, DiscStatus.done,
+                          rip_method="dvdbackup", rip_quality="clean",
+                          temp_name="Parasite", name_confirmed=True,
+                          disc_fingerprint="ifo:cc33dd44ee55ff66")
 
     # ------------------------------------------------------------------
     # CD discs (various identification states)
@@ -319,20 +361,28 @@ def seed_ui_fixtures(engine) -> dict:
                                 temp_name="OK Computer",
                                 name_confirmed=True,
                                 disc_fingerprint="cddb:87654321")
+    # In identification queue (album_title=None, mb_lookup_status=found — has candidates)
     disc_cd_unidentified = _disc(None, DiscType.cd, DiscStatus.ripped,
                                  rip_quality="clean",
                                  mb_lookup_status="found",
                                  temp_name="Unknown CD",
                                  disc_fingerprint="cddb:aabbccdd")
+    # In identification queue (no match found)
     disc_cd_no_match = _disc(None, DiscType.cd, DiscStatus.ripped,
                              rip_quality="clean",
                              mb_lookup_status="not_found",
                              disc_fingerprint="cddb:11223344")
+    # In identification queue (lookup pending)
     disc_cd_pending = _disc(None, DiscType.cd, DiscStatus.identifying,
                             mb_lookup_status="pending",
                             disc_fingerprint="cddb:55667788")
+    # name_confirmed=True + album_title set → NOT in identification queue
+    # (stays in CD catalogue as mb_error example)
     disc_cd_mb_error = _disc(None, DiscType.cd, DiscStatus.ripped,
                              mb_lookup_status="error",
+                             album_title="MB Error Test",
+                             album_artist="Various",
+                             name_confirmed=True,
                              disc_fingerprint="cddb:99aabbcc")
     disc_cd_dirty = _disc(None, DiscType.cd, DiscStatus.ripped,
                           rip_quality="dirty",
@@ -376,7 +426,7 @@ def seed_ui_fixtures(engine) -> dict:
     ], artist="Nirvana")
 
     # ------------------------------------------------------------------
-    # LookupCandidate rows (for Identification panel)
+    # LookupCandidate rows for the unidentified CD (shown in Identification)
     # ------------------------------------------------------------------
     def _candidate(disc, title, artist, year, track_count):
         lc = LookupCandidate(
@@ -434,13 +484,12 @@ def seed_ui_fixtures(engine) -> dict:
                     completed_at=_ago(minutes=5))
 
     if cd_profile:
-        tracks_dsotm = [t for t in s.scalars(
+        tracks_dsotm = s.scalars(
             select(CDTrack).where(CDTrack.disc_id == disc_cd_identified.id)
-        ).all()]
-        tracks_ok = [t for t in s.scalars(
+        ).all()
+        tracks_ok = s.scalars(
             select(CDTrack).where(CDTrack.disc_id == disc_cd_identified2.id)
-        ).all()]
-        # Running and queued encode jobs for identified CDs
+        ).all()
         for i, track in enumerate(tracks_dsotm[:3]):
             status = JobStatus.running if i == 0 else JobStatus.queued
             _encode_job(disc_cd_identified, cd_profile, status,
@@ -449,7 +498,6 @@ def seed_ui_fixtures(engine) -> dict:
                         track=track)
         for track in tracks_ok[:2]:
             _encode_job(disc_cd_identified2, cd_profile, JobStatus.queued, track=track)
-        # Error encode job
         if tracks_dsotm:
             _encode_job(disc_cd_identified, cd_profile, JobStatus.error,
                         error_message="flac: Permission denied",
@@ -481,28 +529,32 @@ def seed_ui_fixtures(engine) -> dict:
         ids["rip_jobs"].append(rj.id)
         return rj
 
-    # Drive 1: good history
+    # Drive 1: clean history
     for i in range(5):
         _hist_rip(d1, "clean", dvdbackup_seconds=180.0 + i * 10,
                   iso_size_bytes=4_500_000_000, offset_hours=i * 2)
-    # Drive 3: mix of clean/dirty
+    # Drive 3: mixed
     for i in range(3):
-        _hist_rip(d3, "clean", dvdbackup_seconds=200.0, iso_size_bytes=4_000_000_000, offset_hours=i*2)
+        _hist_rip(d3, "clean", dvdbackup_seconds=200.0, iso_size_bytes=4_000_000_000,
+                  offset_hours=i * 2)
     _hist_rip(d3, "dirty", dvdbackup_outcome="dirty", offset_hours=6)
     _hist_rip(d3, "failed", dvdbackup_outcome="failed", offset_hours=8)
-    # Drive 4: some makemkv
+    # Drive 4: some MakeMKV jobs
     for i in range(2):
         _hist_rip(d4, "clean", dvdbackup_outcome="failed",
-                  makemkv_outcome="clean", makemkv_seconds=300.0 + i * 20, offset_hours=i*2)
-    _hist_rip(d4, "failed", dvdbackup_outcome="failed", makemkv_outcome="failed", offset_hours=4)
-    # Drive 6: stellar
+                  makemkv_outcome="clean", makemkv_seconds=300.0 + i * 20,
+                  offset_hours=i * 2)
+    _hist_rip(d4, "failed", dvdbackup_outcome="failed", makemkv_outcome="failed",
+              offset_hours=4)
+    # Drive 6: stellar record
     for i in range(8):
         _hist_rip(d6, "clean", dvdbackup_seconds=170.0 + i * 5,
                   iso_size_bytes=4_200_000_000, offset_hours=i * 3)
-    # Drive 8: poor — will be highlighted
+    # Drive 8: poor record — will be highlighted as underperforming
     for i in range(3):
         _hist_rip(d8, "failed", dvdbackup_outcome="failed", offset_hours=i * 2)
-    _hist_rip(d8, "clean", dvdbackup_seconds=220.0, iso_size_bytes=3_800_000_000, offset_hours=6)
+    _hist_rip(d8, "clean", dvdbackup_seconds=220.0, iso_size_bytes=3_800_000_000,
+              offset_hours=6)
     _hist_rip(d8, "dirty", dvdbackup_outcome="dirty", offset_hours=8)
 
     s.commit()
@@ -561,6 +613,14 @@ def cleanup_ui_fixtures(engine, ids: dict) -> None:
         obj = s.get(PhysicalDrive, phid)
         if obj:
             s.delete(obj)
+    s.flush()
+
+    # Restore deactivated drives
+    for drvid in ids.get("deactivated_drive_ids", []):
+        obj = s.get(Drive, drvid)
+        if obj:
+            obj.active = True
+    s.flush()
 
     s.commit()
     s.close()

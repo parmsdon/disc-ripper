@@ -1,28 +1,42 @@
 #!/usr/bin/env bash
-# Update committed UI screenshot and text baselines.
+# Promote reviewed UI baselines to the committed baseline set.
 #
 # IMPORTANT: Updating baselines overwrites what the CI comparison checks against.
 # This must be listed and approved in the plan before running.
 #
-# Usage:
-#   scripts/update_ui_baselines.sh
+# Workflow:
+#   1. Generate review baselines (does NOT touch committed baselines):
+#        REVIEW_BASELINES=1 DISCRIPPER_ENV=test \
+#          venv/bin/python3 -m pytest tests/test_ui_regression.py -v
 #
-# After running, review the diff:
-#   git diff --stat tests/ui_baselines/
-#   git diff --word-diff tests/ui_baselines/discord_board.txt
+#   2. Inspect tests/ui_baselines_review/ — verify screenshots look correct.
 #
-# Then commit the updated baselines separately from any code changes.
+#   3. After approval, run this script to promote them:
+#        scripts/update_ui_baselines.sh
+#
+#   4. Review the diff and commit separately from any code changes:
+#        git diff --stat tests/ui_baselines/
+#        git diff --word-diff tests/ui_baselines/discord_board.txt
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "Deleting existing UI baselines..."
-rm -f tests/ui_baselines/*.png tests/ui_baselines/*.txt
+REVIEW_DIR="tests/ui_baselines_review"
+BASELINE_DIR="tests/ui_baselines"
 
-echo "Running UI regression suite to regenerate baselines..."
-export DISCRIPPER_ENV=test
-venv/bin/python3 -m pytest tests/test_ui_regression.py -v
+if [ ! -d "$REVIEW_DIR" ] || [ -z "$(ls -A "$REVIEW_DIR" 2>/dev/null)" ]; then
+  echo "No review baselines found in $REVIEW_DIR."
+  echo "Run the review capture first:"
+  echo "  REVIEW_BASELINES=1 DISCRIPPER_ENV=test venv/bin/python3 -m pytest tests/test_ui_regression.py -v"
+  exit 1
+fi
+
+echo "Promoting $REVIEW_DIR → $BASELINE_DIR ..."
+mkdir -p "$BASELINE_DIR"
+cp "$REVIEW_DIR"/*.png "$BASELINE_DIR/" 2>/dev/null || true
+cp "$REVIEW_DIR"/*.txt "$BASELINE_DIR/" 2>/dev/null || true
 
 echo ""
-echo "Baselines regenerated. Review changes:"
-echo "  git diff --stat tests/ui_baselines/"
+echo "Done. Review changes before committing:"
+echo "  git diff --stat $BASELINE_DIR/"
+echo "  git diff --word-diff $BASELINE_DIR/discord_board.txt"
