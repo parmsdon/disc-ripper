@@ -545,3 +545,22 @@ def test_discord_board_text(ui_engine):
         f"--- expected ---\n{expected}\n"
         f"--- actual ---\n{actual_text}"
     )
+
+
+def test_discord_board_header_format():
+    """Header line uses HH:MM:SS and stays within _MAX_LINE chars for every state."""
+    import re
+    from ripper_service.discord_notifier import _build_full_message, _MAX_LINE
+
+    for state in ("On", "Off", "Pausing"):
+        body = f"ripping:{state}"
+        message = _build_full_message(body, {"environment": "prod"})
+        # Strip the code-fence wrapper
+        inner = message.strip().lstrip("`").lstrip("\n").rstrip("`").rstrip("\n")
+        header = inner.split("\n")[0]
+        assert re.match(r"^Ripper \(\d{2}:\d{2}:\d{2}\) : ", header), (
+            f"Header does not match HH:MM:SS format: {header!r}"
+        )
+        assert len(header) <= _MAX_LINE, (
+            f"Header too long ({len(header)} > {_MAX_LINE}): {header!r}"
+        )

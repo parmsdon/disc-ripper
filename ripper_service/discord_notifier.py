@@ -47,7 +47,10 @@ _HTTP_TIMEOUT = 3  # short enough that a stalled request finishes well inside th
 _MAX_LINE = 28
 
 _LONDON_TZ = ZoneInfo("Europe/London")
-_WEBHOOK_NAME = "Disc Ripper"
+
+
+def _webhook_name(cfg: dict) -> str:
+    return "Disc Ripper (dev)" if cfg.get("environment") == "dev" else "Disc Ripper"
 
 # Module-level throttle state (process-local, reset on restart — acceptable).
 _last_sent_at: float = 0.0
@@ -222,7 +225,7 @@ def _build_full_message(body: str, cfg: dict) -> str:
     No DB access — state is extracted from the first line of *body*."""
     state_line = body.split("\n", 1)[0]
     state = state_line.split(":", 1)[1] if ":" in state_line else "?"
-    now_str = datetime.now(_LONDON_TZ).strftime("%H:%M")
+    now_str = datetime.now(_LONDON_TZ).strftime("%H:%M:%S")
 
     header = f"Ripper ({now_str}) : {state}"
     drive_section = "\n".join(body.split("\n")[1:])
@@ -389,7 +392,7 @@ def ensure_discord_avatar(session_factory, cfg: dict) -> None:
             return
 
         current_name = wh_body.get("name", "")
-        name_ok = current_name == _WEBHOOK_NAME
+        name_ok = current_name == _webhook_name(cfg)
         hash_ok = stored_hash == png_hash
 
         if name_ok and hash_ok:
@@ -399,7 +402,7 @@ def ensure_discord_avatar(session_factory, cfg: dict) -> None:
         patch_status, _ = _do_request(
             webhook_url,
             "PATCH",
-            {"name": _WEBHOOK_NAME, "avatar": avatar_b64},
+            {"name": _webhook_name(cfg), "avatar": avatar_b64},
         )
         if patch_status not in (200, 204):
             logger.warning("Discord PATCH webhook returned HTTP %d — avatar not updated", patch_status)
