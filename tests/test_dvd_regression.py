@@ -172,7 +172,6 @@ def iso_dir_for(disc_id, datastore_root):
 # ---------------------------------------------------------------------------
 
 def test_clean_dvdbackup(db, _encode_profile_id):
-    assert False, "DELIBERATE FAILURE — testing pre-push hook"
     session, factory, drive_id, cfg, root = db
     disc = make_disc(session, drive_id, name_confirmed=True)
     job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)

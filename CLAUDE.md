@@ -14,6 +14,12 @@ After adding a migration, apply it on dev (`alembic upgrade head`) before testin
 scripts/run_regression.sh
 ```
 
+A git pre-push hook (`scripts/hooks/pre-push`) enforces this automatically — it runs all three suites and blocks the push if any fail. **Do not bypass the hook with `--no-verify`** unless the user explicitly authorises it for a genuine emergency. Install the hook with:
+
+```bash
+scripts/install_hooks.sh
+```
+
 Tests run against the dedicated `discripper_test` database — **never** `discripper_dev` or `discripper_prod`. `tests/conftest.py` creates and migrates that database automatically on first run; no manual setup is needed. Do not set `DISCRIPPER_ENV=dev` when running the regression suites.
 
 UI tests use behavioural/content assertions (no pixel baselines). The Discord board text snapshot lives in `tests/ui_snapshots/discord_board.txt`; first run creates it, second run compares. If the snapshot needs updating (e.g. fixture data changed), delete the file, rerun, and commit the new snapshot — this must be listed in the plan.

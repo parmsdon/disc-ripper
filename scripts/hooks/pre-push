@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pre-push hook: run all three regression suites before every push.
+# A failing suite blocks the push with a clear message naming which suite failed.
+#
+# Install: scripts/install_hooks.sh (creates .git/hooks/pre-push -> this file)
+# Bypass:  --no-verify only with explicit user approval for a genuine emergency.
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+PYTEST="$REPO_ROOT/venv/bin/python3 -m pytest"
+FAILED=()
+
+run_suite() {
+    local name="$1"
+    local file="$2"
+    echo ""
+    echo "==> Running $name suite..."
+    if ! DISCRIPPER_ENV=test $PYTEST "$REPO_ROOT/$file" -v --tb=short 2>&1; then
+        FAILED+=("$name")
+    fi
+}
+
+run_suite "DVD"  "tests/test_dvd_regression.py"
+run_suite "CD"   "tests/test_cd_regression.py"
+run_suite "UI"   "tests/test_ui_regression.py"
+
+if [ ${#FAILED[@]} -gt 0 ]; then
+    echo ""
+    echo "================================================================="
+    echo "  PUSH BLOCKED — regression suite(s) failed:"
+    for s in "${FAILED[@]}"; do
+        echo "    - $s"
+    done
+    echo ""
+    echo "  Fix the failures above, then push again."
+    echo "  Emergency bypass: git push --no-verify  (requires explicit approval)"
+    echo "================================================================="
+    exit 1
+fi
+
+echo ""
+echo "All regression suites passed — push proceeding."
