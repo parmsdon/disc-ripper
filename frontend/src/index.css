@@ -476,6 +476,16 @@ body {
   color: #6b7280;
 }
 
+.status-pill.in-progress {
+  background: rgba(94, 143, 207, 0.15);
+  color: #7b9cca;
+}
+
+[data-theme="light"] .status-pill.in-progress {
+  background: rgba(37, 99, 235, 0.08);
+  color: #2563eb;
+}
+
 /* Method pill — dvdbackup = blue, MakeMKV = green */
 .method-pill {
   display: inline-block;

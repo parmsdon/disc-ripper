@@ -76,16 +76,19 @@ function QualityBadge({ row }) {
   return <span className="catalogue-dim">—</span>;
 }
 
-function RowTypeBadge({ type, discRipQuality, discImported }) {
+function RowTypeBadge({ type, discStatus, discRipQuality, discImported }) {
   if (type === "matched")      return <span className="status-pill good">Matched</span>;
   if (type === "unripped")     return <span className="status-pill running">Unripped</span>;
   if (type === "unmatched_rip") {
-    // "No rip" only when there is genuinely no usable rip result.
-    // Imported discs have an ISO even without a rip_quality value.
+    // Rip currently in flight → always "In progress", regardless of prior history
+    if (discStatus === "queued" || discStatus === "ripping" || discStatus === "building") {
+      return <span className="status-pill in-progress">In progress</span>;
+    }
+    // Terminal state: cancelled/error with no usable rip result
     const hasRip = discRipQuality || discImported;
-    return !hasRip
-      ? <span className="status-pill no-rip">No Rip</span>
-      : <span className="status-pill imperfect">Unmatched Rip</span>;
+    if (!hasRip) return <span className="status-pill no-rip">No Rip</span>;
+    // Completed disc with a rip result but no catalog match
+    return <span className="status-pill imperfect">Unmatched Rip</span>;
   }
   return null;
 }
@@ -292,7 +295,7 @@ export default function DvdCatalogue() {
                   key={`${row.row_type}-${row.catalog_id ?? "nc"}-${row.disc_id ?? i}`}
                   className="catalogue-row"
                 >
-                  <td><RowTypeBadge type={row.row_type} discRipQuality={row.disc_rip_quality} discImported={row.disc_imported} /></td>
+                  <td><RowTypeBadge type={row.row_type} discStatus={row.disc_status} discRipQuality={row.disc_rip_quality} discImported={row.disc_imported} /></td>
                   <td className="catalogue-collection-num">
                     {row.catalog_collection_number != null
                       ? <span className="catalog-result-num">#{row.catalog_collection_number}</span>

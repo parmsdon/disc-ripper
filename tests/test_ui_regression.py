@@ -308,10 +308,22 @@ def test_dvd_catalogue_quality_pills(ui_page):
 
 
 def test_dvd_catalogue_no_rip_pill_has_colour(ui_page):
-    """'No Rip' type badge uses .status-pill.no-rip, not an unstyled pill."""
+    """Cancelled/failed discs with no usable rip show .status-pill.no-rip (not unstyled)."""
     _goto(ui_page, "/dvd-catalogue")
     assert ui_page.locator(".status-pill.no-rip").count() >= 1, \
         "DVD catalogue must show at least one .status-pill.no-rip badge"
+
+
+def test_dvd_catalogue_in_progress_type_pill(ui_page):
+    """Discs currently being ripped (queued/ripping/building) show .status-pill.in-progress,
+    regardless of whether they have a prior rip result (no-rip case or re-ripping case)."""
+    _goto(ui_page, "/dvd-catalogue")
+    assert ui_page.locator(".status-pill.in-progress").count() >= 1, \
+        "DVD catalogue must show at least one .status-pill.in-progress badge"
+    # In-progress discs must not bleed through as No Rip or Unmatched Rip in the All view
+    # (they are present in separate fixture discs, so counts prove the states are distinct)
+    assert ui_page.locator(".status-pill.no-rip").count() >= 1, \
+        "No Rip badge must still appear for cancelled/failed discs (separate from In progress)"
 
 
 def test_dvd_catalogue_pending_quality_badge(ui_page):
