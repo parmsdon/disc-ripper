@@ -31,13 +31,14 @@ The tab is enabled only when **both** conditions hold simultaneously:
 | Condition | Detail |
 |-----------|--------|
 | Dev ripping is stopped | `ripping_enabled = false` in the `settings` table |
-| A rescue-eligible disc is in the rescue drive | The disc in `drives[0]` has been fingerprinted **and** that fingerprint matches a `Disc` row in the DEV database with `status ∈ {error, ripped}` **and** `rip_quality ∈ {NULL, "dirty"}` — i.e. the disc has already been attempted by the normal pipeline and produced a failure or a dirty result |
+| A rescue-eligible disc is in the rescue drive | The disc in `drives[0]` has been fingerprinted (using the same insertion-time `compute_dvd_id` logic as the normal pipeline — no extra button) **and** that fingerprint matches a `Disc` row in the DEV database with `status = error` (Failed) OR `status = ripped` and `rip_quality = "dirty"` (Dirty) |
 
 If either condition fails, the tab renders in a greyed-out state.  The hover tooltip
 shows a short human-readable reason, e.g.:
 
 - "Start a rescue session by stopping ripping first."
 - "No disc in rescue drive."
+- "Disc not yet fingerprinted — wait for the next poll."
 - "Disc in rescue drive has not been attempted by the normal pipeline yet."
 - "Disc in rescue drive is already clean — no rescue needed."
 
@@ -58,32 +59,72 @@ Nothing rescue-related appears in any other tab.
 
 ### 2.4 Rescue actions
 
-Four actions are available, each running one external tool against the rescue drive.
-Only one action may run at a time.
+Four actions are available, each running one or more external tools against the rescue
+drive.  Only one action may run at a time.
 
 #### Action 1 — MakeMKV direct backup
 
-Run `makemkvcon backup --decrypt disc:N /path/to/rescue-work/<disc>/` where `N` is
-determined by scanning which MakeMKV device index corresponds to `drives[0].device_path`.
+**Try this first.**  It is the fastest path and handles most CSS-protected discs without
+needing a raw image.
 
-The result is a decrypted ISO written directly to the rescue work folder.  Use this
-first; it is the fastest path and handles most CSS-protected discs.
+Steps (run sequentially with no timeout):
+
+1. Run `makemkvcon -r --progress=-same backup --decrypt disc:N <tmp_dir>/` where `N` is
+   determined by scanning which MakeMKV device index corresponds to
+   `drives[0].device_path` (reuse `find_disc_index` from `makemkv_worker.py`).  The
+   `<tmp_dir>` is a temporary directory inside the per-disc rescue work folder.
+
+2. If `makemkvcon` exits 0, run `mkisofs -dvd-video -o <iso_path> <tmp_dir>/` to
+   produce the final ISO (reuse the same invocation as `run_mkisofs` in
+   `rip_worker.py`).  `<iso_path>` is the final named ISO (see §2.6).
+
+3. Remove `<tmp_dir>` on success.
+
+The resulting file is a standard `.iso` image, not the raw decrypted-backup folder
+that the normal MakeMKV rip pipeline stores.
 
 #### Action 2 — ddrescue raw image
 
-Run `ddrescue -n -r 3 /dev/<drive> /path/to/rescue-work/<disc>/<disc>.img /path/to/rescue-work/<disc>/<disc>.map`
+**Use this when Action 1 fails.**  CSS discs need the drive authenticated before
+ddrescue can read the scrambled sectors; if the disc is CSS-protected, run Action 1
+first to authenticate the drive, then run Action 2.
 
-Flags: `-n` (no-scrape first pass), `-r 3` (up to 3 retries on bad sectors).  The
-mapfile (`<disc>.map`) is **always preserved** so subsequent runs resume from where the
-previous one stopped.  Subsequent manual runs (e.g. with `-d -r 1`) are the user's
-responsibility outside the UI.
+A single button runs **two passes** against the same mapfile:
+
+**Pass 1** (fast, no-scrape):
+```
+ddrescue -n <device> <disc>.img <disc>.map
+```
+
+**Pass 2** (slow scrape, up to 3 retries on bad sectors):
+```
+ddrescue -d -r3 <device> <disc>.img <disc>.map
+```
+
+Both passes run to completion without a time limit, back-to-back in a single action.
+The mapfile (`<disc>.map`) is the persistent state for this disc.  It is **always
+preserved** on completion, failure, or cancel, so re-clicking the button resumes from
+where the previous run left off (ddrescue reads the existing mapfile automatically).
+
+The UI shows free space available in the rescue work folder before starting this action.
+If space is below 10 GB, a warning is displayed; the user can proceed anyway.
 
 #### Action 3 — MakeMKV from ddrescue image
 
-Run `makemkvcon backup --decrypt iso:/path/to/rescue-work/<disc>/<disc>.img /path/to/rescue-work/<disc>/`
+**Use this after Action 2** to decrypt the raw image.
 
-Requires that Action 2 has been run at least once (the `.img` file must exist).  The
-button is greyed with "Run ddrescue first" if the image is absent.
+The button is greyed with "Run ddrescue first" if `<disc>.img` does not exist.
+
+Steps (run sequentially with no timeout):
+
+1. Run `makemkvcon -r --progress=-same backup --decrypt iso:<disc>.img <tmp_dir>/`.
+
+2. If `makemkvcon` exits 0, run `mkisofs -dvd-video -o <iso_path> <tmp_dir>/` (same
+   as Action 1 step 2).
+
+3. Remove `<tmp_dir>` on success.
+
+The raw `.img` file and `.map` file are **not removed** after Action 3 succeeds.
 
 #### Action 4 — Eject
 
@@ -95,36 +136,52 @@ new eligible disc is inserted.
 Every action (1–3) streams **raw stdout + stderr** as the tool produces it, displayed
 in a scrolling pre-formatted text pane.  No progress parsing, no percentage bar, no ETA.
 
-**No timeout of any kind.**  Actions run until the tool exits or the user cancels.
+**No timeout of any kind.**  Actions run until all tool steps exit or the user cancels.
 
 A **Cancel** button is always visible while an action is running.  Clicking it sends
-`SIGTERM` to the tool process (5 s grace period, then `SIGKILL`), exactly like
-`_terminate_process` in `job_rollback.py`.  For ddrescue, the mapfile is preserved on
-cancel so the run can be resumed later (Action 2 always resumes via the existing map).
+`SIGTERM` to the current tool process (5 s grace period, then `SIGKILL`), exactly like
+`_terminate_process` in `job_rollback.py`.  The mapfile is preserved on cancel so the
+ddrescue run can be resumed later.
 
 ### 2.6 Output naming and location
 
 **Rescue work folder root:** configured as `storage.rescue_dir` in `dev.yaml`, e.g.
-`/mnt/datastoredev/rescue_work/`.  It must exist before the tab is used; the app does
-not create it.
+`/home/ripper/rescue_work/` (local disk on the ripper machine — not NFS, to avoid
+mapfile corruption if the network drops during a multi-hour ddrescue pass).  The
+directory must exist before the tab is used; the app does not create it.  The user
+moves the finished ISO to PROD `dvd_store/legacy/` manually.
 
 **Per-disc subfolder:** `<rescue_dir>/<disc_id>-<safe_fingerprint>/` where
-`safe_fingerprint` is the disc's `disc_fingerprint` with `:` replaced by `_` and any
-other filesystem-unsafe characters stripped.
+`safe_fingerprint` encodes the disc's `disc_fingerprint` for filesystem use (see §2.7).
 
 **Finished ISO name:** `<Title> [<Year>] (<safe_fingerprint>).iso`
 
 - `Title` and `Year` come from the My Movies catalog match (if one exists); otherwise
   `Title = disc.temp_name` and `Year` is omitted.
-- `safe_fingerprint` is computed the same way as the subfolder component.
-- Example: `Monsters vs. Aliens [2009] (ifo_a3f7c2d1).iso`
+- `safe_fingerprint` is computed as described in §2.7.
+- Example: `Monsters vs. Aliens [2009] (ifo-8c690a14d030a797).iso`
 
 The page shows the full absolute path to the ISO after each action completes.
 
-**The user copies the finished ISO to PROD `dvd_store/legacy/` manually.**  The app
-performs no cross-environment file transfer.
+### 2.7 Fingerprint encoding for filenames
 
-### 2.7 Cleanup
+The canonical disc fingerprint format is `ifo:<16-char-hex>`, e.g.
+`ifo:8c690a14d030a797` (produced by `compute_dvd_id` in `disc_id.py`).  The `:` is
+not safe in filenames on all systems.
+
+**Encoding rule:** replace every `:` with `-`.  Since neither the prefix (`ifo`) nor
+the hex digest (`[0-9a-f]{16}`) ever contains `-`, this is fully reversible.
+
+| Canonical | Filename-safe |
+|---|---|
+| `ifo:8c690a14d030a797` | `ifo-8c690a14d030a797` |
+
+**Reverse rule (import side):** replace every `-` in the parenthesised token with `:`.
+
+**Detection regex** (applied to the filename before `.iso`):
+`\(([a-zA-Z0-9-]{6,})\)$` — matches the token in parentheses at the end of the stem.
+
+### 2.8 Cleanup
 
 Rescue work folders, raw images, and mapfiles are **kept indefinitely** until the user
 clears them.  The UI shows a "Clear rescue files" button per disc that removes the
@@ -134,7 +191,7 @@ The rescue work folder is entirely separate from the normal datastore layout
 (`dvd_store/`, `cd_store/`, `scratch/`) and must not be touched by any other service
 or script.
 
-### 2.8 Logging (DEV)
+### 2.9 Logging (DEV)
 
 All rescue actions write events to `rip_log_events` in DEV, using the existing schema
 (`disc_id`, `drive_label`, `working_title`, `event_type`, `outcome`, `elapsed_seconds`,
@@ -144,10 +201,10 @@ New `event_type` values:
 
 | event_type | When written | `outcome` | `detail` |
 |---|---|---|---|
-| `rescue_started` | Action begins | method name: `"makemkv_direct"` / `"ddrescue"` / `"makemkv_from_image"` | — |
-| `rescue_completed` | Tool exits 0 | same as above | ISO path (relative to datastore root) |
-| `rescue_cancelled` | User cancels | same as above | elapsed seconds at cancel |
-| `rescue_failed` | Tool exits non-zero | same as above | last line of stderr (≤ 300 chars) |
+| `rescue_started` | Action begins | method: `"makemkv_direct"` / `"ddrescue"` / `"makemkv_from_image"` | — |
+| `rescue_completed` | All steps exit 0 | same | **absolute** path to the finished ISO |
+| `rescue_cancelled` | User cancels | same | elapsed seconds at cancel |
+| `rescue_failed` | Any step exits non-zero | same | last line of stderr (≤ 300 chars) |
 
 ---
 
@@ -155,28 +212,24 @@ New `event_type` values:
 
 ### 3.1 Fingerprint-aware legacy import
 
-The existing bulk import path (`scripts/bulk_import.py` + the UI "Import Legacy ISO"
-action) is extended with optional fingerprint matching.  All existing behaviour for
-files **without** a fingerprint in the filename is unchanged.
+The existing bulk import path (`scripts/bulk_import.py`) is extended with optional
+fingerprint matching.  All existing behaviour for files **without** a fingerprint token
+in the filename is unchanged.  No new UI action is added.
 
-**Detection:** a filename matches the rescue naming convention if it contains a
-parenthesised token that looks like a fingerprint, e.g.:
-
-```
-Monsters vs. Aliens [2009] (ifo_a3f7c2d1).iso
-```
-
-The token is recognised by the regex `\(([a-zA-Z0-9_]{6,})\)` immediately before
-`.iso`.  Underscores in the token are converted back to `:` to reconstruct the
-canonical fingerprint (`ifo_a3f7c2d1` → `ifo:a3f7c2d1`).
-
-**Fingerprint verification:** compute the ISO's own fingerprint using `compute_dvd_id`.
-If it differs from the fingerprint extracted from the filename, **refuse the import**
-and log a reason:
+**Detection:** a filename matches the rescue naming convention if it contains the token
+described in §2.7 immediately before `.iso`.  For example:
 
 ```
-Skipped <filename>: filename fingerprint ifo:a3f7c2d1 does not match
-computed fingerprint ifo:b8e9f001 — file may be corrupted or mislabelled.
+Monsters vs. Aliens [2009] (ifo-8c690a14d030a797).iso
+```
+
+**Fingerprint verification:** compute the ISO's own fingerprint with `compute_dvd_id`.
+If it differs from the fingerprint decoded from the filename, **refuse the import** and
+write a log entry:
+
+```
+Skipped <filename>: filename fingerprint ifo:8c690a14d030a797 does not match
+computed fingerprint ifo:b8e9f001b2c3d4e5 — file may be corrupted or mislabelled.
 ```
 
 **Disc matching:** if fingerprints agree, search PROD `discs` for an existing row with
@@ -184,48 +237,50 @@ computed fingerprint ifo:b8e9f001 — file may be corrupted or mislabelled.
 
 | Existing disc status / quality | Action |
 |---|---|
-| `status ∈ {queued}` and `rip_quality IS NULL` (Unripped — never attempted) | Import into this disc record (see §3.2) |
+| `status = cancelled` (Not ripped) | Import into this disc record (see §3.2) |
+| `status = queued` and `rip_quality IS NULL` (Unripped — never attempted) | Import into this disc record (see §3.2) |
 | `status = error` (Failed) | Import into this disc record (see §3.2) |
-| `status = ripped` and `rip_quality = "dirty"` (Dirty) | Import into this disc record, replacing old ISO and encodes (see §3.3) |
-| Any other status (`ripped/clean`, `protected`, `cancelled`, `done`, `encoding`, `identifying`) | Skip with logged reason: "Disc #N already has status <X> — rescue import skipped" |
-| No matching disc found | Skip with logged reason: "No disc with fingerprint <fp> found in PROD — rescue import skipped" |
+| `status = ripped` and `rip_quality = "dirty"` (Dirty) | Import into this disc record, with ISO replacement (see §3.3) |
+| Any other status (`ripped/clean`, `protected`, `done`, `encoding`, `identifying`, `ripped/rescue`) | Skip: "Disc #N already has status <X>/<quality> — rescue import skipped" |
+| No matching disc found | Skip: "No disc with fingerprint <fp> found in PROD — rescue import skipped" |
 
-A file without a fingerprint token in its name behaves exactly as today (create a new
-disc row with `imported = true`, no fingerprint matching).
+A file without a fingerprint token behaves exactly as today (new `Disc` row,
+`imported = true`, no fingerprint matching).
 
 ### 3.2 Importing into an existing disc record
 
-When importing into a matched disc (Unripped, Failed, or Dirty with replacement):
+For all matched disc statuses except Dirty (which also requires replacement — see §3.3):
 
-- Copy the ISO into `dvd_store/raw/<disc_id>/` (same layout as a normal rip).
-- Set on the existing `Disc` row:
-  - `raw_path` = new ISO path (relative to datastore root)
-  - `rip_quality` = `"rescue"` (new value — see §3.4)
-  - `imported` = `true`
-  - `imported_filename` = original filename
-  - `status` = `ripped`
-  - `error_message` = `NULL`
-  - `rip_method` = `NULL` (rescue ISOs are not produced by dvdbackup or makemkv in the
-    normal sense; leave the field unset)
-  - `needs_rerip` = `false`
-- Do **not** create a new `Disc` row.
-- Do **not** clear `disc_fingerprint`, `temp_name`, `catalog_id`, or any identification data.
+1. Copy the ISO file to `dvd_store/raw/<disc_id>/` (same layout as a normal rip).
+2. Update the existing `Disc` row:
+   - `raw_path` = new ISO path (relative to datastore root)
+   - `rip_quality` = `"rescue"`
+   - `imported` = `true`
+   - `imported_filename` = original filename
+   - `status` = `ripped`
+   - `error_message` = `NULL`
+   - `rip_method` = `NULL`
+   - `needs_rerip` = `false`
+3. Write a `rescue_imported` event to `rip_log_events` (see §3.5).
+4. Queue encode jobs via `create_encode_jobs`, **respecting the `name_confirmed` gate**
+   (same behaviour as a normal rip completion).
 
-### 3.3 Dirty disc replacement
+Do **not** create a new `Disc` row.  Do **not** clear `disc_fingerprint`, `temp_name`,
+`catalog_id`, or any identification data already on the row.
+
+### 3.3 Dirty disc ISO replacement
 
 For a matched disc with `rip_quality = "dirty"`:
 
-Before importing, **remove** all existing encodes and the old ISO:
+1. **Copy the new ISO first** (step 1 of §3.2).  If the copy fails, abort — do not
+   touch the existing ISO or encodes.
+2. Only after the copy succeeds: cancel or invalidate all existing `EncodeJob` rows for
+   this disc (same logic as `invalidate_encode_jobs_for_rerip`).
+3. Delete the ISO file(s) previously at `disc.raw_path` (the old dirty ISO).
+4. Continue with §3.2 steps 2–4.
 
-1. Cancel or invalidate all `EncodeJob` rows for this disc (same logic as
-   `invalidate_encode_jobs_for_rerip`).
-2. Delete the ISO file at `disc.raw_path` (the old dirty ISO).
-3. Proceed with §3.2.
-4. After import, queue new encode jobs as normal (`create_encode_jobs`).
-
-For Failed discs (no prior ISO), steps 1–2 are skipped (nothing to remove).
-
-For Unripped discs, steps 1–2 are skipped.
+For Failed, Cancelled, and Unripped discs there is no prior ISO or encode to remove;
+steps 2–3 are skipped.
 
 ### 3.4 New `"rescue"` rip quality value
 
@@ -234,28 +289,46 @@ enum migration required).
 
 **Catalogue display (PROD DVD Catalogue):**
 
-- Type pill: existing "Matched" / "Unmatched Rip" logic unchanged.
-- Quality badge: `◇ Rescue` in a distinct colour (suggest amber-orange, similar to the
-  existing Dirty badge but visually distinct).
+- Quality badge: `✦ Rescue` in a distinct colour (suggest amber-orange, visually
+  similar to the Dirty badge but clearly different).  The `✦` symbol is distinct from
+  `◇` used by Legacy.
+- **Priority:** a rescued disc with `imported = true` renders `✦ Rescue`, not
+  `◇ Legacy`.  The `"rescue"` quality check must come **before** the `imported` check
+  in the badge rendering logic.
 - Filter: a new "Rescue" button in the Quality filter row, alongside Clean / Dirty /
   Failed / Legacy.
 
-**Re-rip logic:** a disc with `rip_quality = "rescue"` is treated the same as `"dirty"`
-for the purpose of re-insertion detection: if the same disc is inserted again,
-`would_rerip = True`, and a new rip job is queued automatically.
+**Re-insertion behaviour:** a disc with `rip_quality = "rescue"` is treated the same as
+`"clean"` on re-insertion — `would_rerip = False`, no automatic re-rip.  The normal
+pipeline does not touch a rescued disc unless the user explicitly queues a manual retry.
 
-### 3.5 Regression tests to add
+### 3.5 PROD import logging
+
+When a rescue import completes successfully, write a `rescue_imported` event to
+`rip_log_events` on the matched disc:
+
+| Field | Value |
+|---|---|
+| `event_type` | `"rescue_imported"` |
+| `disc_id` | matched disc's id |
+| `outcome` | `"rescue"` |
+| `detail` | `"filename=<filename>; fingerprint=<fp>; previous status=<X>, quality=<Y>"` |
+
+### 3.6 Regression tests to add
 
 | Test | Suite | What it asserts |
 |---|---|---|
-| `test_rescue_import_into_failed_disc` | DVD | Import with matching fingerprint into a `status=error` disc → disc becomes `ripped/rescue`, `imported=true`, ISO path set |
-| `test_rescue_import_into_unripped_disc` | DVD | Import into a `status=queued/rip_quality=NULL` disc → same result |
-| `test_rescue_import_into_dirty_disc_replaces_iso` | DVD | Import into a `rip_quality=dirty` disc → old encode jobs invalidated, old ISO removed, new ISO imported, encodes queued |
+| `test_rescue_import_into_failed_disc` | DVD | Matching fingerprint, `status=error` → disc becomes `ripped/rescue`, `imported=true`, ISO path set, `rescue_imported` event written |
+| `test_rescue_import_into_cancelled_disc` | DVD | `status=cancelled` → same result |
+| `test_rescue_import_into_unripped_disc` | DVD | `status=queued`, `rip_quality=NULL` → same result |
+| `test_rescue_import_into_dirty_disc_replaces_iso` | DVD | `rip_quality=dirty` → new ISO copied first; then old encodes invalidated, old ISO removed; encodes re-queued |
+| `test_rescue_import_dirty_copy_failure_leaves_disc_unchanged` | DVD | Copy step fails → old ISO and encodes untouched, disc still dirty |
 | `test_rescue_import_fingerprint_mismatch_refused` | DVD | Filename fingerprint ≠ computed fingerprint → import refused, logged, no disc row changed |
 | `test_rescue_import_no_matching_disc_skipped` | DVD | Fingerprint not in DB → skipped with log |
 | `test_rescue_import_clean_disc_skipped` | DVD | `rip_quality=clean` → skipped with log |
-| `test_rescue_quality_triggers_rerip_on_reinsertion` | DVD | `rip_quality=rescue` → `would_rerip=True` on `_find_existing_disc` |
+| `test_rescue_quality_no_rerip_on_reinsertion` | DVD | `rip_quality=rescue` → `would_rerip=False` on `_find_existing_disc` |
 | `test_rescue_no_fingerprint_behaves_as_before` | DVD | Filename without fingerprint token → existing import path unchanged |
+| `test_rescue_badge_takes_precedence_over_legacy` | UI | A disc with `imported=true` and `rip_quality="rescue"` renders `✦ Rescue` badge, not `◇ Legacy` |
 
 ---
 
@@ -268,39 +341,3 @@ for the purpose of re-insertion detection: if the same disc is inserted again,
 - Rescue of CDs — ddrescue and MakeMKV are DVD/Blu-ray tools; imperfect CD tracks are
   handled by cdparanoia re-rip.
 - Blu-ray support (future; would use `makemkvcon` with a Blu-ray device).
-
----
-
-## 5. Open Questions
-
-1. **ddrescue flags**: Should the UI expose a "scrape" mode toggle (omit `-n`, add `-d`)
-   for a second-pass run after the initial no-scrape pass?  Or should the user be
-   expected to run follow-up passes manually from the terminal using the preserved mapfile?
-
-2. **Rescue drive fingerprint detection**: The current normal pipeline computes
-   `compute_dvd_id` after a full rip (or at insertion time for dedup).  For the rescue
-   tab's enable/disable check, we need the fingerprint before ripping.  Should
-   fingerprint computation run on a short background poll (every 3 s alongside the main
-   poll), or should there be an explicit "Read disc" button the user clicks after
-   inserting the disc?
-
-3. **Multiple rescue drives**: The spec anchors to `drives[0]`.  Should there be a
-   config flag (`rescue_drive_label: "Drive 2"`) to designate any named drive as the
-   rescue drive, decoupled from its position in the list?
-
-4. **ddrescue image size**: Raw images for dual-layer DVDs are ~8 GB.  Should the UI
-   show available free space in the rescue work folder before starting Action 2, and
-   warn (not block) if space is low?
-
-5. **Partial rescue ISO**: If ddrescue completes with unrecovered sectors (non-zero in
-   the mapfile), MakeMKV (Action 3) may still produce a playable ISO.  Should the
-   quality value be `"rescue"` regardless, or should the import path distinguish
-   between a fully-recovered and a partially-recovered image (e.g. `"rescue_partial"`)?
-
-6. **PROD import UI vs. script-only**: Should fingerprint-aware import be available via
-   a new UI action on the PROD DVD Catalogue (a drag-and-drop or file-pick for a single
-   ISO), or only via the existing `bulk_import.py` script run manually by the operator?
-
-7. **Rescue work folder on NFS**: If `rescue_dir` is on NFS, long ddrescue runs crossing
-   an NFS hiccup may produce a corrupt mapfile.  Should `rescue_dir` be on local
-   scratch instead, with the finished ISO then moved to NFS after Action 1 or 3?
