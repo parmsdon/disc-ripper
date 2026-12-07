@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 49 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 51 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -55,6 +55,8 @@ Scenarios:
  47.  rescue_makemkv_output_bytes_updated    – output_bytes set during/after makemkv run
  48.  rescue_ddrescue_output_bytes_updated   – output_bytes set during ddrescue
  49.  rescue_final_status_retries_on_operational_error – final status write retries on DB disconnect
+ 50.  rescue_ddrescue_b2048_in_both_passes          – -b 2048 present in pass 1 and pass 2 commands
+ 51.  rescue_ddrescue_nonzero_rc_returns_false       – non-zero ddrescue exit code → ok=False, error in log
 """
 import os
 import shutil
@@ -2033,3 +2035,124 @@ def test_rescue_final_status_retries_on_operational_error(db):
     assert run_fresh.completed_at is not None, (
         "completed_at must be set after successful retry"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 50: -b 2048 present in both ddrescue pass commands
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_b2048_in_both_passes(db):
+    """Both ddrescue passes must include -b 2048 so direct I/O works on optical
+    media (without it, the kernel uses 512-byte sectors and raises an unaligned
+    read error immediately).
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_50.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-b2048")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+            captured_commands.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+    assert ok is True
+    assert len(captured_commands) == 2, (
+        f"Expected 2 subprocess calls; got {len(captured_commands)}"
+    )
+    for i, cmd in enumerate(captured_commands, 1):
+        assert "-b" in cmd and "2048" in cmd, (
+            f"Pass {i} command must contain '-b 2048'; got: {cmd}"
+        )
+        # -b and 2048 must be adjacent
+        b_idx = cmd.index("-b")
+        assert cmd[b_idx + 1] == "2048", (
+            f"Pass {i}: expected '2048' after '-b'; got {cmd[b_idx+1]!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 51: non-zero ddrescue rc → ok=False, error logged
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_nonzero_rc_returns_false(db):
+    """A non-zero exit code from either ddrescue pass must cause _action_ddrescue
+    to return False (run ends as 'failed', not 'done') and write a clear ERROR
+    line to the log — not silently report 'finished'.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_51.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-rc-fail")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        pass_num = [0]
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+            pass_num[0] += 1
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            # Pass 2 simulates the unaligned-read-error failure (rc=1).
+            return (0 if pass_num[0] == 1 else 1), False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+        assert ok is False, (
+            "Non-zero exit code from pass 2 must cause _action_ddrescue to return False"
+        )
+        log_text = log_path.read_text(errors="replace")
+        assert "ERROR" in log_text and "rc=1" in log_text, (
+            f"Log must contain 'ERROR' and 'rc=1'; got excerpt: {log_text[-400:]!r}"
+        )

@@ -691,6 +691,29 @@ def _action_clear_files(
     return True
 
 
+def _run_ddrescuelog_summary(map_path: Path, log_file) -> None:
+    """Append ddrescuelog -t summary to the log pane.
+
+    Runs ddrescuelog only when the mapfile exists; falls back gracefully if
+    ddrescuelog is not installed or fails.
+    """
+    import subprocess
+    if not map_path.exists():
+        return
+    try:
+        result = subprocess.run(
+            ["ddrescuelog", "-t", str(map_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        output = (result.stdout + result.stderr).strip()
+        if output:
+            _write_log_line(log_file, f"\n--- ddrescuelog -t ---\n{output}")
+    except FileNotFoundError:
+        _write_log_line(log_file, "(ddrescuelog not installed — mapfile summary skipped)")
+    except Exception as exc:
+        _write_log_line(log_file, f"(ddrescuelog -t failed: {exc})")
+
+
 def _action_ddrescue(
     run_id: int,
     device_path: str,
@@ -700,27 +723,38 @@ def _action_ddrescue(
     session_factory,
     cancelled: threading.Event,
 ) -> bool:
-    """Two-pass ddrescue (fast + scrape).  Mapfile is always preserved."""
+    """Two-pass ddrescue (fast + scrape).  Mapfile is always preserved.
+
+    -b 2048 is required for optical media: without it direct I/O raises
+    "Unaligned read error" because the kernel defaults to 512-byte sectors.
+    A non-zero exit code from either pass is treated as a hard failure;
+    ddrescuelog -t summary is logged after each pass for visibility.
+    """
     _write_log_line(log_file, f"=== ddrescue pass 1 (fast) {device_path} -> {img_path} ===")
-    cmd1 = ["ddrescue", "-n", str(device_path), str(img_path), str(map_path)]
+    cmd1 = ["ddrescue", "-b", "2048", "-n", str(device_path), str(img_path), str(map_path)]
     rc1, was_cancelled = _stream_subprocess(
         run_id, cmd1, log_file, session_factory, cancelled, output_bytes_path=img_path,
     )
     if was_cancelled:
         return False
+    _run_ddrescuelog_summary(map_path, log_file)
+    if rc1 != 0:
+        _write_log_line(log_file, f"\nERROR: ddrescue pass 1 failed (rc={rc1})")
+        return False
 
     _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r3) {device_path} -> {img_path} ===")
-    cmd2 = ["ddrescue", "-d", "-r3", str(device_path), str(img_path), str(map_path)]
+    cmd2 = ["ddrescue", "-b", "2048", "-d", "-r3", str(device_path), str(img_path), str(map_path)]
     rc2, was_cancelled2 = _stream_subprocess(
         run_id, cmd2, log_file, session_factory, cancelled, output_bytes_path=img_path,
     )
     if was_cancelled2:
         return False
+    _run_ddrescuelog_summary(map_path, log_file)
+    if rc2 != 0:
+        _write_log_line(log_file, f"\nERROR: ddrescue pass 2 failed (rc={rc2})")
+        return False
 
-    if rc1 != 0 or rc2 != 0:
-        _write_log_line(log_file, f"ddrescue finished (rc1={rc1} rc2={rc2}) — check mapfile for unread sectors")
-    else:
-        _write_log_line(log_file, f"ddrescue finished successfully (rc1={rc1} rc2={rc2})")
+    _write_log_line(log_file, f"ddrescue completed successfully (pass 1 rc={rc1}, pass 2 rc={rc2})")
     return True
 
 
