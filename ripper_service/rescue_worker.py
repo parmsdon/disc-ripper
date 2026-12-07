@@ -25,7 +25,7 @@ from pathlib import Path
 
 from sqlalchemy import select as sa_select
 
-from common.models import Catalog, Disc, RescueRun, naive_utcnow
+from common.models import Catalog, Disc, DiscStatus, Drive, RescueRun, Setting, naive_utcnow
 from ripper_service.disc_id import compute_dvd_id
 
 logger = logging.getLogger(__name__)
@@ -38,12 +38,76 @@ _active_lock = threading.Lock()
 _active: dict = {}
 
 
+def _update_rescue_settings(session, cfg: dict) -> None:
+    """Write ripper-side rescue state to Settings so the API can read it.
+
+    Called each poll; updates three keys:
+      ripper_rescue_dir    — actual path if configured and exists, else ""
+      ripper_rescue_free_gb — free disk space as a decimal string, else ""
+      ripper_rescue_img    — abs path to ddrescue .img for the current disc, else ""
+    """
+    rescue_dir = cfg.get("storage", {}).get("rescue_dir") or ""
+
+    if rescue_dir and os.path.isdir(rescue_dir):
+        dir_value = rescue_dir
+        try:
+            st = os.statvfs(rescue_dir)
+            free_value = str(round(st.f_bavail * st.f_frsize / 1e9, 1))
+        except Exception:
+            free_value = ""
+    else:
+        dir_value = ""
+        free_value = ""
+
+    img_value = ""
+    if dir_value:
+        drive = session.scalars(
+            sa_select(Drive)
+            .where(Drive.env == "dev", Drive.active.is_(True))
+            .order_by(Drive.id)
+            .limit(1)
+        ).first()
+        if drive:
+            disc = session.scalars(
+                sa_select(Disc)
+                .where(
+                    Disc.drive_id == drive.id,
+                    Disc.status.in_([
+                        DiscStatus.queued, DiscStatus.ripping,
+                        DiscStatus.ripped, DiscStatus.error,
+                    ])
+                )
+                .order_by(Disc.created_at.desc())
+                .limit(1)
+            ).first()
+            if disc and disc.disc_fingerprint:
+                safe_fp = disc.disc_fingerprint.replace(":", "-")
+                img_path = Path(dir_value) / f"{disc.id}-{safe_fp}" / f"{disc.id}.img"
+                if img_path.exists():
+                    img_value = str(img_path)
+
+    for key, value in [
+        ("ripper_rescue_dir", dir_value),
+        ("ripper_rescue_free_gb", free_value),
+        ("ripper_rescue_img", img_value),
+    ]:
+        setting = session.get(Setting, key)
+        if setting:
+            if setting.value != value:
+                setting.value = value
+        else:
+            session.add(Setting(key=key, value=value))
+    session.commit()
+
+
 def process_rescue_runs(session, cfg: dict, session_factory) -> None:
     global _startup_done
 
     if not _startup_done:
         _do_startup_cleanup(session)
         _startup_done = True
+
+    _update_rescue_settings(session, cfg)
 
     # Handle cancel requests for the running action.
     with _active_lock:

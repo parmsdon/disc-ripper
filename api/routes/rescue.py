@@ -2,10 +2,13 @@
 Rescue tab API (dev-only).
 
 All endpoints return 403 when env != "dev".
+
+Log serving uses only the DB run.log tail — no log file I/O on the API host.
+Ripper-side state (rescue_dir path, free space, img present) is read from
+Settings written by rescue_worker._update_rescue_settings each poll.
 """
 
 import logging
-import os
 from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request
@@ -16,8 +19,6 @@ from common.models import Disc, Drive, JobStatus, RescueRun, RipJob, Setting, na
 logger = logging.getLogger(__name__)
 
 rescue_bp = Blueprint("rescue", __name__)
-
-_LOG_SERVE_BYTES = 65536  # max bytes per incremental log response
 
 
 def _require_dev():
@@ -72,10 +73,6 @@ def _active_rescue_count(session) -> int:
     ) or 0
 
 
-def _log_file_path(rescue_dir: str, disc_id: int, disc_fingerprint: str, run_id: int) -> Path:
-    safe_fp = (disc_fingerprint or "unknown").replace(":", "-")
-    return Path(rescue_dir) / f"{disc_id}-{safe_fp}" / f"run_{run_id}.log"
-
 
 @rescue_bp.route("/status", methods=["GET"])
 def rescue_status():
@@ -84,18 +81,25 @@ def rescue_status():
         return denied
 
     Session = current_app.config["DB_SESSION"]
-    cfg = current_app.config["DISCRIPPER_CFG"]
     session = Session()
 
-    rescue_dir = cfg.get("storage", {}).get("rescue_dir")
+    # Read ripper-reported state from Settings (written by rescue_worker each poll).
+    def _setting(key):
+        s = session.get(Setting, key)
+        return s.value if s else ""
+
+    rescue_dir = _setting("ripper_rescue_dir") or None
+    free_gb_str = _setting("ripper_rescue_free_gb")
+    free_gb = float(free_gb_str) if free_gb_str else None
+    img_exists = bool(_setting("ripper_rescue_img"))
 
     # --- Eligibility checks in priority order (no early returns) ---
     eligible = False
     eligibility_reason = None
 
-    # 0. rescue_dir must be configured on this host.
+    # 0. Ripper must have rescue_dir configured and accessible.
     if not rescue_dir:
-        eligibility_reason = "storage.rescue_dir not set in dev.yaml — configure it on the ripper host"
+        eligibility_reason = "storage.rescue_dir not configured on ripper — set it in dev.yaml on rimmer"
 
     # 1. Ripping must be stopped first.
     ripping_setting = session.get(Setting, "ripping_enabled")
@@ -164,13 +168,6 @@ def rescue_status():
     run_active = current_run is not None and current_run["status"] in ("pending", "running")
     enabled = eligible or run_active
 
-    # --- Files present check for Action 3 button state ---
-    img_exists = False
-    if disc and rescue_dir:
-        safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
-        img_path = Path(rescue_dir) / f"{disc.id}-{safe_fp}" / f"{disc.id}.img"
-        img_exists = img_path.exists()
-
     disc_data = None
     if disc:
         disc_data = {
@@ -181,14 +178,6 @@ def rescue_status():
             "error_message": disc.error_message,
             "status": disc.status.value,
         }
-
-    free_gb = None
-    if rescue_dir and os.path.isdir(rescue_dir):
-        try:
-            st = os.statvfs(rescue_dir)
-            free_gb = round(st.f_bavail * st.f_frsize / 1e9, 1)
-        except Exception:
-            pass
 
     return jsonify({
         "enabled": enabled,
@@ -204,12 +193,16 @@ def rescue_status():
 
 @rescue_bp.route("/log", methods=["GET"])
 def rescue_log():
+    """Serve run log content from the DB run.log tail.
+
+    The ripper keeps run.log current via _refresh_db_log. The API never
+    reads log files directly — the files live on the ripper machine.
+    """
     denied = _require_dev()
     if denied:
         return denied
 
     Session = current_app.config["DB_SESSION"]
-    cfg = current_app.config["DISCRIPPER_CFG"]
     session = Session()
 
     run_id_str = request.args.get("run_id")
@@ -225,30 +218,6 @@ def rescue_log():
         return jsonify({"error": f"rescue run {run_id} not found"}), 404
 
     done = run.status not in ("pending", "running")
-    rescue_dir = cfg.get("storage", {}).get("rescue_dir")
-
-    # Try to serve from the log file when rescue_dir is reachable from this host.
-    if rescue_dir and run.disc_id:
-        disc = session.get(Disc, run.disc_id)
-        if disc:
-            log_path = _log_file_path(rescue_dir, disc.id, disc.disc_fingerprint or "", run_id)
-            if log_path.exists():
-                try:
-                    with open(log_path, "rb") as f:
-                        f.seek(0, 2)
-                        total = f.tell()
-                        read_offset = max(0, min(offset, total))
-                        f.seek(read_offset)
-                        chunk = f.read(_LOG_SERVE_BYTES)
-                    text = chunk.decode("utf-8", errors="replace")
-                    new_offset = read_offset + len(chunk)
-                    return jsonify({"text": text, "offset": new_offset, "done": done})
-                except Exception as exc:
-                    logger.warning("rescue log file read error: %s", exc)
-                    # Fall through to DB fallback.
-
-    # DB fallback: used when rescue_dir is not on this host (API machine), when the
-    # log file does not exist (pre-launch failure), or when the file read fails.
     db_bytes = (run.log or "").encode("utf-8")
     safe_offset = max(0, min(offset, len(db_bytes)))
     chunk = db_bytes[safe_offset:]
@@ -266,7 +235,6 @@ def rescue_start():
         return denied
 
     Session = current_app.config["DB_SESSION"]
-    cfg = current_app.config["DISCRIPPER_CFG"]
     session = Session()
 
     body = request.get_json(silent=True) or {}
@@ -330,12 +298,12 @@ def rescue_clear_files():
         return denied
 
     Session = current_app.config["DB_SESSION"]
-    cfg = current_app.config["DISCRIPPER_CFG"]
     session = Session()
 
-    rescue_dir = cfg.get("storage", {}).get("rescue_dir")
+    ripper_dir = session.get(Setting, "ripper_rescue_dir")
+    rescue_dir = ripper_dir.value if (ripper_dir and ripper_dir.value) else None
     if not rescue_dir:
-        return jsonify({"error": "rescue_dir not configured"}), 500
+        return jsonify({"error": "rescue_dir not configured on ripper"}), 500
 
     rescue_drive = _get_rescue_drive(session)
     disc = _disc_in_drive(session, rescue_drive.id) if rescue_drive else None

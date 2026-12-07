@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 41 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 42 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -45,8 +45,9 @@ Scenarios:
  37.  rescue_find_disc_index_resolves_symlink – find_disc_index resolves DRV device field via realpath
  38.  rescue_prelaunch_failure_recorded_in_log – pre-launch failure writes error to run.log, never silent
  39.  rescue_makemkv_per_run_tmpdir        – _action_makemkv uses makemkv_tmp_<id>, cleans stale dirs, no -r
- 40.  rescue_log_api_db_fallback_file_missing – log endpoint falls back to DB when log file absent
- 41.  rescue_log_api_db_fallback_no_rescue_dir – log endpoint falls back to DB when rescue_dir not in cfg
+ 40.  rescue_log_api_db_only_file_missing    – log endpoint serves DB-only when log file absent
+ 41.  rescue_log_api_db_only_no_rescue_dir  – log endpoint serves DB-only when rescue_dir not in cfg
+ 42.  rescue_worker_updates_rescue_settings – _update_rescue_settings writes ripper state to Settings
 """
 import os
 import shutil
@@ -1525,58 +1526,13 @@ def test_rescue_makemkv_per_run_tmpdir(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 40: log API falls back to DB log when log file doesn't exist
+# Scenario 40: log endpoint is DB-only — no log file needed, no rescue_dir
 # ---------------------------------------------------------------------------
 
-def test_rescue_log_api_db_fallback_file_missing(flask_client):
-    """GET /api/rescue/log must return the DB run.log column when the log
-    file is absent (pre-launch failure that never created the file).
-    rescue_dir is configured here but points to an empty temp dir with no files.
-    """
-    _client, session, factory, drive_id, cfg_orig, root = flask_client
-
-    with tempfile.TemporaryDirectory() as rescue_dir:
-        from api.app import create_app as _mk_app
-        app = _mk_app("dev")
-        app.config["TESTING"] = True
-        app.config["DB_SESSION"] = factory
-        dev_cfg = dict(cfg_orig)
-        dev_cfg["environment"] = "dev"
-        dev_cfg["storage"] = dict(cfg_orig["storage"])
-        dev_cfg["storage"]["rescue_dir"] = rescue_dir
-        app.config["DISCRIPPER_CFG"] = dev_cfg
-
-        disc = make_disc(session, drive_id, fingerprint="fp-logfallback-40")
-        rescue_run = RescueRun(
-            disc_id=disc.id,
-            action="makemkv_direct",
-            status="failed",
-            log="FATAL: pre-launch error — rescue_dir missing\n",
-            env="test",
-            created_at=naive_utcnow(),
-        )
-        session.add(rescue_run)
-        session.flush()
-
-        with app.test_client() as c:
-            resp = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=0")
-        assert resp.status_code == 200, resp.data
-        data = resp.get_json()
-        assert "FATAL" in data["text"], (
-            f"DB log content must be returned when log file absent; got: {data['text']!r}"
-        )
-        assert data["done"] is True
-        assert data["offset"] > 0, "offset must advance past the returned content"
-
-
-# ---------------------------------------------------------------------------
-# Scenario 41: log API falls back to DB log when rescue_dir not in config
-# ---------------------------------------------------------------------------
-
-def test_rescue_log_api_db_fallback_no_rescue_dir(flask_client):
-    """GET /api/rescue/log must return the DB run.log column (not 500) when
-    rescue_dir is not configured — this is the normal state on the API machine
-    (ripperdev) which has no rescue_dir in its config.
+def test_rescue_log_api_db_only_file_missing(flask_client):
+    """GET /api/rescue/log always returns the DB run.log column.
+    No log file is required; the endpoint never does file I/O.
+    rescue_dir is NOT in cfg here — the endpoint must still return 200.
     """
     _client, session, factory, drive_id, cfg_orig, root = flask_client
 
@@ -1586,15 +1542,14 @@ def test_rescue_log_api_db_fallback_no_rescue_dir(flask_client):
     app.config["DB_SESSION"] = factory
     dev_cfg = dict(cfg_orig)
     dev_cfg["environment"] = "dev"
-    dev_cfg["storage"] = {k: v for k, v in cfg_orig["storage"].items() if k != "rescue_dir"}
     app.config["DISCRIPPER_CFG"] = dev_cfg
 
-    disc = make_disc(session, drive_id, fingerprint="fp-logfallback-41")
+    disc = make_disc(session, drive_id, fingerprint="fp-dblog-40")
     rescue_run = RescueRun(
         disc_id=disc.id,
         action="makemkv_direct",
         status="failed",
-        log="FATAL: rescue_dir not configured in dev.yaml storage section\n",
+        log="FATAL: pre-launch error — rescue_dir missing\n",
         env="test",
         created_at=naive_utcnow(),
     )
@@ -1603,11 +1558,111 @@ def test_rescue_log_api_db_fallback_no_rescue_dir(flask_client):
 
     with app.test_client() as c:
         resp = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=0")
-    assert resp.status_code == 200, (
-        f"Log endpoint must return 200 (not 500) when rescue_dir absent; got {resp.status_code}"
-    )
+    assert resp.status_code == 200, resp.data
     data = resp.get_json()
     assert "FATAL" in data["text"], (
-        f"DB log must be returned when rescue_dir not in config; got: {data['text']!r}"
+        f"DB log must be returned; got: {data['text']!r}"
     )
     assert data["done"] is True
+    assert data["offset"] > 0, "offset must advance past the returned content"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 41: incremental log polling stops after full DB log is delivered
+# ---------------------------------------------------------------------------
+
+def test_rescue_log_api_db_only_no_rescue_dir(flask_client):
+    """Log endpoint returns DB run.log, never fails due to missing rescue_dir.
+    Second request with offset = len(content) returns empty text and same offset.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    log_content = "FATAL: rescue_dir not configured in dev.yaml storage section\n"
+    disc = make_disc(session, drive_id, fingerprint="fp-dblog-41")
+    rescue_run = RescueRun(
+        disc_id=disc.id,
+        action="makemkv_direct",
+        status="failed",
+        log=log_content,
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+    session.flush()
+
+    with app.test_client() as c:
+        # First fetch returns full content.
+        r1 = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=0")
+        assert r1.status_code == 200, r1.data
+        d1 = r1.get_json()
+        assert "FATAL" in d1["text"]
+        assert d1["done"] is True
+        full_offset = d1["offset"]
+        assert full_offset == len(log_content.encode())
+
+        # Second fetch at full offset returns empty text.
+        r2 = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset={full_offset}")
+        d2 = r2.get_json()
+        assert d2["text"] == ""
+        assert d2["offset"] == full_offset
+
+
+# ---------------------------------------------------------------------------
+# Scenario 42: rescue_worker._update_rescue_settings writes ripper state to DB
+# ---------------------------------------------------------------------------
+
+def test_rescue_worker_updates_rescue_settings(db):
+    """_update_rescue_settings must write ripper_rescue_dir, ripper_rescue_free_gb,
+    and ripper_rescue_img Settings from the ripper's perspective:
+    - dir configured and exists → ripper_rescue_dir = path, free_gb non-empty
+    - dir not configured → ripper_rescue_dir = "", free_gb = ""
+    """
+    from ripper_service.rescue_worker import _update_rescue_settings
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        good_cfg = dict(cfg)
+        good_cfg["storage"] = dict(cfg["storage"])
+        good_cfg["storage"]["rescue_dir"] = rescue_dir
+
+        _update_rescue_settings(session, good_cfg)
+
+        dir_setting = session.get(Setting, "ripper_rescue_dir")
+        assert dir_setting is not None, "ripper_rescue_dir Setting must be written"
+        assert dir_setting.value == rescue_dir, (
+            f"ripper_rescue_dir must equal the configured path; got {dir_setting.value!r}"
+        )
+
+        free_setting = session.get(Setting, "ripper_rescue_free_gb")
+        assert free_setting is not None, "ripper_rescue_free_gb Setting must be written"
+        assert free_setting.value, "ripper_rescue_free_gb must be non-empty when dir exists"
+        try:
+            float(free_setting.value)
+        except ValueError:
+            raise AssertionError(
+                f"ripper_rescue_free_gb must be a numeric string; got {free_setting.value!r}"
+            )
+
+    # Dir no longer exists; call again with original cfg (no rescue_dir).
+    no_dir_cfg = dict(cfg)
+    no_dir_cfg["storage"] = {k: v for k, v in cfg["storage"].items() if k != "rescue_dir"}
+    _update_rescue_settings(session, no_dir_cfg)
+
+    dir_setting2 = session.get(Setting, "ripper_rescue_dir")
+    assert dir_setting2 is not None
+    assert dir_setting2.value == "", (
+        f"ripper_rescue_dir must be '' when rescue_dir not configured; got {dir_setting2.value!r}"
+    )
+    free_setting2 = session.get(Setting, "ripper_rescue_free_gb")
+    assert free_setting2.value == "", (
+        f"ripper_rescue_free_gb must be '' when dir not configured; got {free_setting2.value!r}"
+    )
