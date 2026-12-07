@@ -337,6 +337,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         run = session.get(RescueRun, run_id)
         if run is None:
             return
+        action = run.action
         disc = session.get(Disc, run.disc_id) if run.disc_id else None
         rescue_dir = cfg.get("storage", {}).get("rescue_dir")
         drives = cfg.get("drives", [])
@@ -348,13 +349,16 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         if not disc:
             _fail("disc not found — disc_id missing on rescue run")
             return
-        if not drives:
-            _fail("No drives configured — check dev.yaml drives section on the ripper machine")
-            return
-        device_path = drives[0].get("device")
-        if not device_path:
-            _fail("drives[0].device not set in config")
-            return
+        # clear_files only manipulates the work folder; no drive device needed.
+        device_path = None
+        if action != "clear_files":
+            if not drives:
+                _fail("No drives configured — check dev.yaml drives section on the ripper machine")
+                return
+            device_path = drives[0].get("device")
+            if not device_path:
+                _fail("drives[0].device not set in config")
+                return
 
         # --- Create work folder and log file ---
         safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
@@ -369,7 +373,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         catalog = session.get(Catalog, disc.catalog_id) if disc.catalog_id else None
         iso_name = _build_iso_name(disc, catalog)
         iso_path = work_folder / iso_name
-        action = run.action
 
         final_status = "failed"
         iso_path_result = None
@@ -377,12 +380,21 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
 
         with open(log_path, "ab") as log_file:
             _write_log_line(log_file, f"=== Rescue run {run_id}: action={action} ===")
-            _write_log_line(log_file, f"disc_id={disc.id} device={device_path}")
-            _write_log_line(log_file, f"iso_path={iso_path}")
+            if action == "clear_files":
+                _write_log_line(log_file, f"disc_id={disc.id} work_folder={work_folder}")
+            else:
+                _write_log_line(log_file, f"disc_id={disc.id} device={device_path}")
+                _write_log_line(log_file, f"iso_path={iso_path}")
             _write_log_line(log_file, "")
 
             try:
-                if action == "makemkv_direct":
+                if action == "clear_files":
+                    ok = _action_clear_files(
+                        run_id, work_folder, log_path, log_file, session_factory
+                    )
+                    final_status = "done" if ok else "failed"
+
+                elif action == "makemkv_direct":
                     ok, iso_path_result, fp_mismatch = _action_makemkv(
                         run_id, "disc", device_path, iso_path, work_folder,
                         disc, log_file, session_factory, cancelled, cfg,
@@ -573,6 +585,50 @@ def _action_makemkv(
 
     _write_log_line(log_file, f"\nISO ready: {iso_path}")
     return True, iso_path, fp_mismatch
+
+
+def _action_clear_files(
+    run_id: int,
+    work_folder: "Path",
+    log_path: "Path",
+    log_file,
+    session_factory,
+) -> bool:
+    """Delete the per-disc work folder and log what was removed.
+
+    Syncs the deletion log to the DB before rmtree so the pane shows what
+    was cleared even though the log file is inside the folder being deleted.
+    """
+    _write_log_line(log_file, f"=== Clearing rescue folder: {work_folder} ===")
+
+    # List items excluding the current run's log file (created moments ago).
+    items = [item for item in sorted(work_folder.iterdir()) if item != log_path]
+    if not items:
+        _write_log_line(log_file, "No prior rescue files found — nothing to clear.")
+    else:
+        for item in items:
+            kind = "dir" if item.is_dir() else "file"
+            size_str = ""
+            if item.is_file():
+                try:
+                    size_str = f" ({item.stat().st_size:,} bytes)"
+                except OSError:
+                    pass
+            _write_log_line(log_file, f"  {kind}: {item.name}{size_str}")
+        _write_log_line(log_file, f"Removing {len(items)} item(s).")
+
+    # Sync to DB BEFORE deletion — log_path lives inside work_folder.
+    log_file.flush()
+    _refresh_db_log(run_id, log_path, session_factory)
+
+    try:
+        shutil.rmtree(str(work_folder))
+    except Exception as exc:
+        logger.error("clear_files run %s: rmtree failed: %s", run_id, exc)
+        return False
+
+    # work_folder (including log_path) is now gone.
+    return True
 
 
 def _action_ddrescue(

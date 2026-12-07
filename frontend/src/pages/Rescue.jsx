@@ -9,6 +9,7 @@ const ACTION_LABELS = {
   makemkv_direct: "Action 1 — MakeMKV Direct",
   ddrescue: "Action 2 — ddrescue",
   makemkv_from_image: "Action 3 — MakeMKV from Image",
+  clear_files: "Clear Rescue Files",
 };
 
 const STATUS_RUNNING = new Set(["pending", "running"]);
@@ -143,7 +144,7 @@ export default function Rescue() {
     setActionPending(true);
     api
       .clearRescueFiles()
-      .then(() => { setLogText(""); logOffsetRef.current = 0; fetchStatus(); })
+      .then(() => fetchStatus())
       .catch((e) => setError(e.message))
       .finally(() => setActionPending(false));
   }

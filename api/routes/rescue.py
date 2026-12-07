@@ -9,7 +9,6 @@ Settings written by rescue_worker._update_rescue_settings each poll.
 """
 
 import logging
-from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func, select
@@ -293,17 +292,17 @@ def rescue_cancel(run_id: int):
 
 @rescue_bp.route("/files", methods=["DELETE"])
 def rescue_clear_files():
+    """Enqueue a clear_files rescue run on the ripper.
+
+    The ripper deletes the per-disc work folder and logs what it removed.
+    Returns 409 while another run is pending/running.
+    """
     denied = _require_dev()
     if denied:
         return denied
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
-
-    ripper_dir = session.get(Setting, "ripper_rescue_dir")
-    rescue_dir = ripper_dir.value if (ripper_dir and ripper_dir.value) else None
-    if not rescue_dir:
-        return jsonify({"error": "rescue_dir not configured on ripper"}), 500
 
     rescue_drive = _get_rescue_drive(session)
     disc = _disc_in_drive(session, rescue_drive.id) if rescue_drive else None
@@ -313,16 +312,15 @@ def rescue_clear_files():
     if _active_rescue_count(session) > 0:
         return jsonify({"error": "Cannot clear files while a rescue run is active"}), 409
 
-    safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
-    work_folder = Path(rescue_dir) / f"{disc.id}-{safe_fp}"
-    if not work_folder.exists():
-        return jsonify({"cleared": False, "reason": "No rescue folder exists for this disc"})
-
-    import shutil
-    try:
-        shutil.rmtree(str(work_folder))
-        logger.info("Cleared rescue folder: %s", work_folder)
-    except Exception as exc:
-        return jsonify({"error": f"Failed to clear folder: {exc}"}), 500
-
-    return jsonify({"cleared": True, "path": str(work_folder)})
+    run = RescueRun(
+        disc_id=disc.id,
+        drive_label=rescue_drive.label if rescue_drive else None,
+        action="clear_files",
+        status="pending",
+        env="dev",
+        created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.commit()
+    logger.info("Rescue clear_files run %s queued (disc=%s)", run.id, disc.id)
+    return jsonify({"run_id": run.id, "status": "pending"}), 202

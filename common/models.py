@@ -413,7 +413,7 @@ class RescueRun(Base):
     id = Column(Integer, primary_key=True)
     disc_id = Column(Integer, ForeignKey("discs.id", ondelete="SET NULL"), nullable=True)
     drive_label = Column(String, nullable=True)
-    # "makemkv_direct" | "ddrescue" | "makemkv_from_image" | "eject"
+    # "makemkv_direct" | "ddrescue" | "makemkv_from_image" | "clear_files"
     action = Column(String, nullable=False)
     # "pending" | "running" | "done" | "failed" | "cancelled" | "interrupted"
     status = Column(String, nullable=False, default="pending")

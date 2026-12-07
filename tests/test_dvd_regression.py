@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 42 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 45 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -48,6 +48,9 @@ Scenarios:
  40.  rescue_log_api_db_only_file_missing    – log endpoint serves DB-only when log file absent
  41.  rescue_log_api_db_only_no_rescue_dir  – log endpoint serves DB-only when rescue_dir not in cfg
  42.  rescue_worker_updates_rescue_settings – _update_rescue_settings writes ripper state to Settings
+ 43.  rescue_clear_files_enqueues_run       – API endpoint creates RescueRun(action=clear_files)
+ 44.  rescue_clear_files_refused_while_active – 409 when another run is pending/running
+ 45.  rescue_action_clear_files_removes_folder – _action_clear_files deletes folder and logs content
 """
 import os
 import shutil
@@ -1666,3 +1669,136 @@ def test_rescue_worker_updates_rescue_settings(db):
     assert free_setting2.value == "", (
         f"ripper_rescue_free_gb must be '' when dir not configured; got {free_setting2.value!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 43: rescue_clear_files API enqueues a RescueRun instead of deleting
+# ---------------------------------------------------------------------------
+
+def test_rescue_clear_files_enqueues_run(flask_client):
+    """DELETE /api/rescue/files must create a RescueRun(action=clear_files, status=pending)
+    and return 202 — it must NOT delete any files directly.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed a dev drive and associate the disc with it (endpoint queries env='dev').
+    dev_drive = Drive(device_path="/dev/sr_rescue_43", label="Rescue Drive 43",
+                      active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-clearfiles-43")
+
+    with app.test_client() as c:
+        resp = c.delete("/api/rescue/files")
+    assert resp.status_code == 202, resp.data
+    data = resp.get_json()
+    assert "run_id" in data, f"Expected run_id in response; got {data}"
+    assert data["status"] == "pending"
+
+    run = session.get(RescueRun, data["run_id"])
+    assert run is not None
+    assert run.action == "clear_files"
+    assert run.status == "pending"
+    assert run.disc_id == disc.id
+
+
+# ---------------------------------------------------------------------------
+# Scenario 44: rescue_clear_files returns 409 while another run is active
+# ---------------------------------------------------------------------------
+
+def test_rescue_clear_files_refused_while_active(flask_client):
+    """DELETE /api/rescue/files must return 409 when a rescue run is pending/running."""
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed a dev drive and disc so the endpoint reaches the active-run check.
+    dev_drive = Drive(device_path="/dev/sr_rescue_44", label="Rescue Drive 44",
+                      active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-clearfiles-44")
+    active_run = RescueRun(
+        disc_id=disc.id,
+        action="ddrescue",
+        status="running",
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    session.add(active_run)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.delete("/api/rescue/files")
+    assert resp.status_code == 409, (
+        f"Expected 409 while run is active; got {resp.status_code}: {resp.data}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 45: _action_clear_files removes the work folder and logs content
+# ---------------------------------------------------------------------------
+
+def test_rescue_action_clear_files_removes_folder(db):
+    """_action_clear_files must delete work_folder (including sub-items) and
+    log each item before deletion; the DB log must reflect what was removed.
+    """
+    from ripper_service.rescue_worker import _action_clear_files, _refresh_db_log
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        disc = make_disc(session, drive_id, fingerprint="fp-clearfiles-45")
+        session.flush()
+
+        run = RescueRun(
+            disc_id=disc.id,
+            action="clear_files",
+            status="running",
+            env="test",
+            created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        # Create a work folder with some prior rescue files.
+        safe_fp = "fp-clearfiles-45"
+        work_folder = Path(rescue_dir) / f"{disc.id}-{safe_fp}"
+        work_folder.mkdir(parents=True)
+        (work_folder / "some_file.iso").write_bytes(b"fake iso content")
+        (work_folder / "some_file.img").write_bytes(b"fake img content")
+        sub = work_folder / "makemkv_tmp_123"
+        sub.mkdir()
+        (sub / "VIDEO_TS").mkdir()
+
+        log_path = work_folder / f"run_{run.id}.log"
+        with open(log_path, "ab") as log_file:
+            ok = _action_clear_files(run.id, work_folder, log_path, log_file, factory)
+
+        assert ok is True, "clear_files must succeed"
+        assert not work_folder.exists(), (
+            "work_folder must be deleted after clear_files"
+        )
+
+        # DB log must mention the items that were there.
+        session.expire(run)
+        run_fresh = session.get(RescueRun, run.id)
+        assert run_fresh.log, "DB log must have been populated before deletion"
+        log_text = run_fresh.log
+        assert "some_file.iso" in log_text, f"ISO file must appear in log; got: {log_text!r}"
+        assert "some_file.img" in log_text, f"IMG file must appear in log; got: {log_text!r}"
+        assert "makemkv_tmp_123" in log_text, f"Sub-dir must appear in log; got: {log_text!r}"
