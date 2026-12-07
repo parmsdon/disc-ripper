@@ -527,7 +527,11 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
 
         # --- Validate pre-conditions (before log file exists) ---
         if not rescue_dir:
-            _fail("rescue_dir not configured in dev.yaml storage section")
+            env = cfg.get("environment", "dev")
+            _fail(
+                f"rescue_dir not configured — set storage.rescue_dir in "
+                f"{env}.yaml on rimmer (e.g. /projects/dvd_rescue_work/{env})"
+            )
             return
         if not disc:
             _fail("disc not found — disc_id missing on rescue run")
@@ -583,6 +587,11 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                         log_file, session_factory, cancelled,
                     )
                     final_status = "done" if ok else "failed"
+                    if ok and img_path.exists():
+                        try:
+                            iso_path_result = img_path.relative_to(Path(rescue_dir))
+                        except ValueError:
+                            iso_path_result = img_path
 
                 elif action == "make_iso_and_replace":
                     img_path = work_folder / f"{disc.id}.img"

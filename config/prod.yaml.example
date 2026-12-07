@@ -21,6 +21,10 @@ storage:
   # Use /var/tmp (survives reboots) and a prod-specific name — dev and prod
   # share the ripper host (rimmer) and must not share a scratch directory.
   scratch_dir: "/var/tmp/discripper_scratch_prod"
+  # ddrescue work folder on the RIPPER machine (not used on app/DB machine).
+  # dev and prod must use separate directories since they share rimmer.
+  # Must exist before starting a rescue action; the app does not create it.
+  rescue_dir: "/projects/dvd_rescue_work/prod"
 
 # Drive mappings - only relevant on the ripper machine (rimmer).
 # On the app/DB machine (ripper), leave this as an empty list.

@@ -110,7 +110,9 @@ def rescue_status():
     # 0. Ripper must have rescue_dir configured and accessible.
     if not rescue_dir:
         eligibility_reason = (
-            f"storage.rescue_dir not configured on ripper — set it in {env}.yaml on rimmer"
+            f"storage.rescue_dir not configured on ripper — "
+            f"set it in {env}.yaml on rimmer "
+            f"(e.g. /projects/dvd_rescue_work/{env})"
         )
 
     # 1. Ripping must be stopped first.
