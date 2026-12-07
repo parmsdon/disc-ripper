@@ -1,413 +1,509 @@
 # Rescue Tab — Specification
 
-> Status: **Draft** — not yet implemented.  
-> Scope: DEV-only rescue workflow + minimal PROD import extension.
+> Status: **Draft** — partial implementation in progress.  
+> Scope: Both prod and dev; each environment uses its own drives, database, and rescue_dir.
 
 ---
 
 ## 1. Overview
 
 The Rescue tab provides a last-resort recovery path for discs that the normal ripping
-pipeline could not read cleanly.  All rescue work (the slow, destructive, multi-hour
-ddrescue passes) happens in DEV, using the rescue drive attached there.  PROD changes
-are intentionally minimal: a fingerprint-aware legacy import path and a new `"rescue"`
-rip-quality value.  No cross-environment copying, no new services, no changes to the
-normal DVD or CD pipelines.
+pipeline could not read cleanly. It is available in both prod and dev; each environment
+operates entirely independently (no cross-environment copying, no shared state). The
+normal DVD and CD pipelines are unchanged.
 
 ---
 
-## 2. DEV — Rescue Tab
+## 2. Environment and Drive Selection
 
-### 2.1 Rescue drive
+### 2.1 Active drives and disc selection
 
-The rescue drive is the **first active drive with `env = 'dev'` in the `drives` table,
-ordered by `id`** (i.e. the first drive registered for the dev environment).  This is
-consistent with "drives[0] in `config/dev.yaml`" because `seed.py` inserts drives in
-config order.
-
-The table is used instead of the config file so that the API machine (ripperdev, which
-runs with `drives: []` in its own config) resolves the same drive row as the ripper
-machine (rimmer, which seeded the row).  Hard-coding a device path is never acceptable.
-
-If no active drive with `env = 'dev'` exists in the table, the tab is disabled with the
-reason "No rescue drive configured."
-
-### 2.2 Tab enable / disable
-
-The tab is enabled only when **both** conditions hold simultaneously:
+The Rescue tab operates on the disc currently in a drive for the current environment.
+It is enabled only when **all three** conditions hold:
 
 | Condition | Detail |
 |-----------|--------|
-| Dev ripping is stopped | `ripping_enabled = false` in the `settings` table |
-| A rescue-eligible disc is in the rescue drive | The disc in the rescue drive (§2.1) has been fingerprinted **and** its **most recent completed `RipJob`** (status `done` or `error`) has `outcome = "failed"` or `outcome = "dirty"` |
+| Ripping is stopped | `ripping_enabled = false` in the `settings` table |
+| Exactly one active drive has a disc | Among all active drives with `env = <current_env>`, exactly one has a Disc row associated with it |
+| That disc is rescue-eligible | The disc's status/quality is Failed, Not ripped (cancelled), Dirty, or Rescued |
 
-> **Eligibility rule:** A disc is eligible if and only if its most recently-completed rip job has `outcome IN ("failed", "dirty")`.  Discs whose last job was `"clean"`, `"rescue"`, or `"cancelled"`, and discs with no completed jobs, are not eligible.  This check is intentionally independent of `disc.status`.
+**Drive resolution:** determined from the `drives` table (not the config file), so the
+API machine (which may run with `drives: []`) resolves the same row seeded by the ripper.
 
-#### Disabled tab behaviour
+### 2.2 Rescue-eligible disc criteria
 
-When conditions are not met, the **tab link itself** is replaced by an unclickable,
-greyed-out element.  There is no disabled-state page content — the tab is simply not
-selectable.  A hover tooltip on the element shows the reason (see check order below).
+| Status / Quality | UI label | Eligible? |
+|---|---|---|
+| `status=error` | Failed | Yes |
+| `status=cancelled` | Not ripped | Yes |
+| `status=ripped`, `rip_quality=dirty` | Dirty | Yes |
+| `status=ripped`, `rip_quality=rescued` | Rescued | Yes — can be improved |
+| Any clean / done state | — | No |
 
-If the user is already on the Rescue tab when it becomes disabled, the UI automatically
-navigates them to Drive Status.
+A disc with `rip_quality = "rescued"` stays eligible so it can be improved in a later
+session.
 
-**Exception:** while any `rescue_run` row has `status IN ("pending", "running")`, the
-tab remains enabled regardless of all other conditions, so the user can always watch the
-running action and cancel it.
+### 2.3 Tab enable / disable
+
+**Disabled state:** the tab link is replaced by a greyed-out, unclickable element with
+a hover tooltip showing the first failing check in this order:
+
+0. `rescue_dir` not configured: `"storage.rescue_dir not configured on ripper — set it in <env>.yaml on rimmer"`
+1. Ripping running: `"Stop ripping first to start a rescue session."`
+2. Multiple drives have discs: `"Multiple drives have discs — eject all but one."`
+3. No disc in any drive: `"No disc in any drive."`
+4. Disc not yet fingerprinted: `"Disc not yet fingerprinted — wait for the next poll."`
+5. Disc not eligible: `"Disc in drive is already clean — no rescue needed."`
+
+**Exception:** while any `rescue_run` row for the current env has
+`status IN ("pending", "running")`, the tab stays enabled so the user can always watch
+progress and cancel.
+
+If the user is already on the Rescue tab when it becomes disabled (and no run is active),
+the UI navigates them to Drive Status.
 
 The tab re-evaluates every 2 s.
 
-#### Tooltip reason check order
-
-The first failing check in this sequence is what the tooltip shows:
-
-0. **rescue_dir missing** — `storage.rescue_dir not configured on ripper — set it in dev.yaml on rimmer`.
-   Must be set in `config/dev.yaml` on the **ripper machine** (rimmer).  The ripper reports
-   whether it is set and exists via the `ripper_rescue_dir` DB Setting, updated each poll.
-   The API reads this Setting — it does **not** inspect its own config for rescue_dir.
-   Log content is served from the DB `run.log` tail only; no log files are read by the API.
-1. **Ripping running** — "Start a rescue session by stopping ripping first."
-2. **No rescue drive** — "No rescue drive configured."
-3. **No disc** — "No disc in rescue drive."
-4. **Not attempted** — "Disc in rescue drive has not been attempted by the normal pipeline yet."
-   (This also covers the intermediate "not yet fingerprinted" state.)
-5. **Not failed/dirty** — "Disc in rescue drive is already clean — no rescue needed."
-
 #### Collision guard
 
-While any `rescue_run` row has `status IN ("pending", "running")`:
-- `PUT /api/settings/ripping-enabled` with `ripping_enabled: true` returns HTTP 409.
-- `start_eligible_rip_jobs` skips any queued rip job for the rescue drive.
+While any active rescue run exists (status pending/running):
+- `PUT /api/settings/ripping-enabled` with `ripping_enabled: true` → HTTP 409.
+- `start_eligible_rip_jobs` skips queued rip jobs for drives in the same environment.
 
-### 2.3 Tab content when enabled
+---
 
-When enabled, the top of the tab shows the **disc's DEV record**:
+## 3. Rescue Work Folder Layout
 
-- Working title (`temp_name`) and My Movies match title + year (if any).
-- Last failure details: `disc.error_message`, last `rip_log_events` entry for this
-  disc, `rip_quality` ("Dirty" or "Failed").
-- Full path of the rescue work folder for this disc (see §2.5), even if no rescue
-  output exists yet.
+**`rescue_dir`** is set in `config/<env>.yaml` on the ripper machine
+(`storage.rescue_dir`). Recommended values:
 
-Nothing rescue-related appears in any other tab.
+```
+dev:  /projects/dvd_rescue_work/dev
+prod: /projects/dvd_rescue_work/prod
+```
 
-### 2.4 Rescue actions
+The ripper reports its configured rescue_dir (and whether it exists) via the
+`ripper_rescue_dir` DB Setting, updated each poll. The API reads this Setting; it does
+not inspect its own config for rescue_dir. Free space is reported via
+`ripper_rescue_free_gb`.
 
-Four actions are available, each running one or more external tools against the rescue
-drive.  Only one action may run at a time.
+**Per-disc subfolder:** `<rescue_dir>/<disc_id>-<safe_fingerprint>/`  
+`safe_fingerprint` replaces every `:` with `-`
+(e.g. `ifo:8c690a14d030a797` → `ifo-8c690a14d030a797`).
 
-#### Action 1 — MakeMKV direct backup
+**Files within the per-disc subfolder:**
 
-**Try this first.**  It is the fastest path and handles most CSS-protected discs without
-needing a raw image.
+| File | Description |
+|------|-------------|
+| `disc.img` | ddrescue raw image (keyed by disc, not drive) |
+| `disc.map` | ddrescue mapfile (always preserved; enables drive-to-drive resumption) |
+| `run_<id>.log` | Per-run stdout+stderr |
+| `<Title> [<Year>] (<safe_fp>).iso` | Final decrypted ISO after Make ISO & replace |
+| `makemkv_tmp_<run_id>.iso` | Temporary ISO during Make ISO & replace; removed on success or failure |
 
-Steps (run sequentially with no timeout):
+**Stored paths:** `rescue_runs.iso_path` stores the path **relative to `rescue_dir`**.
+Moving rescue storage to a new disk is then a config change plus moving the folder. The
+API assembles the display path as `<rescue_dir>/<relative_path>`.
 
-1. Run `makemkvcon backup --decrypt disc:N <tmp_iso>` where `N` is determined by
-   scanning which MakeMKV device index corresponds to `drives[0].device_path`
-   (reuse `find_disc_index` from `makemkv_worker.py`).  `<tmp_iso>` is a temporary
-   file `makemkv_tmp_<run_id>.iso` inside the per-disc rescue work folder.
-   MakeMKV v2.0 writes the ISO directly to this path.
+**Existing files:** disc 2197's image and mapfile at `/projects/dvd_rescue_work/`
+must be moved into the new per-env layout
+(`/projects/dvd_rescue_work/dev/2197-<safe_fp>/`) rather than deleted. This is a
+one-time manual step listed in the implementation plan.
 
-2. On success, rename `<tmp_iso>` to the final ISO name (see §2.6).  No mkisofs step.
+---
 
-Any stale `makemkv_tmp_*.iso` files from prior runs are removed before starting.
+## 4. ddrescue Action
 
-The resulting file is a standard `.iso` image.
+### 4.1 CSS unlock
 
-#### Action 2 — ddrescue raw image
+Before the ddrescue passes, run a quick `makemkvcon --scan disc:N` where `N` is the
+MakeMKV device index for the drive (resolved via `find_disc_index`, same as the existing
+rip path). This authenticates the drive for CSS-protected discs, allowing ddrescue to
+read the scrambled sectors. Scan output is streamed to the log pane. If the scan exits
+non-zero, log a warning but continue to the ddrescue passes (some discs are not
+CSS-protected).
 
-**Use this when Action 1 fails.**  CSS discs need the drive authenticated before
-ddrescue can read the scrambled sectors; if the disc is CSS-protected, run Action 1
-first to authenticate the drive, then run Action 2.
+### 4.2 ddrescue passes
 
-A single button runs **two passes** against the same mapfile:
+A single **ddrescue** button runs two passes back-to-back against the same mapfile,
+with no timeout:
 
 **Pass 1** (fast, no-scrape):
 ```
-ddrescue -n <device> <disc>.img <disc>.map
+ddrescue -b 2048 -n --mapfile-interval=10 <device> disc.img disc.map
 ```
 
 **Pass 2** (slow scrape, up to 3 retries on bad sectors):
 ```
-ddrescue -d -r3 <device> <disc>.img <disc>.map
+ddrescue -b 2048 -d -r3 --mapfile-interval=10 <device> disc.img disc.map
 ```
 
-Both passes run to completion without a time limit, back-to-back in a single action.
-The mapfile (`<disc>.map`) is the persistent state for this disc.  It is **always
-preserved** on completion, failure, or cancel, so re-clicking the button resumes from
-where the previous run left off (ddrescue reads the existing mapfile automatically).
+`-b 2048` is required for optical media (avoids "Unaligned read error" with direct I/O).  
+`--mapfile-interval=10` keeps the mapfile fresh for the progress panel (§7) without
+significant performance impact.
 
-The UI shows free space available in the rescue work folder before starting this action.
-If space is below 10 GB, a warning is displayed; the user can proceed anyway.
+The mapfile is **always preserved** on completion, failure, or cancel. Re-clicking
+the button resumes from where the previous run left off (ddrescue reads the existing
+mapfile automatically).
 
-#### Action 3 — MakeMKV from ddrescue image
+Non-zero exit code from either pass: log `ERROR: ddrescue pass N failed (rc=X)` and set
+`rescue_run.status = "failed"`.
 
-**Use this after Action 2** to decrypt the raw image.
+`ddrescuelog -t` summary is logged after each pass (falls back gracefully if not
+installed).
 
-The button is greyed with "Run ddrescue first" if `<disc>.img` does not exist.
+### 4.3 Unreadable bytes
 
-Steps (run sequentially with no timeout):
+After both passes complete (or on failure/cancel with a mapfile present), parse the
+mapfile and write `rescue_run.ddrescue_unreadable_bytes` = total bytes in sectors whose
+status is not `+` (rescued). This is the per-run figure used in the drive history pills
+and quality comparison.
 
-1. Run `makemkvcon backup --decrypt iso:<disc>.img <tmp_iso>` where `<tmp_iso>` is
-   `makemkv_tmp_<run_id>.iso` inside the per-disc rescue work folder.
-   MakeMKV v2.0 writes the ISO directly to this path.
+**Methodology note (shown as a tooltip in the tab):**
+> ddrescue counts any unreadable sector on the disc, including areas outside video files.
+> dvdbackup counts only zero-filled blocks within files it copied. The comparison is
+> slightly conservative against ddrescue.
 
-2. On success, rename `<tmp_iso>` to the final ISO name (see §2.6).  No mkisofs step.
+### 4.4 Cancel
 
-The raw `.img` file and `.map` file are **not removed** after Action 3 succeeds.
-
-#### Action 4 — Eject
-
-Eject the disc from the rescue drive (`eject /dev/<drive>`).  Disables the tab until a
-new eligible disc is inserted.
-
-### 2.5 Live output pane
-
-Every action (1–3) streams **raw stdout + stderr** as the tool produces it, displayed
-in a scrolling pre-formatted text pane.  No progress parsing, no percentage bar, no ETA.
-
-**No timeout of any kind.**  Actions run until all tool steps exit or the user cancels.
-
-A **Cancel** button is always visible while an action is running.  Clicking it sends
-`SIGTERM` to the current tool process (5 s grace period, then `SIGKILL`), exactly like
-`_terminate_process` in `job_rollback.py`.  The mapfile is preserved on cancel so the
-ddrescue run can be resumed later.
-
-Next to the Cancel button, the **current size of the primary output file** is shown
-(e.g. "3.42 GB"), updated each status poll.  For Actions 1 and 3, the growing `.iso`
-file is used; for Action 2, the ddrescue `.img` file.  The size is read from
-`rescue_runs.output_bytes` (updated by the ripper every ~2 s via file `stat()` — no
-tool-output parsing).  The final size remains visible after the run completes.
-
-#### Log architecture
-
-- **On disk:** full raw stdout+stderr written to `<rescue_dir>/<disc_id>-<safe_fp>/run_<run_id>.log`.  This file is the authoritative record and is never truncated.
-- **In DB:** `rescue_runs.log` holds the last 50 KB of *CR-processed* output (carriage returns collapsed — `\r` overwrites are resolved to their final value, so the pane never floods with thousands of intermediate progress lines).  Updated every ~2 seconds while a tool runs.
-- **UI fetch:** the UI polls `GET /api/rescue/log?run_id=N&offset=M`, which reads from the raw log file and returns new bytes since offset `M`.  The UI processes `\r` characters in JavaScript before display.  This is incremental: only the delta is transferred on each poll, not the whole log.
-
-#### Fingerprint verification
-
-After Actions 1 and 3 produce a finished ISO (after the rename to the final name), `compute_dvd_id` is run against it.
-If the computed fingerprint does not match `disc.disc_fingerprint`, a prominent
-warning is shown in the tab:
-
-> ⚠ Fingerprint mismatch — prod import will refuse this ISO  
-> Disc fingerprint: `ifo:8c690a14d030a797`  
-> ISO fingerprint: `ifo:b8e9f001b2c3d4e5`
-
-The mismatch is also written to `rescue_runs.fingerprint_mismatch = true` and logged to the log file.
-
-#### Startup cleanup
-
-When the ripper service starts, any `rescue_runs` row with `status = "running"` is
-immediately marked `status = "interrupted"`.  The raw image and mapfile are preserved, so
-the user can re-click the ddrescue button to resume from where it left off (ddrescue reads its mapfile automatically).
-
-### 2.6 Output naming and location
-
-**Rescue work folder root:** configured as `storage.rescue_dir` in `dev.yaml`
-(e.g. `/projects/dvd_rescue_work`).  This path is on **local disk on the ripper
-machine** — not NFS — to avoid mapfile corruption if the network drops during a
-multi-hour ddrescue pass.  The directory must exist before the tab is used; the
-app does not create it.  The user moves the finished ISO to PROD
-`dvd_store/legacy/` manually.
-
-**Per-disc subfolder:** `<rescue_dir>/<disc_id>-<safe_fingerprint>/` where
-`safe_fingerprint` encodes the disc's `disc_fingerprint` for filesystem use (see §2.7).
-
-**Finished ISO name:** `<Title> [<Year>] (<safe_fingerprint>).iso`
-
-- `Title` and `Year` come from the My Movies catalog match (if one exists); otherwise
-  `Title = disc.temp_name` and `Year` is omitted.
-- `safe_fingerprint` is computed as described in §2.7.
-- Example: `Monsters vs. Aliens [2009] (ifo-8c690a14d030a797).iso`
-
-The page shows the full absolute path to the ISO after each action completes.
-
-### 2.7 Fingerprint encoding for filenames
-
-The canonical disc fingerprint format is `ifo:<16-char-hex>`, e.g.
-`ifo:8c690a14d030a797` (produced by `compute_dvd_id` in `disc_id.py`).  The `:` is
-not safe in filenames on all systems.
-
-**Encoding rule:** replace every `:` with `-`.  Since neither the prefix (`ifo`) nor
-the hex digest (`[0-9a-f]{16}`) ever contains `-`, this is fully reversible.
-
-| Canonical | Filename-safe |
-|---|---|
-| `ifo:8c690a14d030a797` | `ifo-8c690a14d030a797` |
-
-**Reverse rule (import side):** replace every `-` in the parenthesised token with `:`.
-
-**Detection regex** (applied to the filename before `.iso`):
-`\(([a-zA-Z0-9-]{6,})\)$` — matches the token in parentheses at the end of the stem.
-
-### 2.8 Cleanup
-
-Rescue work folders, raw images, and mapfiles are **kept indefinitely** until the user
-clears them.  The UI shows a "Clear rescue files" button per disc that removes the
-entire per-disc subfolder.  There is no automatic expiry.
-
-The rescue work folder is entirely separate from the normal datastore layout
-(`dvd_store/`, `cd_store/`, `scratch/`) and must not be touched by any other service
-or script.
-
-### 2.9 Rescue API access control
-
-All `/api/rescue/*` endpoints return HTTP 403 when `cfg["environment"] != "dev"`.
-This applies even if a client somehow bypasses the hidden tab.
-
-Migration `0046_rescue_runs` creates the empty `rescue_runs` table in **all environments** (including prod) so schema migrations stay synchronised.  The table remains empty in prod under normal operation.
-
-### 2.10 Logging (DEV)
-
-All rescue actions write events to `rip_log_events` in DEV, using the existing schema
-(`disc_id`, `drive_label`, `working_title`, `event_type`, `outcome`, `elapsed_seconds`,
-`detail`).
-
-New `event_type` values:
-
-| event_type | When written | `outcome` | `detail` |
-|---|---|---|---|
-| `rescue_started` | Action begins | method: `"makemkv_direct"` / `"ddrescue"` / `"makemkv_from_image"` | — |
-| `rescue_completed` | All steps exit 0 | same | **absolute** path to the finished ISO |
-| `rescue_cancelled` | User cancels | same | elapsed seconds at cancel |
-| `rescue_failed` | Any step exits non-zero | same | last line of stderr (≤ 300 chars) |
+The Cancel button sends SIGTERM (5 s grace, then SIGKILL) to the current ddrescue
+process. The mapfile and partial image are preserved. The run is marked `cancelled`.
 
 ---
 
-## 3. PROD — Minimal Changes
+## 5. Per-Disc Drive History
 
-### 3.1 Fingerprint-aware legacy import
+The image and mapfile are **keyed by disc** (not by drive). Running ddrescue on the same
+disc in a different drive resumes from the existing mapfile, filling in sectors the
+previous drive could not read.
 
-The existing bulk import path (`scripts/bulk_import.py`) is extended with optional
-fingerprint matching.  All existing behaviour for files **without** a fingerprint token
-in the filename is unchanged.  No new UI action is added.
+Every ddrescue run is kept in `rescue_runs` permanently, even after files are cleared.
+Each row captures `drive_label`, `created_at`, and `ddrescue_unreadable_bytes`.
 
-**Detection:** a filename matches the rescue naming convention if it contains the token
-described in §2.7 immediately before `.iso`.  For example:
-
-```
-Monsters vs. Aliens [2009] (ifo-8c690a14d030a797).iso
-```
-
-**Fingerprint verification:** compute the ISO's own fingerprint with `compute_dvd_id`.
-If it differs from the fingerprint decoded from the filename, **refuse the import** and
-write a log entry:
+**Display:** one pill per drive this disc has been ddrescue'd in, using the unreadable
+bytes from that drive's **most recent** run, in chronological order (oldest first):
 
 ```
-Skipped <filename>: filename fingerprint ifo:8c690a14d030a797 does not match
-computed fingerprint ifo:b8e9f001b2c3d4e5 — file may be corrupted or mislabelled.
+[ Drive 1 · 7 Dec · 1.25 MB bad ]   [ Drive 2 · 8 Dec · 0.80 MB bad ]
 ```
 
-**Disc matching:** if fingerprints agree, search PROD `discs` for an existing row with
-`disc_fingerprint = <computed_fingerprint>`.
+- The drive the disc is **currently in** is highlighted.
+- Active drives in this environment that have not yet attempted this disc are shown as
+  dim pills: `[ Drive 2 · untried ]`.
+- If a run is in progress, the current drive's pill shows a live counter from the
+  progress panel (§7) instead of a fixed byte count.
 
-| Existing disc status / quality | Action |
-|---|---|
-| `status = cancelled` (Not ripped) | Import into this disc record (see §3.2) |
-| `status = queued` and `rip_quality IS NULL` (Unripped — never attempted) | Import into this disc record (see §3.2) |
-| `status = error` (Failed) | Import into this disc record (see §3.2) |
-| `status = ripped` and `rip_quality = "dirty"` (Dirty) | Import into this disc record, with ISO replacement (see §3.3) |
-| Any other status (`ripped/clean`, `protected`, `done`, `encoding`, `identifying`, `ripped/rescue`) | Skip: "Disc #N already has status <X>/<quality> — rescue import skipped" |
-| No matching disc found | Skip: "No disc with fingerprint <fp> found in PROD — rescue import skipped" |
+---
 
-A file without a fingerprint token behaves exactly as today (new `Disc` row,
-`imported = true`, no fingerprint matching).
+## 6. Quality Comparison
 
-### 3.2 Importing into an existing disc record
+Once `disc.img` exists (i.e. any ddrescue run for this disc has produced an image,
+even partial), the status panel shows a quality comparison:
 
-For all matched disc statuses except Dirty (which also requires replacement — see §3.3):
+| Source | Figure |
+|--------|--------|
+| Rescue | `ddrescue_unreadable_bytes` from the most recent completed ddrescue run |
+| Existing rip | `unreadable_bytes` from the most recent completed rip job |
 
-1. Copy the ISO file to `dvd_store/raw/<disc_id>/` (same layout as a normal rip).
-2. Update the existing `Disc` row:
-   - `raw_path` = new ISO path (relative to datastore root)
-   - `rip_quality` = `"rescue"`
-   - `imported` = `true`
-   - `imported_filename` = original filename
-   - `status` = `ripped`
-   - `error_message` = `NULL`
-   - `rip_method` = `NULL`
-   - `needs_rerip` = `false`
-3. Write a `rescue_imported` event to `rip_log_events` (see §3.5).
-4. Queue encode jobs via `create_encode_jobs`, **respecting the `name_confirmed` gate**
-   (same behaviour as a normal rip completion).
+Display example:
+```
+Rescue:    0.80 MB bad
+Existing:  2.14 MB lost (dvdbackup)   → Already better ✓
+```
 
-Do **not** create a new `Disc` row.  Do **not** clear `disc_fingerprint`, `temp_name`,
-`catalog_id`, or any identification data already on the row.
+If `rip_job.unreadable_bytes` is NULL: `"Existing: unknown (⚠ comparison unavailable)"`.
 
-### 3.3 Dirty disc ISO replacement
+---
 
-For a matched disc with `rip_quality = "dirty"`:
+## 7. Progress Panel
 
-1. **Copy the new ISO first** (step 1 of §3.2).  If the copy fails, abort — do not
-   touch the existing ISO or encodes.
-2. Only after the copy succeeds: cancel or invalidate all existing `EncodeJob` rows for
-   this disc (same logic as `invalidate_encode_jobs_for_rerip`).
-3. Delete the ISO file(s) previously at `disc.raw_path` (the old dirty ISO).
-4. Continue with §3.2 steps 2–4.
+The progress panel sits **above** the raw output pane (which is collapsible; collapsed
+by default when no run is active). It is shown whenever a ddrescue run exists for the
+current disc (running, done, failed, or cancelled).
 
-For Failed, Cancelled, and Unripped discs there is no prior ISO or encode to remove;
-steps 2–3 are skipped.
+The panel reads from the **mapfile**, not from ddrescue's screen output. The
+rescue_worker parses the mapfile periodically (whenever it changes, via `inotify` or a
+short poll) and writes the results to `rescue_run` columns in the DB:
 
-### 3.4 New `"rescue"` rip quality value
+| Column | Type | Description |
+|--------|------|-------------|
+| `mapfile_total_bytes` | BigInteger | Total disc size from the mapfile |
+| `mapfile_rescued_bytes` | BigInteger | Bytes in `+` (rescued) status |
+| `mapfile_bad_bytes` | BigInteger | Bytes confirmed unreadable |
+| `mapfile_phase` | VARCHAR(20) | `copying` / `trimming` / `scraping` / `retrying` / `done` |
+| `mapfile_updated_at` | DateTime | When the mapfile was last parsed by the worker |
 
-Add `"rescue"` as a valid value for `Disc.rip_quality` (a plain `String` column; no
-enum migration required).
+**Frontend-computed from successive polls:**
+- Read rate: Δ`mapfile_rescued_bytes` / Δtime
+- Time since rescued bytes last increased: compare successive `mapfile_rescued_bytes`
 
-**Catalogue display (PROD DVD Catalogue):**
+**Progress panel content:**
 
-- Quality badge: `✦ Rescue` in a distinct colour (suggest amber-orange, visually
-  similar to the Dirty badge but clearly different).  The `✦` symbol is distinct from
-  `◇` used by Legacy.
-- **Priority:** a rescued disc with `imported = true` renders `✦ Rescue`, not
-  `◇ Legacy`.  The `"rescue"` quality check must come **before** the `imported` check
-  in the badge rendering logic.
-- Filter: a new "Rescue" button in the Quality filter row, alongside Clean / Dirty /
-  Failed / Legacy.
+1. **Phase:** e.g. `"Copying (pass 1 of 2)"` / `"Scraping (pass 2 of 2)"`.
 
-**Re-insertion behaviour:** a disc with `rip_quality = "rescue"` is treated the same as
-`"clean"` on re-insertion — `would_rerip = False`, no automatic re-rip.  The normal
-pipeline does not touch a rescued disc unless the user explicitly queues a manual retry.
+2. **Progress bar + summary:**  
+   Bar sections: rescued (green) / confirmed bad (red) / untried (grey).  
+   Text: `"84.3% rescued · 0.80 MB bad · 1.2 GB still to try"`
 
-### 3.5 PROD import logging
+3. **Live comparison:**
+   `"Rescue: 0.80 MB bad  ·  Existing: 2.14 MB lost  →  Already better ✓"`  
+   (or `"No usable rip"` / `"Unknown"` when no comparison is available.)
 
-When a rescue import completes successfully, write a `rescue_imported` event to
-`rip_log_events` on the matched disc:
+4. **Timing:** `"Elapsed: 23 min  ·  Rate: 4.2 MB/s  ·  Last progress: 2 min ago"`
+   - "Last progress" turns amber after 5 minutes, red after 15 minutes.
+   - Red: show hint `"This drive can't read the remaining area — consider Cancel and trying another drive."` No automatic timeout is applied.
+
+5. **Disc map:** Thin horizontal bar across the full disc width, coloured by sector
+   status: green = rescued, red = confirmed bad, grey = untried.
+
+6. **Make ISO & replace** button (see §8), shown whenever `disc.img` exists regardless
+   of whether a run is currently active.
+
+---
+
+## 8. Make ISO & Replace
+
+A **manual button** enabled only when `disc.img` exists **and** one of:
+- The disc has no usable rip (Failed, Not ripped, Cancelled), OR
+- `ddrescue_unreadable_bytes` < `rip_job.unreadable_bytes` for the most recent runs, OR
+- `rip_job.unreadable_bytes` is NULL (shows inline warning: `"Existing rip quality unknown — replace at your own risk"`)
+
+Otherwise greyed with a hover reason, e.g.:
+`"Rescue (1.2 MB bad) is worse than existing rip (0.4 MB lost) — cannot replace."`
+
+This action runs as a `make_iso_and_replace` rescue run on the ripper.
+
+### 8.1 Steps
+
+1. **Decrypt:**  
+   `makemkvcon backup --decrypt iso:disc.img makemkv_tmp_<run_id>.iso`  
+   MakeMKV v2.0 writes the ISO directly to the given path. Stream output to the log pane.
+   Show decrypt progress as `output_bytes / img_size × 100%`.
+
+2. **Fingerprint check:**  
+   Run `compute_dvd_id` against the new ISO. If the result does not match
+   `disc.disc_fingerprint`, write `fingerprint_mismatch = true`, show a prominent
+   warning, remove the tmp ISO, and **stop** — do not replace.
+
+3. **Replace:**
+   a. Copy the new ISO to `dvd_store/raw/<disc_id>/` on the datastore.
+      Copy first; only after success proceed to step b.
+   b. Invalidate/delete all existing EncodeJob rows for this disc (same as
+      `invalidate_encode_jobs_for_rerip`).
+   c. Delete the old ISO at `disc.raw_path` (if any).
+   d. Update `Disc`:
+      - `raw_path` = new ISO path
+      - `rip_quality` = `"clean"` if `ddrescue_unreadable_bytes == 0`, else `"rescued"`
+      - `rip_method` = `"ddrescue"`
+      - `status` = `ripped`
+      - `error_message` = NULL
+      - `needs_rerip` = false
+   e. Queue encode jobs (respecting `name_confirmed` gate).
+   f. Write `rescue_imported` event to `rip_log_events` (see §8.2).
+
+4. **Cleanup:**
+   - `rip_quality = "clean"` → delete `disc.img` and `disc.map` (fully recovered).
+   - `rip_quality = "rescued"` → **keep** `disc.img` and `disc.map` so a later drive
+     can build on them.
+   - Remove `makemkv_tmp_<run_id>.iso` on success or failure.
+
+**Progress display during Make ISO & replace:** show each step as it completes:  
+`✓ Decrypted · Checking fingerprint… · ✓ Fingerprint OK · ✓ ISO replaced · ✓ Encodes queued`
+
+If copy fails at step 3a: abort — do not touch the existing ISO or encodes.
+
+### 8.2 `rescue_imported` log event
 
 | Field | Value |
 |---|---|
 | `event_type` | `"rescue_imported"` |
 | `disc_id` | matched disc's id |
 | `outcome` | `"rescue"` |
-| `detail` | `"filename=<filename>; fingerprint=<fp>; previous status=<X>, quality=<Y>"` |
-
-### 3.6 Regression tests to add
-
-| Test | Suite | What it asserts |
-|---|---|---|
-| `test_rescue_import_into_failed_disc` | DVD | Matching fingerprint, `status=error` → disc becomes `ripped/rescue`, `imported=true`, ISO path set, `rescue_imported` event written |
-| `test_rescue_import_into_cancelled_disc` | DVD | `status=cancelled` → same result |
-| `test_rescue_import_into_unripped_disc` | DVD | `status=queued`, `rip_quality=NULL` → same result |
-| `test_rescue_import_into_dirty_disc_replaces_iso` | DVD | `rip_quality=dirty` → new ISO copied first; then old encodes invalidated, old ISO removed; encodes re-queued |
-| `test_rescue_import_dirty_copy_failure_leaves_disc_unchanged` | DVD | Copy step fails → old ISO and encodes untouched, disc still dirty |
-| `test_rescue_import_fingerprint_mismatch_refused` | DVD | Filename fingerprint ≠ computed fingerprint → import refused, logged, no disc row changed |
-| `test_rescue_import_no_matching_disc_skipped` | DVD | Fingerprint not in DB → skipped with log |
-| `test_rescue_import_clean_disc_skipped` | DVD | `rip_quality=clean` → skipped with log |
-| `test_rescue_quality_no_rerip_on_reinsertion` | DVD | `rip_quality=rescue` → `would_rerip=False` on `_find_existing_disc` |
-| `test_rescue_no_fingerprint_behaves_as_before` | DVD | Filename without fingerprint token → existing import path unchanged |
-| `test_rescue_badge_takes_precedence_over_legacy` | UI | A disc with `imported=true` and `rip_quality="rescue"` renders `✦ Rescue` badge, not `◇ Legacy` |
+| `detail` | `"rescue_bad=N; existing_lost=M (or unknown); previous status=X, quality=Y"` |
 
 ---
 
-## 4. Out of Scope (noted for future reference)
+## 9. Quality Values
 
-- A `"unrecoverable"` disc status for discs that failed rescue and should not be
-  retried.  Would require a new `DiscStatus` enum value and catalogue treatment.
-- Manually reverting a rescued disc back to `error` status after reviewing the ISO.
-- Automated cross-environment transfer (copying the ISO from DEV to PROD directly).
-- Rescue of CDs — ddrescue and MakeMKV are DVD/Blu-ray tools; imperfect CD tracks are
-  handled by cdparanoia re-rip.
-- Blu-ray support (future; would use `makemkvcon` with a Blu-ray device).
+| Scenario | `rip_quality` | `rip_method` | Catalogue pill |
+|----------|--------------|--------------|---------------|
+| Make ISO & replace → 0 unreadable bytes | `"clean"` | `"ddrescue"` | `✓ Clean · ddrescue` |
+| Make ISO & replace → >0 unreadable bytes | `"rescued"` | `"ddrescue"` | `✦ Rescued` (amber) |
+
+**`"rescued"` quality:**
+- **Not** a re-rip trigger: treated the same as `"clean"` on re-insertion
+  (`would_rerip = False`).
+- **Still eligible** for the Rescue tab (see §2.2) so it can be improved later.
+- Catalogue pill: `✦ Rescued` in amber, distinct from `⚠ Dirty` (orange-red) and
+  `◇ Legacy` (grey).
+- **Badge priority:** the `"rescued"` check comes before the `imported` check in the
+  badge rendering logic, so a rescued-imported disc shows `✦ Rescued`, not `◇ Legacy`.
+- **Quality filter:** a new `Rescued` button in the catalogue quality filter row.
+
+---
+
+## 10. Lost Bytes for Pipeline Rips
+
+### 10.1 dvdbackup rips (`rip_method = "dvdbackup"`)
+
+At job completion in `job_starter.py`, parse all `padding N blocks` lines from the
+dvdbackup log. Sum N × 2048 bytes = `rip_job.unreadable_bytes`. If no such lines appear,
+`unreadable_bytes = 0`.
+
+### 10.2 MakeMKV rips (`rip_method = "makemkv"`)
+
+Examine MakeMKV log for failed-read messages. If a reliable byte count can be extracted,
+write it; otherwise leave `unreadable_bytes = NULL`. NULL means unknown, not zero.
+
+### 10.3 Backfill script
+
+`scripts/backfill_unreadable_bytes.py` (not a migration):
+- Reads all `rip_job` rows with `unreadable_bytes IS NULL` and an existing stored log.
+- Parses `padding N blocks` from stored logs.
+- `--dry-run`: prints disc id, job id, computed bytes; no writes.
+- `--apply`: updates the rows.
+- Run separately on dev and prod.
+
+### 10.4 Catalogue display
+
+When `rip_job.unreadable_bytes` is known, the catalogue Dirty pill becomes:
+
+```
+⚠ Dirty · dvdbackup · 2.14 MB lost
+```
+
+Title attribute (tooltip) shows exact bytes. When unknown: `⚠ Dirty · dvdbackup`
+(no `· N MB lost`).
+
+The catalogue API returns `disc_unreadable_bytes` (from the most recent completed rip
+job) alongside existing fields.
+
+---
+
+## 11. Output Pane
+
+**Terminal semantics** when building the DB log tail (applied by the ripper before
+storing in `rescue_runs.log`):
+- `\r` (carriage return): return to start of current line (overwrite in-place).
+- `ESC[nA` (cursor-up n lines): move up n lines (overwriting previous content).
+- Other ANSI escape codes: stripped.
+
+This prevents ddrescue's status block from flooding the pane as thousands of intermediate
+lines.
+
+**Incremental fetch** (`GET /api/rescue/log?run_id=N&offset=M`):
+- Response includes `total_bytes` (total bytes written to the DB log since run start)
+  and `reset` (boolean). If `reset = true`, the UI clears accumulated text and restarts
+  at offset 0. This handles the case where the stored tail was trimmed between polls.
+
+**Style:** 14 px monospace, line-height 1.4, `#f5d76e` text on `#0a0a0a` background.
+
+The pane is **collapsible** (collapsed by default when no run is active).
+
+---
+
+## 12. API Changes
+
+### 12.1 Remove 403 guard
+
+Remove `_require_dev()` / HTTP 403 guard from all `/api/rescue/*` endpoints.
+
+### 12.2 `/api/rescue/status` additions
+
+Additional fields in the response:
+
+```json
+{
+  "drive_history": [
+    {
+      "drive_label": "Drive 1",
+      "run_date": "2026-12-07",
+      "unreadable_bytes": 1310720,
+      "is_current_drive": true
+    }
+  ],
+  "untried_drives": ["Drive 2"],
+  "existing_rip_unreadable_bytes": 2244608,
+  "existing_rip_method": "dvdbackup",
+  "rescue_dir_free_gb": 42.1,
+  "current_run": {
+    "mapfile_total_bytes": 7340032000,
+    "mapfile_rescued_bytes": 7338721280,
+    "mapfile_bad_bytes": 1310720,
+    "mapfile_phase": "scraping",
+    "mapfile_updated_at": "2026-12-07T14:23:00",
+    "ddrescue_unreadable_bytes": null
+  }
+}
+```
+
+### 12.3 `/api/rescue/start` changes
+
+- Remove `makemkv_direct` and `makemkv_from_image` from valid actions.
+- Add `make_iso_and_replace` as a valid action.
+- Drive query uses current env (`cfg["environment"]`) instead of hardcoded `"dev"`.
+- `RescueRun.env` set from `cfg["environment"]`.
+
+### 12.4 Enable condition change
+
+Replace the existing check (`last completed rip job outcome in ("failed", "dirty")`)
+with the broader eligibility criteria in §2.2 (Failed / Not ripped / Dirty / Rescued).
+
+---
+
+## 13. Shared-Code Changes (require approval before implementation)
+
+| Component | Change | Risk |
+|-----------|--------|------|
+| `common/models.py` | `RipJob.unreadable_bytes` BigInteger nullable | Low — additive |
+| `common/models.py` | `RescueRun.ddrescue_unreadable_bytes` BigInteger nullable | Low — additive |
+| `common/models.py` | `RescueRun.mapfile_total_bytes`, `mapfile_rescued_bytes`, `mapfile_bad_bytes` BigInteger nullable (×3) | Low — additive |
+| `common/models.py` | `RescueRun.mapfile_phase` VARCHAR(20) nullable | Low — additive |
+| `common/models.py` | `RescueRun.mapfile_updated_at` DateTime nullable | Low — additive |
+| `common/models.py` | `Disc.rip_quality = "rescued"` | Low — string value, no enum migration |
+| Alembic migration (new) | Add all columns above | Low |
+| `ripper_service/job_starter.py` | Parse `padding N blocks` → `rip_job.unreadable_bytes` at job completion | Medium — approved in principle; shared completion path |
+| `api/routes/catalog.py` | Add `disc_unreadable_bytes` to catalogue response | Low — additive |
+| `api/routes/catalog.py` | Add `"rescued"` quality filter | Low — additive |
+| `api/routes/discs.py` | Remove fingerprint-in-filename Legacy import rule entirely | Medium — removes existing behaviour |
+
+---
+
+## 14. Regression Tests
+
+New scenarios to add (all `test_dvd_regression.py` unless noted):
+
+| # | Test | What it asserts |
+|---|------|-----------------|
+| 52 | `test_rescue_tab_enabled_in_prod` | Rescue status endpoint returns 200 (not 403) in prod env |
+| 53 | `test_rescue_enabled_one_drive_dirty` | Exactly one active drive with dirty disc → tab enabled |
+| 54 | `test_rescue_disabled_multiple_drives_with_discs` | Two active drives with discs → tab disabled, reason includes "multiple" |
+| 55 | `test_rescue_eligible_rescued_disc` | Disc with `rip_quality=rescued` is eligible |
+| 56 | `test_rescue_ddrescue_includes_css_unlock_scan` | ddrescue action runs `makemkvcon --scan` before passes |
+| 57 | `test_rescue_drive_history_pills` | ddrescue runs on two drives → two drive history entries in status response |
+| 58 | `test_rescue_quality_comparison_better` | `ddrescue_unreadable_bytes` < `rip_job.unreadable_bytes` → `already_better=True` in response |
+| 59 | `test_rescue_quality_comparison_unknown` | `rip_job.unreadable_bytes IS NULL` → `existing_rip_unreadable_bytes=None` |
+| 60 | `test_rescue_make_iso_replace_cleans_disc` | 0 unreadable bytes → `rip_quality=clean`, img+map deleted |
+| 61 | `test_rescue_make_iso_replace_rescued_disc` | >0 unreadable bytes → `rip_quality=rescued`, img+map kept |
+| 62 | `test_rescue_make_iso_replace_fp_mismatch_stops` | Fingerprint mismatch → `fingerprint_mismatch=True`, disc unchanged |
+| 63 | `test_rescue_make_iso_replace_copy_fail_leaves_disc` | Copy fails at step 3a → disc unchanged, old ISO intact |
+| 64 | `test_rescue_make_iso_replace_disabled_when_worse` | rescue worse than existing rip → endpoint returns 409 or 400 |
+| 65 | `test_rescue_unreadable_bytes_dvdbackup_parsing` | Log with `padding 512 blocks` → `unreadable_bytes = 1048576` |
+| 66 | `test_rescue_mapfile_progress_written_to_db` | Worker parses mapfile → `mapfile_*` columns updated on run row |
+| 67 | `test_rescue_disc_img_relative_path` | `iso_path` stored relative to `rescue_dir` |
+| 68 | `test_rescue_quality_no_rerip_rescued_disc` | `rip_quality=rescued` → `would_rerip=False` on re-insertion |
+| 69 | `test_rescue_catalogue_dirty_pill_shows_mb_lost` (UI) | Dirty disc with known `unreadable_bytes` → pill shows `N MB lost` |
+| 70 | `test_rescue_catalogue_rescued_filter` (UI) | Rescued quality filter includes rescued disc |
+| 71 | `test_rescue_badge_rescued_before_legacy` (UI) | `imported=True` + `rip_quality=rescued` → `✦ Rescued`, not `◇ Legacy` |
+
+Delete: `test_rescue_endpoints_return_403_in_prod`
+
+---
+
+## 15. Out of Scope
+
+- Rescue of CDs — cdparanoia re-rip handles imperfect CD tracks.
+- Blu-ray support.
+- Automated cross-environment transfer.
+- `"unrecoverable"` disc status.
+- Reverting a rescued disc back to error status.

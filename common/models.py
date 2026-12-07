@@ -353,6 +353,9 @@ class RipJob(Base):
     dvdbackup_seconds = Column(Float,  nullable=True)
     makemkv_seconds   = Column(Float,  nullable=True)
     iso_size_bytes    = Column(BigInteger, nullable=True)
+    # Sum of zero-filled bytes in the ISO (dvdbackup: padding N blocks × 2048;
+    # MakeMKV: from failed-read log lines where measurable; NULL = unknown).
+    unreadable_bytes  = Column(BigInteger, nullable=True)
 
     disc = relationship("Disc", back_populates="rip_jobs")
     drive = relationship("Drive", back_populates="rip_jobs")
@@ -407,29 +410,39 @@ class RipLogEvent(Base):
 
 
 class RescueRun(Base):
-    """A single rescue action against the rescue drive (dev-only)."""
+    """A single rescue action on the rescue drive (available in both envs)."""
     __tablename__ = "rescue_runs"
 
     id = Column(Integer, primary_key=True)
     disc_id = Column(Integer, ForeignKey("discs.id", ondelete="SET NULL"), nullable=True)
     drive_label = Column(String, nullable=True)
-    # "makemkv_direct" | "ddrescue" | "makemkv_from_image" | "clear_files"
+    # "ddrescue" | "make_iso_and_replace" | "clear_files"
     action = Column(String, nullable=False)
     # "pending" | "running" | "done" | "failed" | "cancelled" | "interrupted"
     status = Column(String, nullable=False, default="pending")
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
-    # Last LOG_TAIL_BYTES of processed output (CR-collapsed). Full raw log is on disk.
+    # Last LOG_TAIL_BYTES of CR/ANSI-processed output. Full raw log is on disk.
     log = Column(Text, default="", nullable=True)
     cancel_requested = Column(Boolean, default=False, nullable=False)
+    # Stored relative to rescue_dir so storage can be moved without DB changes.
     iso_path = Column(String, nullable=True)
-    # True when mkisofs fingerprint doesn't match disc_fingerprint.
     fingerprint_mismatch = Column(Boolean, default=False, nullable=False)
-    # Current size of the primary output file in bytes (updated every ~2 s while running).
-    # Action 1/3: growing .iso; Action 2: ddrescue .img.
+    # Current size of the primary output file (ddrescue: .img; make_iso: .iso).
     output_bytes = Column(BigInteger, nullable=True)
     env = Column(String, nullable=False, default="dev")
     created_at = Column(DateTime, default=naive_utcnow, nullable=False)
+
+    # Bytes in unreadable sectors after ddrescue completes (NULL until then).
+    ddrescue_unreadable_bytes = Column(BigInteger, nullable=True)
+
+    # Live mapfile progress (written by the worker every ~10 s while ddrescue runs).
+    mapfile_total_bytes    = Column(BigInteger, nullable=True)
+    mapfile_rescued_bytes  = Column(BigInteger, nullable=True)
+    mapfile_bad_bytes      = Column(BigInteger, nullable=True)
+    # copying | trimming | scraping | retrying | done
+    mapfile_phase          = Column(String(20), nullable=True)
+    mapfile_updated_at     = Column(DateTime, nullable=True)
 
     disc = relationship("Disc", foreign_keys=[disc_id])
 
