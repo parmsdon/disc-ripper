@@ -50,13 +50,24 @@ def _drive_disc_pairs(session, env: str):
     return drives, occupied
 
 
-def _disc_eligible(disc) -> bool:
-    """True if the disc's status/quality makes it rescue-eligible."""
+def _disc_eligible(disc, last_rip_job=None) -> bool:
+    """True if the disc's current rip result makes rescue worthwhile.
+
+    Eligibility is based on what actually happened to the disc, not on its
+    current workflow status.  A disc that is 'queued' for a re-rip because
+    ripping is stopped is still eligible if its last rip was bad.
+    """
+    # Rip quality is the definitive signal when present.
+    if disc.rip_quality in ("dirty", "rescued"):
+        return True
+    # Terminal states where no usable rip exists.
     if disc.status == DiscStatus.error:
         return True
     if disc.status == DiscStatus.cancelled:
         return True
-    if disc.status == DiscStatus.ripped and disc.rip_quality in ("dirty", "rescued"):
+    # Last completed job was dirty or failed (covers cases where rip_quality
+    # may not yet have been written, e.g. after a failed MakeMKV run).
+    if last_rip_job and last_rip_job.outcome in ("dirty", "failed"):
         return True
     return False
 
@@ -136,8 +147,12 @@ def rescue_status():
         eligibility_reason = "Disc not yet fingerprinted — wait for the next poll."
 
     # 5. Disc must be rescue-eligible (Failed / Not ripped / Dirty / Rescued).
+    # Fetch the last completed rip job now so _disc_eligible can inspect it.
+    # A disc that is 'queued' for a re-rip while ripping is stopped is still
+    # eligible if its last completed rip was dirty or failed.
+    last_rip_for_eligibility = _last_completed_rip_job(session, disc.id) if disc else None
     if eligibility_reason is None:
-        if _disc_eligible(disc):
+        if _disc_eligible(disc, last_rip_for_eligibility):
             eligible = True
         else:
             eligibility_reason = "Disc in drive is already clean — no rescue needed."

@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 62 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 63 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -68,6 +68,7 @@ Scenarios:
  60.  rescue_status_has_existing_rip_fields       – /api/rescue/status includes existing_rip_unreadable_bytes and existing_rip_method
  61.  dvd_catalogue_includes_disc_unreadable_bytes – /api/catalog/dvd-catalogue returns disc_unreadable_bytes per disc
  62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued filters to rescued-quality discs only
+ 63.  rescue_eligible_despite_queued_rerip         – dirty disc with queued re-rip job → rescue tab enabled
 """
 import os
 import shutil
@@ -2789,4 +2790,64 @@ def test_dvd_catalogue_rescued_quality_filter(flask_client):
     )
     assert disc_clean.id not in ids, (
         f"Clean disc {disc_clean.id} must NOT appear in ?quality=rescued; got ids: {ids}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 63: dirty disc with a queued re-rip job → rescue tab must be enabled
+# ---------------------------------------------------------------------------
+
+def test_rescue_eligible_despite_queued_rerip(flask_client):
+    """Inserting a dirty disc while ripping is stopped creates a queued re-rip
+    job and sets disc.status = 'queued'.  Rescue eligibility must be based on
+    the rip result (rip_quality or last completed rip), not the current status,
+    so the tab must still be enabled.
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+    app = client.application
+
+    # Seed rescue_dir so eligibility check 0 passes.
+    s = session.get(Setting, "ripper_rescue_dir")
+    if s:
+        s.value = "/projects/dvd_rescue_work/dev"
+    else:
+        session.add(Setting(key="ripper_rescue_dir", value="/projects/dvd_rescue_work/dev"))
+
+    # flask_client cfg has environment="test", so drives must use env="test".
+    drv = Drive(device_path="/dev/sr_test63", label="Drive T63", active=True, env="test")
+    session.add(drv)
+    session.flush()
+
+    disc = Disc(
+        type=DiscType.dvd,
+        drive_id=drv.id,
+        disc_fingerprint="fp-63-dirty",
+        volume_label="USUAL_SUSPECTS",
+        temp_name="The Usual Suspects",
+        status=DiscStatus.queued,     # re-rip queued after insertion
+        rip_quality="dirty",          # from previous rip
+        rip_method="dvdbackup",
+    )
+    session.add(disc)
+    session.flush()
+
+    # Queued re-rip job (created on disc insertion while ripping was stopped).
+    queued_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drv.id,
+        status=JobStatus.queued,
+        created_at=naive_utcnow(),
+    )
+    session.add(queued_job)
+    session.commit()
+
+    resp = client.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["enabled"] is True, (
+        f"Rescue tab must be enabled for dirty disc with queued re-rip; "
+        f"reason={data.get('reason')!r}, enabled={data['enabled']}"
+    )
+    assert data.get("reason") is None or "clean" not in (data.get("reason") or ""), (
+        f"Reason must not say 'clean'; got {data.get('reason')!r}"
     )

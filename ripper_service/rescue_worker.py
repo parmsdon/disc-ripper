@@ -30,7 +30,7 @@ from common.config import get_store_path
 from common.encode_invalidation import invalidate_encode_jobs_for_rerip
 from common.encode_queue import create_encode_jobs
 from common.models import (
-    Catalog, Disc, DiscStatus, Drive, DiscType,
+    Catalog, Disc, DiscStatus, Drive, DiscType, JobStatus,
     RescueRun, RipJob, Setting, naive_utcnow,
 )
 from ripper_service.disc_id import compute_dvd_id
@@ -925,6 +925,21 @@ def _action_make_iso_and_replace(
                 logger.info("Rescue make_iso: queued %d encode job(s) for disc %s", n, disc_id)
         except Exception:
             logger.exception("Rescue make_iso: encode job creation failed — replace stands")
+
+        # Cancel any queued re-rip job so starting ripping later doesn't
+        # re-rip the now-rescued disc.
+        from sqlalchemy import select as _sa_select2
+        queued_rip_jobs = sess.scalars(
+            _sa_select2(RipJob).where(
+                RipJob.disc_id == disc_id,
+                RipJob.status == JobStatus.queued,
+            )
+        ).all()
+        for qjob in queued_rip_jobs:
+            qjob.status = JobStatus.cancelled
+            qjob.error_message = "Cancelled: disc replaced by rescue make_iso_and_replace"
+            _write_log_line(log_file, f"Cancelled queued rip job {qjob.id} for disc {disc_id}")
+            logger.info("Rescue make_iso: cancelled queued rip job %s for disc %s", qjob.id, disc_id)
 
         sess.commit()
     except Exception as exc:
