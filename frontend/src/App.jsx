@@ -134,7 +134,7 @@ export default function App() {
   }, [env]);
 
   useEffect(() => {
-    if (env !== "dev") return;
+    if (env === null) return;
     function pollRescueStatus() {
       api.getRescueStatus()
         .then((d) => {
@@ -271,27 +271,26 @@ export default function App() {
                 {tab.label}
               </NavLink>
             ))}
-            {env === "dev" && (
-              rescueEnabled
-                ? (
-                  <NavLink
-                    to="/rescue"
-                    className={({ isActive }) => `tab-link${isActive ? " active" : ""}`}
-                  >
-                    Rescue
-                  </NavLink>
-                )
-                : (
-                  <span
-                    className="tab-link"
-                    style={{ opacity: 0.45, cursor: "not-allowed" }}
-                    title={rescueDisabledReason || "Rescue not available"}
-                    aria-disabled="true"
-                  >
-                    Rescue
-                  </span>
-                )
-            )}
+            {rescueEnabled
+              ? (
+                <NavLink
+                  to="/rescue"
+                  className={({ isActive }) => `tab-link${isActive ? " active" : ""}`}
+                >
+                  Rescue
+                </NavLink>
+              )
+              : (
+                <span
+                  className="tab-link"
+                  style={{ opacity: 0.45, cursor: "not-allowed" }}
+                  title={rescueDisabledReason || "Rescue not available"}
+                  aria-disabled="true"
+                >
+                  Rescue
+                </span>
+              )
+            }
           </div>
           <div className="nav-services">
             <NavServiceStatus
@@ -324,7 +323,7 @@ export default function App() {
             <Route path="/library" element={<Library />} />
             <Route path="/import" element={<Import />} />
             <Route path="/drive-health" element={<DriveHealth />} />
-            {env === "dev" && <Route path="/rescue" element={<Rescue />} />}
+            <Route path="/rescue" element={<Rescue />} />
           </Routes>
         </main>
       </div>

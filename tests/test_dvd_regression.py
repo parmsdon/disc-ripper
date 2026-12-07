@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 52 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 55 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -38,7 +38,7 @@ Scenarios:
  30.  rescue_quality_no_rerip_on_reinsertion – rip_quality=rescue → no auto re-rip on reinsertion
  31.  rescue_run_does_not_count_toward_max_rippers – RescueRun in running state ≠ RipJob slot
  32.  start_ripping_refused_during_rescue_run – PUT ripping-enabled=true while rescue active → 409
- 33.  rescue_endpoints_return_403_in_prod  – rescue API endpoints return 403 when env=prod
+ 33.  rescue_tab_enabled_in_prod           – rescue status endpoint returns 200 (not 403) in prod
  34.  rescue_interrupted_on_startup        – rescue_worker marks running runs as interrupted at startup
  35.  rescue_status_drive_found_via_db     – rescue drive resolved from DB (env=dev) even with empty cfg drives
  36.  rescue_status_check_order_ripping_first – ripping-running reason takes priority over no-drive reason
@@ -58,6 +58,9 @@ Scenarios:
  50.  rescue_ddrescue_b2048_in_both_passes          – -b 2048 present in pass 1 and pass 2 commands
  51.  rescue_ddrescue_nonzero_rc_returns_false       – non-zero ddrescue exit code → ok=False, error in log
  52.  rescue_unreadable_bytes_dvdbackup_parsing      – _finish_success parses padding K blocks → unreadable_bytes = K×2048
+ 53.  rescue_tab_enabled_in_prod                    – rescue status endpoint returns 200 (not 403) in prod env
+ 54.  rescue_enabled_one_drive_dirty                – exactly one active drive with dirty disc → tab enabled
+ 55.  rescue_disabled_multiple_drives_with_discs    – two active drives with discs → tab disabled, reason "multiple"
 """
 import os
 import shutil
@@ -1231,11 +1234,13 @@ def test_start_ripping_refused_during_rescue_run(flask_client):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 33: rescue endpoints return 403 in prod
+# Scenario 33: rescue status endpoint returns 200 in prod (no 403 gate)
 # ---------------------------------------------------------------------------
 
-def test_rescue_endpoints_return_403_in_prod(flask_client):
-    """All /api/rescue/* endpoints must return 403 when env=prod."""
+def test_rescue_tab_enabled_in_prod(flask_client):
+    """GET /api/rescue/status must return 200 in prod — the tab is not gated
+    to dev-only.  Each environment uses its own drives, DB, and rescue_dir.
+    """
     client, session, factory, drive_id, cfg_orig, root = flask_client
 
     from api.app import create_app as _create_flask_app
@@ -1247,16 +1252,12 @@ def test_rescue_endpoints_return_403_in_prod(flask_client):
     app.config["DISCRIPPER_CFG"] = prod_cfg
 
     with app.test_client() as c:
-        for method, path in [
-            ("GET", "/api/rescue/status"),
-            ("POST", "/api/rescue/start"),
-            ("POST", "/api/rescue/999/cancel"),
-            ("DELETE", "/api/rescue/files"),
-        ]:
-            resp = c.open(path, method=method, json={}, content_type="application/json")
-            assert resp.status_code == 403, (
-                f"{method} {path} must return 403 in prod; got {resp.status_code}"
-            )
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, (
+        f"Rescue status must return 200 in prod; got {resp.status_code}: {resp.data}"
+    )
+    data = resp.get_json()
+    assert "enabled" in data, f"Response must have 'enabled' key; got {data}"
 
 
 # ---------------------------------------------------------------------------
@@ -1346,8 +1347,8 @@ def test_rescue_status_drive_found_via_db(flask_client):
 # ---------------------------------------------------------------------------
 
 def test_rescue_status_check_order_ripping_first(flask_client):
-    """When ripping is enabled and no dev drive is in the DB, the returned
-    reason must mention stopping ripping — not 'No rescue drive configured'.
+    """When ripping is enabled and no dev drive has a disc, the returned
+    reason must mention stopping ripping — not 'No disc in any drive'.
     Ripping check (#1) must precede drive check (#2) in the priority order.
     """
     client, session, factory, drive_id, cfg_orig, root = flask_client
@@ -1360,6 +1361,13 @@ def test_rescue_status_check_order_ripping_first(flask_client):
     dev_cfg["environment"] = "dev"
     dev_cfg["drives"] = []
     app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed rescue_dir so check 0 (rescue_dir) passes; only ripping check fires.
+    s = session.get(Setting, "ripper_rescue_dir")
+    if s:
+        s.value = "/projects/dvd_rescue_work/dev"
+    else:
+        session.add(Setting(key="ripper_rescue_dir", value="/projects/dvd_rescue_work/dev"))
 
     # Enable ripping (no dev drive seeded — drive check would fire if order wrong).
     ripping_setting = session.get(Setting, "ripping_enabled")
@@ -1737,7 +1745,7 @@ def test_rescue_clear_files_refused_while_active(flask_client):
         disc_id=disc.id,
         action="ddrescue",
         status="running",
-        env="test",
+        env="dev",  # must match app env so _active_rescue_count(session, "dev") finds it
         created_at=naive_utcnow(),
     )
     session.add(active_run)
@@ -2208,4 +2216,116 @@ def test_rescue_unreadable_bytes_dvdbackup_parsing(db):
     assert job_after.unreadable_bytes == expected_bytes, (
         f"Expected {expected_bytes} unreadable bytes from two padding lines; "
         f"got {job_after.unreadable_bytes!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 53: rescue status returns 200 in prod (no env gate)
+# (Test body is test_rescue_tab_enabled_in_prod above — scenario 33 was
+#  repurposed; this entry tracks that it now lives where 33 was.)
+# ---------------------------------------------------------------------------
+
+# (Test already added as scenario 33 replacement above.)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 54: exactly one active drive with dirty disc → tab enabled
+# ---------------------------------------------------------------------------
+
+def test_rescue_enabled_one_drive_dirty(flask_client):
+    """With ripping stopped and exactly one active drive having a dirty disc,
+    the rescue tab must be enabled (enabled=True in the status response).
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["drives"] = []
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed rescue_dir so check 0 passes.
+    s = session.get(Setting, "ripper_rescue_dir")
+    if s:
+        s.value = "/projects/dvd_rescue_work/dev"
+    else:
+        session.add(Setting(key="ripper_rescue_dir", value="/projects/dvd_rescue_work/dev"))
+
+    # Drive with a dirty ripped disc.
+    dev_drive = Drive(
+        device_path="/dev/sr_test54",
+        label="Drive 1",
+        active=True,
+        env="dev",
+    )
+    session.add(dev_drive)
+    session.flush()
+
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-54-dirty")
+    disc.status = DiscStatus.ripped
+    disc.rip_quality = "dirty"
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["enabled"] is True, (
+        f"Tab must be enabled with one dirty disc in drive; reason: {data.get('reason')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 55: two active drives with discs → tab disabled, "multiple" reason
+# ---------------------------------------------------------------------------
+
+def test_rescue_disabled_multiple_drives_with_discs(flask_client):
+    """When two active drives each have a disc, the tab must be disabled
+    with a reason that mentions 'multiple' (case-insensitive).
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["drives"] = []
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed rescue_dir.
+    s = session.get(Setting, "ripper_rescue_dir")
+    if s:
+        s.value = "/projects/dvd_rescue_work/dev"
+    else:
+        session.add(Setting(key="ripper_rescue_dir", value="/projects/dvd_rescue_work/dev"))
+
+    # Two drives, each with a dirty disc.
+    drv_a = Drive(device_path="/dev/sr_test55a", label="Drive 1", active=True, env="dev")
+    drv_b = Drive(device_path="/dev/sr_test55b", label="Drive 2", active=True, env="dev")
+    session.add_all([drv_a, drv_b])
+    session.flush()
+
+    disc_a = make_disc(session, drv_a.id, fingerprint="fp-55a")
+    disc_a.status = DiscStatus.ripped
+    disc_a.rip_quality = "dirty"
+    disc_b = make_disc(session, drv_b.id, fingerprint="fp-55b")
+    disc_b.status = DiscStatus.ripped
+    disc_b.rip_quality = "dirty"
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["enabled"] is False, (
+        f"Tab must be disabled when two drives have discs; got enabled={data['enabled']}"
+    )
+    reason = (data.get("reason") or "").lower()
+    assert "multiple" in reason, (
+        f"Reason must mention 'multiple' drives; got: {data.get('reason')!r}"
     )

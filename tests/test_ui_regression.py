@@ -617,15 +617,16 @@ def test_discord_board_text(ui_engine):
     )
 
 
-def test_rescue_tab_hidden_in_prod(ui_page, ui_server):
-    """The Rescue tab must NOT be visible in the nav when env != 'dev'.
-    The UI test suite runs against env='test', which behaves like prod for this gate.
+def test_rescue_tab_visible_in_all_envs(ui_page, ui_server):
+    """The Rescue tab must be visible in the nav in all environments.
+    It was previously dev-only; it is now available in both dev and prod.
+    The UI test suite runs against env='test'; the tab must still appear.
     """
     ui_page.goto(f"http://127.0.0.1:{ui_server.server_address[1]}/drive-status")
     ui_page.wait_for_selector(".tabs-links", timeout=5000)
     nav_text = ui_page.locator(".tabs-links").inner_text()
-    assert "Rescue" not in nav_text, (
-        f"Rescue tab must be hidden when env != dev, but found 'Rescue' in nav: {nav_text!r}"
+    assert "Rescue" in nav_text, (
+        f"Rescue tab must be visible in all envs, but 'Rescue' not found in nav: {nav_text!r}"
     )
 
 

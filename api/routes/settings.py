@@ -184,9 +184,11 @@ def set_ripping_enabled():
         return jsonify({"error": "ripping_enabled must be a boolean"}), 400
 
     if raw:
+        env = current_app.config["DISCRIPPER_CFG"].get("environment", "dev")
         active_rescue = session.scalar(
             select(func.count(RescueRun.id)).where(
-                RescueRun.status.in_(["pending", "running"])
+                RescueRun.status.in_(["pending", "running"]),
+                RescueRun.env == env,
             )
         ) or 0
         if active_rescue > 0:

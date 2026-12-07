@@ -1,7 +1,8 @@
 """
-Rescue tab API (dev-only).
+Rescue tab API.
 
-All endpoints return 403 when env != "dev".
+Available in both prod and dev; each environment uses its own drives, DB,
+and rescue_dir.
 
 Log serving uses only the DB run.log tail — no log file I/O on the API host.
 Ripper-side state (rescue_dir path, free space, img present) is read from
@@ -13,33 +14,51 @@ import logging
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func, select
 
-from common.models import Disc, Drive, JobStatus, RescueRun, RipJob, Setting, naive_utcnow
+from common.models import Disc, DiscStatus, Drive, JobStatus, RescueRun, RipJob, Setting, naive_utcnow
 
 logger = logging.getLogger(__name__)
 
 rescue_bp = Blueprint("rescue", __name__)
 
 
-def _require_dev():
-    cfg = current_app.config["DISCRIPPER_CFG"]
-    if cfg.get("environment") != "dev":
-        return jsonify({"error": "Rescue features are dev-only"}), 403
-    return None
-
-
-def _get_rescue_drive(session):
-    """Return the first active Drive with env='dev' (lowest id), or None.
-
-    Uses the drives table rather than cfg['drives'] so the API machine
-    (which runs with drives=[] in its own config) resolves the same drive
-    row that the ripper machine seeded.
-    """
-    return session.scalar(
+def _get_active_drives(session, env: str):
+    """Return all active drives for the given environment (ordered by id)."""
+    return session.scalars(
         select(Drive)
-        .where(Drive.env == "dev", Drive.active.is_(True))
+        .where(Drive.env == env, Drive.active.is_(True))
         .order_by(Drive.id)
+    ).all()
+
+
+def _disc_in_drive(session, drive_id: int):
+    """Return the Disc row currently associated with the given drive, if any."""
+    return session.scalars(
+        select(Disc)
+        .where(Disc.drive_id == drive_id)
+        .order_by(Disc.created_at.desc())
         .limit(1)
-    )
+    ).first()
+
+
+def _drive_disc_pairs(session, env: str):
+    """Return (all_drives, pairs) where pairs = [(drive, disc), ...] for drives
+    that have a disc.  Drives without a disc are absent from pairs.
+    """
+    drives = _get_active_drives(session, env)
+    pairs = [(d, _disc_in_drive(session, d.id)) for d in drives]
+    occupied = [(d, disc) for d, disc in pairs if disc is not None]
+    return drives, occupied
+
+
+def _disc_eligible(disc) -> bool:
+    """True if the disc's status/quality makes it rescue-eligible."""
+    if disc.status == DiscStatus.error:
+        return True
+    if disc.status == DiscStatus.cancelled:
+        return True
+    if disc.status == DiscStatus.ripped and disc.rip_quality in ("dirty", "rescued"):
+        return True
+    return False
 
 
 def _last_completed_rip_job(session, disc_id: int):
@@ -54,20 +73,11 @@ def _last_completed_rip_job(session, disc_id: int):
     ).first()
 
 
-def _disc_in_drive(session, drive_id: int):
-    """Return the Disc row currently associated with the given drive, if any."""
-    return session.scalars(
-        select(Disc)
-        .where(Disc.drive_id == drive_id)
-        .order_by(Disc.created_at.desc())
-        .limit(1)
-    ).first()
-
-
-def _active_rescue_count(session) -> int:
+def _active_rescue_count(session, env: str) -> int:
     return session.scalar(
         select(func.count(RescueRun.id)).where(
-            RescueRun.status.in_(["pending", "running"])
+            RescueRun.status.in_(["pending", "running"]),
+            RescueRun.env == env,
         )
     ) or 0
 
@@ -75,9 +85,8 @@ def _active_rescue_count(session) -> int:
 
 @rescue_bp.route("/status", methods=["GET"])
 def rescue_status():
-    denied = _require_dev()
-    if denied:
-        return denied
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    env = cfg.get("environment", "dev")
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
@@ -95,44 +104,51 @@ def rescue_status():
     # --- Eligibility checks in priority order (no early returns) ---
     eligible = False
     eligibility_reason = None
+    disc = None
+    rescue_drive = None
 
     # 0. Ripper must have rescue_dir configured and accessible.
     if not rescue_dir:
-        eligibility_reason = "storage.rescue_dir not configured on ripper — set it in dev.yaml on rimmer"
+        eligibility_reason = (
+            f"storage.rescue_dir not configured on ripper — set it in {env}.yaml on rimmer"
+        )
 
     # 1. Ripping must be stopped first.
     ripping_setting = session.get(Setting, "ripping_enabled")
     ripping_enabled = ripping_setting.value == "true" if ripping_setting else False
-    if ripping_enabled:
-        eligibility_reason = "Start a rescue session by stopping ripping first."
+    if ripping_enabled and eligibility_reason is None:
+        eligibility_reason = "Stop ripping first to start a rescue session."
 
-    # 2. Dev rescue drive must exist in the drives table.
-    rescue_drive = _get_rescue_drive(session)
-    if eligibility_reason is None and rescue_drive is None:
-        eligibility_reason = "No rescue drive configured."
-
-    # 3. A disc must be present in the rescue drive.
-    disc = _disc_in_drive(session, rescue_drive.id) if rescue_drive else None
-    if eligibility_reason is None and disc is None:
-        eligibility_reason = "No disc in rescue drive."
+    # 2–3. Find which drives have discs.
+    all_drives, occupied = _drive_disc_pairs(session, env)
+    if eligibility_reason is None:
+        if len(occupied) > 1:
+            eligibility_reason = "Multiple drives have discs — eject all but one."
+        elif len(occupied) == 0:
+            eligibility_reason = "No disc in any drive."
+        else:
+            rescue_drive, disc = occupied[0]
 
     # 4. Disc must be fingerprinted (happens on first poll after insertion).
     if eligibility_reason is None and not disc.disc_fingerprint:
         eligibility_reason = "Disc not yet fingerprinted — wait for the next poll."
 
-    # 5. Last completed rip job must have outcome failed or dirty.
+    # 5. Disc must be rescue-eligible (Failed / Not ripped / Dirty / Rescued).
     if eligibility_reason is None:
-        last_job = _last_completed_rip_job(session, disc.id)
-        if last_job is None:
-            eligibility_reason = "Disc in rescue drive has not been attempted by the normal pipeline yet."
-        elif last_job.outcome not in ("failed", "dirty"):
-            eligibility_reason = "Disc in rescue drive is already clean — no rescue needed."
-        else:
+        if _disc_eligible(disc):
             eligible = True
+        else:
+            eligibility_reason = "Disc in drive is already clean — no rescue needed."
 
     # --- Active rescue run (fetched regardless of eligibility) ---
     # While a run is pending/running the tab stays enabled so the user can
     # always watch progress and cancel.
+    #
+    # If eligibility checks failed before disc was resolved, look up the most
+    # recent run for any disc in any occupied drive in this env.
+    if disc is None and occupied:
+        disc = occupied[0][1]
+
     current_run = None
     if disc:
         run = session.scalars(
@@ -163,6 +179,12 @@ def rescue_status():
                 "output_bytes": run.output_bytes,
                 "log": run.log or "",
                 "cancel_requested": run.cancel_requested,
+                "ddrescue_unreadable_bytes": run.ddrescue_unreadable_bytes,
+                "mapfile_total_bytes": run.mapfile_total_bytes,
+                "mapfile_rescued_bytes": run.mapfile_rescued_bytes,
+                "mapfile_bad_bytes": run.mapfile_bad_bytes,
+                "mapfile_phase": run.mapfile_phase,
+                "mapfile_updated_at": run.mapfile_updated_at.isoformat() if run.mapfile_updated_at else None,
             }
 
     run_active = current_run is not None and current_run["status"] in ("pending", "running")
@@ -170,6 +192,8 @@ def rescue_status():
 
     disc_data = None
     if disc:
+        # Latest completed rip job for quality comparison.
+        last_rip = _last_completed_rip_job(session, disc.id)
         disc_data = {
             "id": disc.id,
             "temp_name": disc.temp_name,
@@ -177,7 +201,42 @@ def rescue_status():
             "rip_quality": disc.rip_quality,
             "error_message": disc.error_message,
             "status": disc.status.value,
+            "unreadable_bytes": last_rip.unreadable_bytes if last_rip else None,
+            "rip_method": last_rip.dvdbackup_outcome if last_rip and last_rip.dvdbackup_outcome not in (None, "not_run") else (
+                "makemkv" if last_rip and last_rip.makemkv_outcome not in (None, "not_run") else None
+            ),
         }
+
+    # Drive history: per-drive most-recent ddrescue run with unreadable_bytes.
+    drive_history = []
+    if disc:
+        drive_runs = session.scalars(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == disc.id,
+                RescueRun.action == "ddrescue",
+                RescueRun.status.in_(["done", "failed", "cancelled"]),
+                RescueRun.drive_label.isnot(None),
+            )
+            .order_by(RescueRun.created_at.asc())
+        ).all()
+        seen_labels = {}
+        for r in drive_runs:
+            seen_labels[r.drive_label] = r
+        current_label = rescue_drive.label if rescue_drive else None
+        for label, r in seen_labels.items():
+            drive_history.append({
+                "drive_label": label,
+                "run_date": r.completed_at.strftime("%d %b") if r.completed_at else None,
+                "unreadable_bytes": r.ddrescue_unreadable_bytes,
+                "is_current_drive": label == current_label,
+            })
+
+    untried_drives = [
+        d.label for d in all_drives
+        if d.label not in {h["drive_label"] for h in drive_history}
+        and (rescue_drive is None or d.id != rescue_drive.id)
+    ]
 
     return jsonify({
         "enabled": enabled,
@@ -187,7 +246,9 @@ def rescue_status():
         "img_exists": img_exists,
         "rescue_dir": rescue_dir,
         "free_gb": free_gb,
-        "active_rescue_count": _active_rescue_count(session),
+        "active_rescue_count": _active_rescue_count(session, env),
+        "drive_history": drive_history,
+        "untried_drives": untried_drives,
     })
 
 
@@ -198,9 +259,6 @@ def rescue_log():
     The ripper keeps run.log current via _refresh_db_log. The API never
     reads log files directly — the files live on the ripper machine.
     """
-    denied = _require_dev()
-    if denied:
-        return denied
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
@@ -230,28 +288,26 @@ def rescue_log():
 
 @rescue_bp.route("/start", methods=["POST"])
 def rescue_start():
-    denied = _require_dev()
-    if denied:
-        return denied
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    env = cfg.get("environment", "dev")
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
 
     body = request.get_json(silent=True) or {}
     action = body.get("action")
-    valid_actions = ("makemkv_direct", "ddrescue", "makemkv_from_image")
+    valid_actions = ("ddrescue", "make_iso_and_replace", "clear_files")
     if action not in valid_actions:
         return jsonify({"error": f"action must be one of {valid_actions}"}), 400
 
-    rescue_drive = _get_rescue_drive(session)
-    if rescue_drive is None:
-        return jsonify({"error": "No rescue drive configured"}), 400
+    _, occupied = _drive_disc_pairs(session, env)
+    if len(occupied) == 0:
+        return jsonify({"error": "No disc in any drive"}), 400
+    if len(occupied) > 1:
+        return jsonify({"error": "Multiple drives have discs — eject all but one"}), 400
+    rescue_drive, disc = occupied[0]
 
-    disc = _disc_in_drive(session, rescue_drive.id)
-    if disc is None:
-        return jsonify({"error": "No disc in rescue drive"}), 400
-
-    if _active_rescue_count(session) > 0:
+    if _active_rescue_count(session, env) > 0:
         return jsonify({"error": "A rescue run is already in progress"}), 409
 
     run = RescueRun(
@@ -259,20 +315,17 @@ def rescue_start():
         drive_label=rescue_drive.label,
         action=action,
         status="pending",
-        env="dev",
+        env=env,
         created_at=naive_utcnow(),
     )
     session.add(run)
     session.commit()
-    logger.info("Rescue run %s queued (action=%s, disc=%s)", run.id, action, disc.id)
+    logger.info("Rescue run %s queued (action=%s, disc=%s, env=%s)", run.id, action, disc.id, env)
     return jsonify({"run_id": run.id, "status": "pending"}), 201
 
 
 @rescue_bp.route("/<int:run_id>/cancel", methods=["POST"])
 def rescue_cancel(run_id: int):
-    denied = _require_dev()
-    if denied:
-        return denied
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
@@ -298,30 +351,29 @@ def rescue_clear_files():
     The ripper deletes the per-disc work folder and logs what it removed.
     Returns 409 while another run is pending/running.
     """
-    denied = _require_dev()
-    if denied:
-        return denied
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    env = cfg.get("environment", "dev")
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
 
-    rescue_drive = _get_rescue_drive(session)
-    disc = _disc_in_drive(session, rescue_drive.id) if rescue_drive else None
-    if disc is None:
-        return jsonify({"error": "No disc in rescue drive"}), 400
+    _, occupied = _drive_disc_pairs(session, env)
+    if len(occupied) == 0:
+        return jsonify({"error": "No disc in any drive"}), 400
+    rescue_drive, disc = occupied[0]
 
-    if _active_rescue_count(session) > 0:
+    if _active_rescue_count(session, env) > 0:
         return jsonify({"error": "Cannot clear files while a rescue run is active"}), 409
 
     run = RescueRun(
         disc_id=disc.id,
-        drive_label=rescue_drive.label if rescue_drive else None,
+        drive_label=rescue_drive.label,
         action="clear_files",
         status="pending",
-        env="dev",
+        env=env,
         created_at=naive_utcnow(),
     )
     session.add(run)
     session.commit()
-    logger.info("Rescue clear_files run %s queued (disc=%s)", run.id, disc.id)
+    logger.info("Rescue clear_files run %s queued (disc=%s, env=%s)", run.id, disc.id, env)
     return jsonify({"run_id": run.id, "status": "pending"}), 202
