@@ -42,10 +42,13 @@ Scenarios:
  34.  rescue_interrupted_on_startup        – rescue_worker marks running runs as interrupted at startup
  35.  rescue_status_drive_found_via_db     – rescue drive resolved from DB (env=dev) even with empty cfg drives
  36.  rescue_status_check_order_ripping_first – ripping-running reason takes priority over no-drive reason
+ 37.  rescue_find_disc_index_resolves_symlink – find_disc_index resolves DRV device field via realpath
+ 38.  rescue_prelaunch_failure_recorded_in_log – pre-launch failure writes error to run.log, never silent
 """
 import os
 import shutil
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -1363,4 +1366,83 @@ def test_rescue_status_check_order_ripping_first(flask_client):
     )
     assert "rescue drive" not in reason.lower(), (
         f"Drive-check reason must not appear when ripping-check fires first; got: {reason!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 37: find_disc_index resolves symlinked device paths on both sides
+# ---------------------------------------------------------------------------
+
+def test_rescue_find_disc_index_resolves_symlink():
+    """find_disc_index must resolve both the input device path and the DRV
+    output device field via realpath so symlinked paths compare correctly.
+
+    /dev/sr_drv01 is a symlink to /dev/sr3.  MakeMKV DRV output reports
+    /dev/sr_drv01 (the symlink name).  After resolving both sides the index
+    is found; without the fix the comparison fails and None is returned.
+    """
+    from unittest.mock import MagicMock, patch
+    from ripper_service.makemkv_worker import find_disc_index
+
+    # DRV line reports the symlink path, not the real path.
+    drv_output = 'DRV:0,2,0,2,"BD-ROM Drive","DISC_LABEL","/dev/sr_drv01"\n'
+    mock_result = MagicMock()
+    mock_result.stdout = drv_output
+    mock_result.stderr = ""
+
+    def _fake_realpath(p):
+        # Simulate /dev/sr_drv01 → /dev/sr3 symlink resolution.
+        return "/dev/sr3" if p == "/dev/sr_drv01" else p
+
+    with patch("subprocess.check_output", return_value="/dev/sr3\n"), \
+         patch("subprocess.run", return_value=mock_result), \
+         patch("ripper_service.makemkv_worker.os.path.realpath",
+               side_effect=_fake_realpath):
+        idx = find_disc_index("/dev/sr_drv01")
+
+    assert idx == 0, f"Expected disc index 0 for symlinked device; got {idx!r}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 38: pre-launch failure writes error to run.log (never silent)
+# ---------------------------------------------------------------------------
+
+def test_rescue_prelaunch_failure_recorded_in_log(db):
+    """When _run_action fails before it can open the log file (e.g. rescue_dir
+    not configured), the error must be written to run.log in the DB.
+    Status must be 'failed', not left as 'running' with an empty log.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-prelaunch-38")
+    rescue_run = RescueRun(
+        disc_id=disc.id,
+        action="makemkv_direct",
+        status="running",
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+    session.commit()
+
+    from ripper_service.rescue_worker import _run_action
+
+    # Config with no rescue_dir triggers the pre-launch failure path.
+    bad_cfg = {
+        "storage": {},
+        "drives": [{"device": "/dev/sr_test0"}],
+    }
+    _run_action(rescue_run.id, bad_cfg, factory, threading.Event())
+
+    session.expire_all()
+    run = session.get(RescueRun, rescue_run.id)
+    assert run.status == "failed", (
+        f"Pre-launch failure must set status=failed; got {run.status!r}"
+    )
+    assert run.log, (
+        "Pre-launch failure must write an error message to run.log, not leave it empty"
+    )
+    log_lower = run.log.lower()
+    assert "rescue_dir" in log_lower or "not configured" in log_lower, (
+        f"Log must mention missing rescue_dir; got: {run.log!r}"
     )

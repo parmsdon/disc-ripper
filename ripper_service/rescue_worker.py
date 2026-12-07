@@ -219,30 +219,87 @@ def _write_log_line(log_file, msg: str) -> None:
 
 
 def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Event) -> None:
+    """
+    Entry point for a rescue action running in a background thread.
+
+    Every failure path — pre-launch validation, folder creation, action
+    exceptions, unexpected crashes — records its error in the run log and
+    the UI output pane.  Nothing fails silently.
+    """
+    import traceback as _traceback
     session = session_factory()
+    log_path: Path | None = None
+
+    def _fail(msg: str) -> None:
+        """Mark run failed and record msg in log file (if open) or DB log."""
+        logger.error("Rescue run %s failed: %s", run_id, msg.splitlines()[0])
+        if log_path is not None:
+            try:
+                with open(log_path, "ab") as lf:
+                    _write_log_line(lf, f"\nFATAL: {msg}")
+                _refresh_db_log(run_id, log_path, session_factory)
+            except Exception:
+                pass
+        # Mark the run failed using the main session so the update lands in
+        # the same savepoint that _run_action will commit/release on exit.
+        # Using a separate session here would create a nested savepoint that
+        # gets rolled back when this session's savepoint is released on close.
+        try:
+            run_row = session.get(RescueRun, run_id)
+            if run_row and run_row.status == "running":
+                run_row.status = "failed"
+                run_row.completed_at = naive_utcnow()
+                if log_path is None:
+                    run_row.log = (run_row.log or "") + f"\nFATAL: {msg}\n"
+                session.commit()
+        except Exception:
+            # Main session may be in a broken state (e.g. after a DB error).
+            # Fall back to a fresh session as last resort.
+            try:
+                sess = session_factory()
+                run_row = sess.get(RescueRun, run_id)
+                if run_row and run_row.status == "running":
+                    run_row.status = "failed"
+                    run_row.completed_at = naive_utcnow()
+                    if log_path is None:
+                        run_row.log = (run_row.log or "") + f"\nFATAL: {msg}\n"
+                    sess.commit()
+                sess.close()
+            except Exception:
+                pass
+
     try:
         run = session.get(RescueRun, run_id)
         if run is None:
             return
         disc = session.get(Disc, run.disc_id) if run.disc_id else None
         rescue_dir = cfg.get("storage", {}).get("rescue_dir")
+        drives = cfg.get("drives", [])
 
-        if not rescue_dir or not disc:
-            _finish_run(session, run, "failed", "rescue_dir not configured or disc missing")
+        # --- Validate pre-conditions (before log file exists) ---
+        if not rescue_dir:
+            _fail("rescue_dir not configured in dev.yaml storage section")
+            return
+        if not disc:
+            _fail("disc not found — disc_id missing on rescue run")
+            return
+        if not drives:
+            _fail("No drives configured — check dev.yaml drives section on the ripper machine")
+            return
+        device_path = drives[0].get("device")
+        if not device_path:
+            _fail("drives[0].device not set in config")
             return
 
+        # --- Create work folder and log file ---
         safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
         work_folder = Path(rescue_dir) / f"{disc.id}-{safe_fp}"
-        work_folder.mkdir(parents=True, exist_ok=True)
-        log_path = work_folder / f"run_{run_id}.log"
-
-        drives = cfg.get("drives", [])
-        if not drives:
-            with open(log_path, "ab") as lf:
-                _write_log_line(lf, "ERROR: no drives configured")
-            _finish_run(session, run, "failed", "No drives configured")
+        try:
+            work_folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _fail(f"Cannot create work folder {work_folder}: {exc}")
             return
-        device_path = drives[0]["device"]
+        log_path = work_folder / f"run_{run_id}.log"
 
         catalog = session.get(Catalog, disc.catalog_id) if disc.catalog_id else None
         iso_name = _build_iso_name(disc, catalog)
@@ -252,7 +309,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         final_status = "failed"
         iso_path_result = None
         fp_mismatch = False
-        error_msg = None
 
         with open(log_path, "ab") as log_file:
             _write_log_line(log_file, f"=== Rescue run {run_id}: action={action} ===")
@@ -260,38 +316,44 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             _write_log_line(log_file, f"iso_path={iso_path}")
             _write_log_line(log_file, "")
 
-            if action == "makemkv_direct":
-                ok, iso_path_result, fp_mismatch = _action_makemkv(
-                    run_id, "disc", device_path, iso_path, work_folder,
-                    disc, log_file, session_factory, cancelled, cfg,
-                )
-                final_status = "done" if ok else "failed"
-
-            elif action == "ddrescue":
-                img_path = work_folder / f"{disc.id}.img"
-                map_path = work_folder / f"{disc.id}.map"
-                ok = _action_ddrescue(
-                    run_id, device_path, img_path, map_path,
-                    log_file, session_factory, cancelled,
-                )
-                final_status = "done" if ok else "failed"
-
-            elif action == "makemkv_from_image":
-                img_path = work_folder / f"{disc.id}.img"
-                if not img_path.exists():
-                    _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
-                    error_msg = "ddrescue image not found"
-                    final_status = "failed"
-                else:
+            try:
+                if action == "makemkv_direct":
                     ok, iso_path_result, fp_mismatch = _action_makemkv(
-                        run_id, "iso", str(img_path), iso_path, work_folder,
+                        run_id, "disc", device_path, iso_path, work_folder,
                         disc, log_file, session_factory, cancelled, cfg,
                     )
                     final_status = "done" if ok else "failed"
-            else:
-                _write_log_line(log_file, f"ERROR: unknown action {action!r}")
+
+                elif action == "ddrescue":
+                    img_path = work_folder / f"{disc.id}.img"
+                    map_path = work_folder / f"{disc.id}.map"
+                    ok = _action_ddrescue(
+                        run_id, device_path, img_path, map_path,
+                        log_file, session_factory, cancelled,
+                    )
+                    final_status = "done" if ok else "failed"
+
+                elif action == "makemkv_from_image":
+                    img_path = work_folder / f"{disc.id}.img"
+                    if not img_path.exists():
+                        _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
+                        final_status = "failed"
+                    else:
+                        ok, iso_path_result, fp_mismatch = _action_makemkv(
+                            run_id, "iso", str(img_path), iso_path, work_folder,
+                            disc, log_file, session_factory, cancelled, cfg,
+                        )
+                        final_status = "done" if ok else "failed"
+
+                else:
+                    _write_log_line(log_file, f"ERROR: unknown action {action!r}")
+                    final_status = "failed"
+
+            except Exception as exc:
+                tb = _traceback.format_exc()
+                _write_log_line(log_file, f"\nFATAL: {exc}\n{tb}")
+                logger.exception("Rescue run %s: error in action %s", run_id, action)
                 final_status = "failed"
-                error_msg = f"unknown action: {action!r}"
 
         if cancelled.is_set():
             final_status = "cancelled"
@@ -310,16 +372,10 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             session.commit()
         logger.info("Rescue run %s finished: %s", run_id, final_status)
 
-    except Exception:
+    except Exception as exc:
+        tb = _traceback.format_exc()
         logger.exception("Rescue run %s: unexpected error", run_id)
-        try:
-            run_fresh = session.get(RescueRun, run_id)
-            if run_fresh and run_fresh.status == "running":
-                run_fresh.status = "failed"
-                run_fresh.completed_at = naive_utcnow()
-                session.commit()
-        except Exception:
-            pass
+        _fail(f"Unexpected error: {exc}\n{tb}")
     finally:
         session.close()
         with _active_lock:
@@ -359,6 +415,14 @@ def _action_makemkv(
             disc_index = find_disc_index(source)
         except Exception as exc:
             _write_log_line(log_file, f"ERROR: could not find MakeMKV disc index: {exc}")
+            return False, None, False
+        if disc_index is None:
+            _write_log_line(
+                log_file,
+                f"ERROR: device {source!r} not found in MakeMKV drive list\n"
+                f"  Run `makemkvcon -r info disc:9999` to verify MakeMKV can see the drive.\n"
+                f"  Ensure the device path in dev.yaml matches what MakeMKV reports.",
+            )
             return False, None, False
         mkv_source = f"disc:{disc_index}"
     else:

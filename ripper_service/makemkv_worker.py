@@ -102,7 +102,9 @@ def find_disc_index(device_path: str) -> int | None:
             continue
         idx_str = parts[0]
         dev_field = parts[6].strip().strip('"')
-        if dev_field == real_dev:
+        # Resolve symlinks on both sides: the DRV device field may be a
+        # symlink (or the same path expressed differently) on some systems.
+        if os.path.realpath(dev_field) == real_dev:
             try:
                 return int(idx_str)
             except ValueError:
