@@ -14,5 +14,5 @@ from common.config import get_db_url
 
 def get_session_factory(cfg: dict) -> sessionmaker:
     """Build a sessionmaker bound to the database described by `cfg`."""
-    engine = create_engine(get_db_url(cfg))
+    engine = create_engine(get_db_url(cfg), pool_pre_ping=True)
     return sessionmaker(bind=engine)

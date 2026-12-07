@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 48 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 49 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -48,12 +48,13 @@ Scenarios:
  40.  rescue_log_api_db_only_file_missing    – log endpoint serves DB-only when log file absent
  41.  rescue_log_api_db_only_no_rescue_dir  – log endpoint serves DB-only when rescue_dir not in cfg
  42.  rescue_worker_updates_rescue_settings – _update_rescue_settings writes ripper state to Settings
- 46.  rescue_makemkv_renames_to_final_iso    – MakeMKV v2: tmp ISO renamed to final, no mkisofs
- 47.  rescue_makemkv_output_bytes_updated    – output_bytes set during/after makemkv run
- 48.  rescue_ddrescue_output_bytes_updated   – output_bytes set during ddrescue
  43.  rescue_clear_files_enqueues_run       – API endpoint creates RescueRun(action=clear_files)
  44.  rescue_clear_files_refused_while_active – 409 when another run is pending/running
  45.  rescue_action_clear_files_removes_folder – _action_clear_files deletes folder and logs content
+ 46.  rescue_makemkv_renames_to_final_iso    – MakeMKV v2: tmp ISO renamed to final, no mkisofs
+ 47.  rescue_makemkv_output_bytes_updated    – output_bytes set during/after makemkv run
+ 48.  rescue_ddrescue_output_bytes_updated   – output_bytes set during ddrescue
+ 49.  rescue_final_status_retries_on_operational_error – final status write retries on DB disconnect
 """
 import os
 import shutil
@@ -1977,3 +1978,58 @@ def test_rescue_ddrescue_output_bytes_updated(db):
             assert p == img_path, (
                 f"Pass {i+1} output_bytes_path must be img_path; got {p!r}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 49: _write_final_status retries on OperationalError
+# ---------------------------------------------------------------------------
+
+def test_rescue_final_status_retries_on_operational_error(db):
+    """_write_final_status must retry on OperationalError and eventually
+    succeed, simulating a dropped DB connection after a long rescue run.
+    """
+    import unittest.mock
+    from sqlalchemy.exc import OperationalError
+    from ripper_service.rescue_worker import _write_final_status
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-status-retry")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+
+    commit_calls = [0]
+
+    def mock_factory():
+        s = factory()
+        commit_calls[0] += 1
+        if commit_calls[0] == 1:
+            # First call: wrap commit to raise OperationalError once.
+            orig_commit = s.commit
+            def fail_once():
+                raise OperationalError(
+                    "server closed the connection unexpectedly", None, None
+                )
+            s.commit = fail_once
+        return s
+
+    # Patch time.sleep so the test does not actually sleep during the retry backoff.
+    with unittest.mock.patch("ripper_service.rescue_worker.time.sleep"):
+        _write_final_status(run.id, mock_factory, "done", None, False, None)
+
+    assert commit_calls[0] == 2, (
+        f"Expected 2 factory calls (1 failure + 1 success); got {commit_calls[0]}"
+    )
+
+    session.expire(run)
+    run_fresh = session.get(RescueRun, run.id)
+    assert run_fresh.status == "done", (
+        f"Run must be 'done' after retry; got {run_fresh.status!r}"
+    )
+    assert run_fresh.completed_at is not None, (
+        "completed_at must be set after successful retry"
+    )

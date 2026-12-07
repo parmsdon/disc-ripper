@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import select as sa_select
+from sqlalchemy.exc import OperationalError
 
 from common.models import Catalog, Disc, DiscStatus, Drive, RescueRun, Setting, naive_utcnow
 from ripper_service.disc_id import compute_dvd_id
@@ -309,6 +310,52 @@ def _write_log_line(log_file, msg: str) -> None:
     log_file.flush()
 
 
+def _write_final_status(
+    run_id: int,
+    session_factory,
+    final_status: str,
+    iso_path_result,
+    fp_mismatch: bool,
+    log_path: "Path | None" = None,
+) -> None:
+    """Write the final run status to the DB, retrying on OperationalError.
+
+    Uses a fresh short-lived session each attempt so a dropped connection
+    (e.g. Postgres restart mid-run) is recovered transparently.
+    """
+    delay = 1.0
+    for attempt in range(1, 6):
+        try:
+            session = session_factory()
+            try:
+                run = session.get(RescueRun, run_id)
+                if run:
+                    run.status = final_status
+                    run.completed_at = naive_utcnow()
+                    if iso_path_result and final_status == "done":
+                        run.iso_path = str(iso_path_result)
+                    if fp_mismatch:
+                        run.fingerprint_mismatch = True
+                    session.commit()
+                return
+            finally:
+                session.close()
+        except OperationalError:
+            if attempt == 5:
+                logger.error(
+                    "Rescue run %s: gave up writing final status after 5 attempts",
+                    run_id, exc_info=True,
+                )
+                return
+            logger.warning(
+                "Rescue run %s: OperationalError on final status write "
+                "(attempt %d/5), retrying in %.1fs",
+                run_id, attempt, delay,
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, 15.0)
+
+
 def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Event) -> None:
     """
     Entry point for a rescue action running in a background thread.
@@ -316,13 +363,17 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
     Every failure path — pre-launch validation, folder creation, action
     exceptions, unexpected crashes — records its error in the run log and
     the UI output pane.  Nothing fails silently.
+
+    DB session strategy: the initial disc/run data is read in a short-lived
+    session that is closed immediately.  All subsequent DB writes (log tails,
+    output_bytes, final status) each open and close their own session so that
+    no connection is held idle across a long-running tool process.
     """
     import traceback as _traceback
-    session = session_factory()
     log_path: Path | None = None
 
     def _fail(msg: str) -> None:
-        """Mark run failed and record msg in log file (if open) or DB log."""
+        """Mark run failed; always uses a fresh short-lived session with retry."""
         logger.error("Rescue run %s failed: %s", run_id, msg.splitlines()[0])
         if log_path is not None:
             try:
@@ -331,40 +382,51 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                 _refresh_db_log(run_id, log_path, session_factory)
             except Exception:
                 pass
-        # Mark the run failed using the main session so the update lands in
-        # the same savepoint that _run_action will commit/release on exit.
-        # Using a separate session here would create a nested savepoint that
-        # gets rolled back when this session's savepoint is released on close.
-        try:
-            run_row = session.get(RescueRun, run_id)
-            if run_row and run_row.status == "running":
-                run_row.status = "failed"
-                run_row.completed_at = naive_utcnow()
-                if log_path is None:
-                    run_row.log = (run_row.log or "") + f"\nFATAL: {msg}\n"
-                session.commit()
-        except Exception:
-            # Main session may be in a broken state (e.g. after a DB error).
-            # Fall back to a fresh session as last resort.
+        delay = 1.0
+        for attempt in range(1, 6):
             try:
                 sess = session_factory()
-                run_row = sess.get(RescueRun, run_id)
-                if run_row and run_row.status == "running":
-                    run_row.status = "failed"
-                    run_row.completed_at = naive_utcnow()
-                    if log_path is None:
-                        run_row.log = (run_row.log or "") + f"\nFATAL: {msg}\n"
-                    sess.commit()
-                sess.close()
+                try:
+                    run_row = sess.get(RescueRun, run_id)
+                    if run_row and run_row.status == "running":
+                        run_row.status = "failed"
+                        run_row.completed_at = naive_utcnow()
+                        if log_path is None:
+                            run_row.log = (run_row.log or "") + f"\nFATAL: {msg}\n"
+                        sess.commit()
+                finally:
+                    sess.close()
+                return
             except Exception:
-                pass
+                if attempt == 5:
+                    logger.error("Rescue run %s: could not write failure status after 5 attempts",
+                                 run_id, exc_info=True)
+                    return
+                time.sleep(delay)
+                delay = min(delay * 2, 15.0)
 
     try:
-        run = session.get(RescueRun, run_id)
-        if run is None:
-            return
-        action = run.action
-        disc = session.get(Disc, run.disc_id) if run.disc_id else None
+        # --- Read initial data in a short-lived session, then close it ---
+        # Keeping a session open for the life of a multi-hour tool run risks
+        # OperationalError when Postgres restarts or kills the idle connection.
+        _sess = session_factory()
+        try:
+            run = _sess.get(RescueRun, run_id)
+            if run is None:
+                return
+            action = run.action
+            disc = _sess.get(Disc, run.disc_id) if run.disc_id else None
+            catalog = _sess.get(Catalog, disc.catalog_id) if (disc and disc.catalog_id) else None
+            # Touch all column attributes while the session is live so that
+            # their values are cached in Python memory and remain accessible
+            # after the session is closed (detached instances retain loaded values).
+            if disc:
+                _ = disc.id, disc.disc_fingerprint, disc.temp_name, disc.catalog_id
+            if catalog:
+                _ = catalog.title, catalog.year
+        finally:
+            _sess.close()  # detaches disc/catalog; loaded column values remain usable
+
         rescue_dir = cfg.get("storage", {}).get("rescue_dir")
         drives = cfg.get("drives", [])
 
@@ -375,7 +437,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         if not disc:
             _fail("disc not found — disc_id missing on rescue run")
             return
-        # clear_files only manipulates the work folder; no drive device needed.
         device_path = None
         if action != "clear_files":
             if not drives:
@@ -396,7 +457,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             return
         log_path = work_folder / f"run_{run_id}.log"
 
-        catalog = session.get(Catalog, disc.catalog_id) if disc.catalog_id else None
         iso_name = _build_iso_name(disc, catalog)
         iso_path = work_folder / iso_name
 
@@ -461,18 +521,11 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         if cancelled.is_set():
             final_status = "cancelled"
 
-        # Persist final state.
-        run_fresh = session.get(RescueRun, run_id)
-        if run_fresh:
-            run_fresh.status = final_status
-            run_fresh.completed_at = naive_utcnow()
-            if iso_path_result and final_status == "done":
-                run_fresh.iso_path = str(iso_path_result)
-            if fp_mismatch:
-                run_fresh.fingerprint_mismatch = True
-            if log_path.exists():
-                _refresh_db_log(run_id, log_path, session_factory)
-            session.commit()
+        # Refresh log one final time, then persist final status.
+        if log_path and log_path.exists():
+            _refresh_db_log(run_id, log_path, session_factory)
+        _write_final_status(run_id, session_factory, final_status,
+                            iso_path_result, fp_mismatch, log_path)
         logger.info("Rescue run %s finished: %s", run_id, final_status)
 
     except Exception as exc:
@@ -480,7 +533,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
         logger.exception("Rescue run %s: unexpected error", run_id)
         _fail(f"Unexpected error: {exc}\n{tb}")
     finally:
-        session.close()
         with _active_lock:
             _active.pop(run_id, None)
 
