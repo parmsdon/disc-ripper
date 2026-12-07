@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 
 const POLL_MS = 1500;
@@ -23,6 +24,7 @@ function processCarriageReturns(text) {
 }
 
 export default function Rescue() {
+  const navigate = useNavigate();
   const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
   const [logText, setLogText] = useState("");
@@ -55,6 +57,15 @@ export default function Rescue() {
     const id = setInterval(fetchStatus, POLL_MS);
     return () => clearInterval(id);
   }, [fetchStatus]);
+
+  // Navigate away when the tab becomes disabled (no active run).
+  // The tab in App.jsx is already unclickable when disabled; this handles
+  // the case where the user is already on the page when conditions change.
+  useEffect(() => {
+    if (status && !status.enabled) {
+      navigate("/drive-status", { replace: true });
+    }
+  }, [status?.enabled, navigate]);
 
   // Incremental log polling.
   useEffect(() => {
@@ -140,21 +151,6 @@ export default function Rescue() {
       {error && (
         <div className="status-pill error" style={{ marginBottom: 12, padding: "6px 12px" }}>
           {error}
-        </div>
-      )}
-
-      {!enabled && (
-        <div
-          className="catalogue-dim"
-          style={{
-            border: "1px solid var(--border)",
-            borderRadius: 6,
-            padding: "12px 16px",
-            marginBottom: 16,
-            fontStyle: "italic",
-          }}
-        >
-          Tab disabled — {reason}
         </div>
       )}
 

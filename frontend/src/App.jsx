@@ -103,6 +103,9 @@ export default function App() {
   const [serviceHeartbeat, setServiceHeartbeat] = useState(null);
   const [encoderServiceStatus, setEncoderServiceStatus] = useState("stopped");
   const [encoderServiceHeartbeat, setEncoderServiceHeartbeat] = useState(null);
+  // Default true so the tab appears enabled until the first poll confirms otherwise.
+  const [rescueEnabled, setRescueEnabled] = useState(true);
+  const [rescueDisabledReason, setRescueDisabledReason] = useState(null);
 
   useEffect(() => {
     api.ping()
@@ -128,6 +131,23 @@ export default function App() {
     api.getFakeDirtyMode()
       .then((data) => setFakeDirtyMode(data.fake_dirty_mode))
       .catch(() => {});
+  }, [env]);
+
+  useEffect(() => {
+    if (env !== "dev") return;
+    function pollRescueStatus() {
+      api.getRescueStatus()
+        .then((d) => {
+          setRescueEnabled(d.enabled);
+          setRescueDisabledReason(d.reason);
+        })
+        .catch(() => {
+          // On error keep the tab enabled — Rescue.jsx will show the error.
+        });
+    }
+    pollRescueStatus();
+    const id = setInterval(pollRescueStatus, 2000);
+    return () => clearInterval(id);
   }, [env]);
 
   const fetchServiceStatus = useCallback(() => {
@@ -252,12 +272,24 @@ export default function App() {
               </NavLink>
             ))}
             {env === "dev" && (
-              <NavLink
-                to="/rescue"
-                className={({ isActive }) => `tab-link${isActive ? " active" : ""}`}
-              >
-                Rescue
-              </NavLink>
+              rescueEnabled
+                ? (
+                  <NavLink
+                    to="/rescue"
+                    className={({ isActive }) => `tab-link${isActive ? " active" : ""}`}
+                  >
+                    Rescue
+                  </NavLink>
+                )
+                : (
+                  <span
+                    className="tab-link"
+                    style={{ opacity: 0.45, cursor: "default", pointerEvents: "none" }}
+                    title={rescueDisabledReason || "Rescue not available"}
+                  >
+                    Rescue
+                  </span>
+                )
             )}
           </div>
           <div className="nav-services">

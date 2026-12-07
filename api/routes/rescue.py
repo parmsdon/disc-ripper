@@ -27,15 +27,19 @@ def _require_dev():
     return None
 
 
-def _get_rescue_drive(session, cfg):
-    """Return the Drive row for drives[0], or None."""
-    drives = cfg.get("drives", [])
-    if not drives:
-        return None
-    device = drives[0].get("device")
-    if not device:
-        return None
-    return session.scalar(select(Drive).where(Drive.device_path == device))
+def _get_rescue_drive(session):
+    """Return the first active Drive with env='dev' (lowest id), or None.
+
+    Uses the drives table rather than cfg['drives'] so the API machine
+    (which runs with drives=[] in its own config) resolves the same drive
+    row that the ripper machine seeded.
+    """
+    return session.scalar(
+        select(Drive)
+        .where(Drive.env == "dev", Drive.active.is_(True))
+        .order_by(Drive.id)
+        .limit(1)
+    )
 
 
 def _last_completed_rip_job(session, disc_id: int):
@@ -84,30 +88,33 @@ def rescue_status():
     session = Session()
 
     rescue_dir = cfg.get("storage", {}).get("rescue_dir")
-    drives = cfg.get("drives", [])
 
-    if not drives:
-        return jsonify({"enabled": False, "reason": "No rescue drive configured"})
-
-    rescue_drive = _get_rescue_drive(session, cfg)
-    if rescue_drive is None:
-        return jsonify({"enabled": False, "reason": "Rescue drive not found in database"})
-
-    ripping_setting = session.get(Setting, "ripping_enabled")
-    ripping_enabled = ripping_setting.value == "true" if ripping_setting else False
-
-    disc = _disc_in_drive(session, rescue_drive.id)
-
-    # Check eligibility.
+    # --- Eligibility checks in priority order (no early returns) ---
     eligible = False
     eligibility_reason = None
+
+    # 1. Ripping must be stopped first.
+    ripping_setting = session.get(Setting, "ripping_enabled")
+    ripping_enabled = ripping_setting.value == "true" if ripping_setting else False
     if ripping_enabled:
         eligibility_reason = "Start a rescue session by stopping ripping first."
-    elif disc is None:
+
+    # 2. Dev rescue drive must exist in the drives table.
+    rescue_drive = _get_rescue_drive(session)
+    if eligibility_reason is None and rescue_drive is None:
+        eligibility_reason = "No rescue drive configured."
+
+    # 3. A disc must be present in the rescue drive.
+    disc = _disc_in_drive(session, rescue_drive.id) if rescue_drive else None
+    if eligibility_reason is None and disc is None:
         eligibility_reason = "No disc in rescue drive."
-    elif not disc.disc_fingerprint:
+
+    # 4. Disc must be fingerprinted (happens on first poll after insertion).
+    if eligibility_reason is None and not disc.disc_fingerprint:
         eligibility_reason = "Disc not yet fingerprinted — wait for the next poll."
-    else:
+
+    # 5. Last completed rip job must have outcome failed or dirty.
+    if eligibility_reason is None:
         last_job = _last_completed_rip_job(session, disc.id)
         if last_job is None:
             eligibility_reason = "Disc in rescue drive has not been attempted by the normal pipeline yet."
@@ -116,7 +123,9 @@ def rescue_status():
         else:
             eligible = True
 
-    # Active rescue run for this disc.
+    # --- Active rescue run (fetched regardless of eligibility) ---
+    # While a run is pending/running the tab stays enabled so the user can
+    # always watch progress and cancel.
     current_run = None
     if disc:
         run = session.scalars(
@@ -148,7 +157,10 @@ def rescue_status():
                 "cancel_requested": run.cancel_requested,
             }
 
-    # Files present check for action 3 button state.
+    run_active = current_run is not None and current_run["status"] in ("pending", "running")
+    enabled = eligible or run_active
+
+    # --- Files present check for Action 3 button state ---
     img_exists = False
     if disc and rescue_dir:
         safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
@@ -166,7 +178,6 @@ def rescue_status():
             "status": disc.status.value,
         }
 
-    # Free space on rescue_dir filesystem.
     free_gb = None
     if rescue_dir and os.path.isdir(rescue_dir):
         try:
@@ -176,7 +187,7 @@ def rescue_status():
             pass
 
     return jsonify({
-        "enabled": eligible,
+        "enabled": enabled,
         "reason": eligibility_reason,
         "disc": disc_data,
         "current_run": current_run,
@@ -254,7 +265,7 @@ def rescue_start():
     if action not in valid_actions:
         return jsonify({"error": f"action must be one of {valid_actions}"}), 400
 
-    rescue_drive = _get_rescue_drive(session, cfg)
+    rescue_drive = _get_rescue_drive(session)
     if rescue_drive is None:
         return jsonify({"error": "No rescue drive configured"}), 400
 
@@ -316,7 +327,7 @@ def rescue_clear_files():
     if not rescue_dir:
         return jsonify({"error": "rescue_dir not configured"}), 500
 
-    rescue_drive = _get_rescue_drive(session, cfg)
+    rescue_drive = _get_rescue_drive(session)
     disc = _disc_in_drive(session, rescue_drive.id) if rescue_drive else None
     if disc is None:
         return jsonify({"error": "No disc in rescue drive"}), 400

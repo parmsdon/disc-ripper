@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 34 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 36 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -40,6 +40,8 @@ Scenarios:
  32.  start_ripping_refused_during_rescue_run – PUT ripping-enabled=true while rescue active → 409
  33.  rescue_endpoints_return_403_in_prod  – rescue API endpoints return 403 when env=prod
  34.  rescue_interrupted_on_startup        – rescue_worker marks running runs as interrupted at startup
+ 35.  rescue_status_drive_found_via_db     – rescue drive resolved from DB (env=dev) even with empty cfg drives
+ 36.  rescue_status_check_order_ripping_first – ripping-running reason takes priority over no-drive reason
 """
 import os
 import shutil
@@ -1279,4 +1281,86 @@ def test_rescue_interrupted_on_startup(db):
     )
     assert session.get(RescueRun, pending_run.id).status == "pending", (
         "pending rescue run must remain pending at startup"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 35: rescue status resolves drive from DB, not from cfg['drives']
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_drive_found_via_db(flask_client):
+    """GET /api/rescue/status must find the rescue drive via the drives table
+    (env='dev', lowest id), not from cfg['drives']. Even with an empty drives
+    list in cfg, a Drive with env='dev' in the DB must be found.
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["drives"] = []  # empty — drive must come from DB
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed a dev drive into the test session.
+    dev_drive = Drive(
+        device_path="/dev/sr_rescue_35",
+        label="Rescue Drive (test 35)",
+        active=True,
+        env="dev",
+    )
+    session.add(dev_drive)
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    reason = data.get("reason") or ""
+    assert "No rescue drive" not in reason, (
+        f"Drive with env='dev' in DB was not found; reason: {reason!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 36: ripping-running check takes priority in check order
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_check_order_ripping_first(flask_client):
+    """When ripping is enabled and no dev drive is in the DB, the returned
+    reason must mention stopping ripping — not 'No rescue drive configured'.
+    Ripping check (#1) must precede drive check (#2) in the priority order.
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["drives"] = []
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Enable ripping (no dev drive seeded — drive check would fire if order wrong).
+    ripping_setting = session.get(Setting, "ripping_enabled")
+    if ripping_setting:
+        ripping_setting.value = "true"
+    else:
+        session.add(Setting(key="ripping_enabled", value="true"))
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data.get("enabled") is False
+    reason = data.get("reason") or ""
+    assert "ripping" in reason.lower() or "stopping" in reason.lower(), (
+        f"Expected reason to mention ripping/stopping when ripping is enabled; got: {reason!r}"
+    )
+    assert "rescue drive" not in reason.lower(), (
+        f"Drive-check reason must not appear when ripping-check fires first; got: {reason!r}"
     )

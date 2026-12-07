@@ -20,9 +20,17 @@ normal DVD or CD pipelines.
 
 ### 2.1 Rescue drive
 
-The rescue drive is the **first drive in the dev config** (`drives[0]`), read from
-`config/dev.yaml` at runtime.  It must never be hard-coded.  If the dev config has no
-drives (`drives: []`), the tab is disabled with the reason "No rescue drive configured".
+The rescue drive is the **first active drive with `env = 'dev'` in the `drives` table,
+ordered by `id`** (i.e. the first drive registered for the dev environment).  This is
+consistent with "drives[0] in `config/dev.yaml`" because `seed.py` inserts drives in
+config order.
+
+The table is used instead of the config file so that the API machine (ripperdev, which
+runs with `drives: []` in its own config) resolves the same drive row as the ripper
+machine (rimmer, which seeded the row).  Hard-coding a device path is never acceptable.
+
+If no active drive with `env = 'dev'` exists in the table, the tab is disabled with the
+reason "No rescue drive configured."
 
 ### 2.2 Tab enable / disable
 
@@ -31,33 +39,41 @@ The tab is enabled only when **both** conditions hold simultaneously:
 | Condition | Detail |
 |-----------|--------|
 | Dev ripping is stopped | `ripping_enabled = false` in the `settings` table |
-| A rescue-eligible disc is in the rescue drive | The disc in `drives[0]` has been fingerprinted (using the same insertion-time `compute_dvd_id` logic as the normal pipeline — no extra button) **and** that fingerprint matches a `Disc` row in the DEV database whose **most recent completed `RipJob`** (status `done` or `error`) has `outcome = "failed"` or `outcome = "dirty"` |
+| A rescue-eligible disc is in the rescue drive | The disc in the rescue drive (§2.1) has been fingerprinted **and** its **most recent completed `RipJob`** (status `done` or `error`) has `outcome = "failed"` or `outcome = "dirty"` |
 
-> **Eligibility rule:** A disc is eligible if and only if its most recently-completed rip job has `outcome IN ("failed", "dirty")`.  Discs whose last job was `"clean"`, `"rescue"`, or `"cancelled"`, and discs with no completed jobs, are not eligible.  This check is intentionally independent of `disc.status`: a disc can sit at `DiscStatus.ripped` with `rip_quality = "dirty"` and still be eligible.
+> **Eligibility rule:** A disc is eligible if and only if its most recently-completed rip job has `outcome IN ("failed", "dirty")`.  Discs whose last job was `"clean"`, `"rescue"`, or `"cancelled"`, and discs with no completed jobs, are not eligible.  This check is intentionally independent of `disc.status`.
 
-If either condition fails, the tab renders in a greyed-out state, with a hover tooltip showing the reason:
+#### Disabled tab behaviour
 
-- "Start a rescue session by stopping ripping first."
-- "No disc in rescue drive."
-- "Disc not yet fingerprinted — wait for the next poll."
-- "Disc in rescue drive has not been attempted by the normal pipeline yet."
-- "Disc in rescue drive is already clean — no rescue needed."
+When conditions are not met, the **tab link itself** is replaced by an unclickable,
+greyed-out element.  There is no disabled-state page content — the tab is simply not
+selectable.  A hover tooltip on the element shows the reason (see check order below).
 
-**Collision guard:** while any `rescue_run` row has `status IN ("pending", "running")` for the rescue drive:
-- `POST /api/settings/ripping_enabled` with `ripping_enabled: true` returns HTTP 409 with a clear message ("A rescue run is in progress. Cancel or wait for it to finish before resuming ripping.").
-- `start_eligible_rip_jobs` skips any queued rip job for the rescue drive.  A re-insertion during this time still creates a queued rip job (normal disc detection), but the job will never start until the rescue run ends.
+If the user is already on the Rescue tab when it becomes disabled, the UI automatically
+navigates them to Drive Status.
 
-If either condition fails, the tab renders in a greyed-out state.  The hover tooltip
-shows a short human-readable reason, e.g.:
+**Exception:** while any `rescue_run` row has `status IN ("pending", "running")`, the
+tab remains enabled regardless of all other conditions, so the user can always watch the
+running action and cancel it.
 
-- "Start a rescue session by stopping ripping first."
-- "No disc in rescue drive."
-- "Disc not yet fingerprinted — wait for the next poll."
-- "Disc in rescue drive has not been attempted by the normal pipeline yet."
-- "Disc in rescue drive is already clean — no rescue needed."
+The tab re-evaluates every 2 s.
 
-The tab re-evaluates on every normal poll cycle (3 s).  It disables again as soon as
-the disc is ejected **or** ripping is re-enabled.
+#### Tooltip reason check order
+
+The first failing check in this sequence is what the tooltip shows:
+
+1. **Ripping running** — "Start a rescue session by stopping ripping first."
+2. **No rescue drive** — "No rescue drive configured."
+3. **No disc** — "No disc in rescue drive."
+4. **Not attempted** — "Disc in rescue drive has not been attempted by the normal pipeline yet."
+   (This also covers the intermediate "not yet fingerprinted" state.)
+5. **Not failed/dirty** — "Disc in rescue drive is already clean — no rescue needed."
+
+#### Collision guard
+
+While any `rescue_run` row has `status IN ("pending", "running")`:
+- `PUT /api/settings/ripping-enabled` with `ripping_enabled: true` returns HTTP 409.
+- `start_eligible_rip_jobs` skips any queued rip job for the rescue drive.
 
 ### 2.3 Tab content when enabled
 
