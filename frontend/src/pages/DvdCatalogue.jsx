@@ -15,7 +15,15 @@ function QualityBadge({ row }) {
   if (!row.disc_id) return <span className="catalogue-dim">—</span>;
 
   const { disc_status: status, disc_rip_method: method, disc_rip_quality: quality,
-          disc_rip_reason: reason, disc_imported: imported } = row;
+          disc_rip_reason: reason, disc_imported: imported,
+          disc_unreadable_bytes: unreadableBytesRaw } = row;
+
+  const unreadableBytes = unreadableBytesRaw != null && unreadableBytesRaw > 0 ? unreadableBytesRaw : null;
+  const lostSuffix = unreadableBytes
+    ? ` · ${unreadableBytes >= 1e6
+        ? `${(unreadableBytes / 1e6).toFixed(0)} MB`
+        : `${(unreadableBytes / 1e3).toFixed(0)} KB`} lost`
+    : "";
 
   if (imported) {
     return <span className="quality-badge legacy">◇ Legacy</span>;
@@ -40,7 +48,7 @@ function QualityBadge({ row }) {
         </span>
       );
     }
-    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · re-ripping</span>;
+    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · re-ripping{lostSuffix}</span>;
     if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · re-ripping</span>;
     return <span className="quality-badge pending">◌ Pending</span>;
   }
@@ -67,8 +75,15 @@ function QualityBadge({ row }) {
       </span>
     );
   }
+  if (quality === "rescued") {
+    return (
+      <span className="quality-badge rescued">
+        ✦ Rescued{lostSuffix}
+      </span>
+    );
+  }
   if (quality === "dirty") {
-    return <span className="quality-badge dirty">⚠ Dirty · dvdbackup</span>;
+    return <span className="quality-badge dirty">⚠ Dirty · dvdbackup{lostSuffix}</span>;
   }
   if (quality === "clean") {
     return <span className="quality-badge clean">✓ Clean · dvdbackup</span>;
@@ -221,13 +236,13 @@ export default function DvdCatalogue() {
               ))}
             </div>
             <div className="catalogue-filters">
-              {[[null, "All"], ["clean", "Clean"], ["dirty", "Dirty"], ["failed", "Failed"], ["legacy", "Legacy"]].map(([key, label]) => (
+              {[[null, "All"], ["clean", "Clean"], ["dirty", "Dirty"], ["rescued", "Rescued"], ["failed", "Failed"], ["legacy", "Legacy"]].map(([key, label]) => (
                 <button
                   key={key ?? "all"}
-                  className={`catalogue-filter-btn${quality === key ? " active" : ""}`}
+                  className={`catalogue-filter-btn${quality === key ? " active" : ""}${key === "rescued" ? " rescued" : ""}`}
                   onClick={() => { setQuality(key); setLoading(true); }}
                 >
-                  {label}
+                  {key === "rescued" ? `✦ ${label}` : label}
                 </button>
               ))}
             </div>

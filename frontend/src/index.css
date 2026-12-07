@@ -662,6 +662,16 @@ body {
   color: var(--text-dim);
 }
 
+.quality-badge.rescued {
+  background: rgba(217, 119, 6, 0.18);
+  color: #d97706;
+}
+
+[data-theme="light"] .quality-badge.rescued {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
 [data-theme="light"] .quality-badge.clean {
   background: rgba(22, 101, 52, 0.12);
   color: #15803d;
@@ -1236,6 +1246,12 @@ button:disabled {
   background: rgba(147, 112, 219, 0.18);
   color: #a07be0;
   border-color: #a07be0;
+}
+
+.catalogue-filter-btn.rescued.active {
+  background: rgba(217, 119, 6, 0.18);
+  color: #d97706;
+  border-color: #d97706;
 }
 
 .catalogue-search-wrapper {
