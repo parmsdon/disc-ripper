@@ -200,8 +200,10 @@ def rescue_status():
                 "mapfile_total_bytes": run.mapfile_total_bytes,
                 "mapfile_rescued_bytes": run.mapfile_rescued_bytes,
                 "mapfile_bad_bytes": run.mapfile_bad_bytes,
+                "mapfile_untried_bytes": run.mapfile_untried_bytes,
                 "mapfile_phase": run.mapfile_phase,
                 "mapfile_updated_at": run.mapfile_updated_at.isoformat() if run.mapfile_updated_at else None,
+                "mapfile_rescued_at": run.mapfile_rescued_at.isoformat() if run.mapfile_rescued_at else None,
             }
 
     run_active = current_run is not None and current_run["status"] in ("pending", "running")
@@ -305,12 +307,34 @@ def rescue_log():
         return jsonify({"error": f"rescue run {run_id} not found"}), 404
 
     done = run.status not in ("pending", "running")
-    db_bytes = (run.log or "").encode("utf-8")
-    safe_offset = max(0, min(offset, len(db_bytes)))
-    chunk = db_bytes[safe_offset:]
+    window = run.log or ""
+    window_bytes = window.encode("utf-8")
+    window_len = len(window_bytes)
+    total_bytes = run.log_total_bytes or window_len
+
+    # window covers [window_start, total_bytes) of the full processed stream
+    window_start = max(0, total_bytes - window_len)
+
+    if offset < window_start:
+        # Client's offset is before the current window — the window has scrolled
+        # past what it has seen.  Return the full window and signal a reset.
+        return jsonify({
+            "text": window,
+            "offset": total_bytes,
+            "total_bytes": total_bytes,
+            "reset": True,
+            "done": done,
+        })
+
+    # Normal incremental fetch within the current window.
+    serve_start = offset - window_start
+    serve_start = max(0, min(serve_start, window_len))
+    chunk = window_bytes[serve_start:]
     return jsonify({
         "text": chunk.decode("utf-8", errors="replace"),
-        "offset": safe_offset + len(chunk),
+        "offset": window_start + serve_start + len(chunk),
+        "total_bytes": total_bytes,
+        "reset": False,
         "done": done,
     })
 

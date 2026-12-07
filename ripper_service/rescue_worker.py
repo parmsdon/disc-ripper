@@ -241,9 +241,11 @@ def _update_output_bytes(run_id: int, path: Path, session_factory) -> None:
 def _parse_mapfile(map_path: Path) -> "dict | None":
     """Parse a ddrescue mapfile and return progress totals, or None on error.
 
-    Returns dict with total_bytes, rescued_bytes, bad_bytes, phase (pass number).
-    The first non-comment line is the status line (pos/status/pass); subsequent
-    non-comment lines are block lines (pos  size  status).
+    Returns dict with total_bytes, rescued_bytes, bad_bytes, untried_bytes,
+    phase (pass number as string).
+    Status values: '+' = rescued, '-' = bad, '?' = non-tried (untried),
+    '/' = non-trimmed, '*' = non-scraped.  All non-'+'/'-' statuses count
+    as untried for the "bytes still to try" display.
     """
     try:
         with open(map_path, "r", errors="replace") as f:
@@ -254,6 +256,7 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
     total_bytes = 0
     rescued_bytes = 0
     bad_bytes = 0
+    untried_bytes = 0
     phase = None
     status_line_seen = False
 
@@ -279,6 +282,8 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
                 rescued_bytes += size
             elif status == "-":
                 bad_bytes += size
+            else:
+                untried_bytes += size  # ?, /, * — still to be tried
         except (ValueError, IndexError):
             continue
 
@@ -289,6 +294,7 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
         "total_bytes": total_bytes,
         "rescued_bytes": rescued_bytes,
         "bad_bytes": bad_bytes,
+        "untried_bytes": untried_bytes,
         "phase": phase,
     }
 
@@ -302,11 +308,17 @@ def _update_mapfile_progress(run_id: int, map_path: Path, session_factory) -> No
     try:
         run = session.get(RescueRun, run_id)
         if run:
+            now = naive_utcnow()
+            prev_rescued = run.mapfile_rescued_bytes or 0
             run.mapfile_total_bytes = info["total_bytes"]
             run.mapfile_rescued_bytes = info["rescued_bytes"]
             run.mapfile_bad_bytes = info["bad_bytes"]
+            run.mapfile_untried_bytes = info["untried_bytes"]
             run.mapfile_phase = info["phase"]
-            run.mapfile_updated_at = naive_utcnow()
+            run.mapfile_updated_at = now
+            # Track when rescued bytes last increased for stall detection.
+            if info["rescued_bytes"] > prev_rescued or run.mapfile_rescued_at is None:
+                run.mapfile_rescued_at = now
             session.commit()
     except Exception:
         logger.warning("Failed to update mapfile progress for rescue run %s", run_id, exc_info=True)
@@ -315,24 +327,25 @@ def _update_mapfile_progress(run_id: int, map_path: Path, session_factory) -> No
 
 
 def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
-    """Update the DB log tail from the current raw log file."""
+    """Update the DB log tail and total-bytes counter from the current log file.
+
+    Reads the whole file so log_total_bytes is accurate — ddrescue output is
+    mostly repeated \r-overwritten progress lines, so the actual disk size stays
+    manageable (a few hundred KB even for multi-hour runs).
+    """
     if not log_path.exists():
         return
     session = session_factory()
     try:
         with open(log_path, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            # Read twice as much raw to give CR processing enough material
-            start = max(0, size - LOG_TAIL_BYTES * 2)
-            f.seek(start)
             raw = f.read()
-        clean = _process_cr(raw.decode("utf-8", errors="replace"))
-        if len(clean) > LOG_TAIL_BYTES:
-            clean = clean[-LOG_TAIL_BYTES:]
+        all_clean = _process_cr(raw.decode("utf-8", errors="replace"))
+        total_chars = len(all_clean)
+        tail = all_clean[-LOG_TAIL_BYTES:] if total_chars > LOG_TAIL_BYTES else all_clean
         run = session.get(RescueRun, run_id)
         if run:
-            run.log = clean
+            run.log = tail
+            run.log_total_bytes = total_chars
             session.commit()
     except Exception:
         logger.warning("Failed to refresh DB log for rescue run %s", run_id, exc_info=True)

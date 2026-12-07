@@ -13,6 +13,17 @@ const ACTION_LABELS = {
 
 const STATUS_RUNNING = new Set(["pending", "running"]);
 
+// Phase number → human label
+const PHASE_NAMES = {
+  "1": "Pass 1 — Copying",
+  "2": "Pass 2 — Retrying",
+  "3": "Pass 3 — Retrying",
+};
+function phaseName(p) { return p ? (PHASE_NAMES[p] || `Pass ${p}`) : null; }
+
+// ddrescue step names for make_iso_and_replace
+const ISO_STEPS = ["Decrypting via MakeMKV", "Fingerprint check", "Copying to datastore", "Encode jobs queued"];
+
 function runPillClass(run) {
   if (!run) return "";
   if (STATUS_RUNNING.has(run.status)) return "ripping";
@@ -22,34 +33,34 @@ function runPillClass(run) {
   return "";
 }
 
-function formatBytes(bytes) {
-  if (bytes == null) return null;
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`;
-  return `${(bytes / 1e3).toFixed(0)} KB`;
+function fmtBytes(bytes, dp = 2) {
+  if (bytes == null || bytes === 0) return "0 B";
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(dp)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(dp)} MB`;
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(dp)} KB`;
+  return `${bytes} B`;
 }
 
-function formatPct(num, denom) {
-  if (!denom) return null;
-  return `${((num / denom) * 100).toFixed(1)}%`;
+function fmtBytesShort(bytes) { return fmtBytes(bytes, 1); }
+
+function fmtDuration(ms) {
+  if (ms == null || ms < 0) return null;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
-// Terminal emulator: applies a chunk of raw output text to the state.
-// Handles \r (carriage return), \n (newline), ESC[nA (cursor up N), strips all other ANSI.
+// Apply a chunk of raw terminal output to state.
+// Handles \r, \n, ESC[nA cursor-up, strips other ANSI.
 function applyTerminalChunk(state, text) {
-  const lines = state.lines.slice(); // shallow copy
+  const lines = state.lines.slice();
   let { cursorLine, cursorCol } = state;
   let i = 0;
-
   while (i < text.length) {
     const ch = text[i];
-
-    if (ch === "\r") {
-      cursorCol = 0;
-      i++;
-      continue;
-    }
-
+    if (ch === "\r") { cursorCol = 0; i++; continue; }
     if (ch === "\n") {
       cursorLine++;
       cursorCol = 0;
@@ -57,26 +68,18 @@ function applyTerminalChunk(state, text) {
       i++;
       continue;
     }
-
     if (ch === "\x1b") {
       i++;
       if (i < text.length && text[i] === "[") {
         i++;
         let numStr = "";
-        while (i < text.length && text[i] >= "0" && text[i] <= "9") {
-          numStr += text[i++];
-        }
+        while (i < text.length && text[i] >= "0" && text[i] <= "9") numStr += text[i++];
         const n = numStr ? parseInt(numStr, 10) : 1;
         const cmd = i < text.length ? text[i++] : "";
-        if (cmd === "A") {
-          cursorLine = Math.max(0, cursorLine - n);
-        }
-        // all other CSI sequences dropped
+        if (cmd === "A") cursorLine = Math.max(0, cursorLine - n);
       }
-      // bare ESC dropped
       continue;
     }
-
     while (lines.length <= cursorLine) lines.push("");
     const line = lines[cursorLine];
     if (cursorCol >= line.length) {
@@ -87,80 +90,234 @@ function applyTerminalChunk(state, text) {
     cursorCol++;
     i++;
   }
-
   return { lines, cursorLine, cursorCol };
 }
 
-function ProgressPanel({ run }) {
-  const { mapfile_total_bytes: total, mapfile_rescued_bytes: rescued,
-          mapfile_bad_bytes: bad, mapfile_phase: phase,
-          mapfile_updated_at: updatedAt, output_bytes, ddrescue_unreadable_bytes } = run;
+// ── Item 4: Drive pills ──────────────────────────────────────────────────────
 
-  const hasProg = total != null && total > 0;
-  const rescuedPct = hasProg ? (rescued / total) * 100 : null;
-  const badPct = hasProg && bad ? (bad / total) * 100 : null;
-
+function DrivePills({ driveHistory, untriedDrives }) {
+  if (!driveHistory?.length && !untriedDrives?.length) return null;
   return (
-    <div style={{
-      border: "1px solid var(--border)",
-      borderRadius: 6,
-      padding: "10px 14px",
-      marginBottom: 12,
-      fontSize: 13,
-    }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
-        {phase != null && (
-          <span style={{ fontWeight: 600 }}>Pass {phase}</span>
-        )}
-        {hasProg && (
-          <>
-            <span style={{ color: "#6bbf6b" }}>
-              Rescued: {formatBytes(rescued)} / {formatBytes(total)}
-              {rescuedPct != null && ` (${rescuedPct.toFixed(1)}%)`}
-            </span>
-            {bad > 0 && (
-              <span style={{ color: "#c33" }}>
-                Bad: {formatBytes(bad)}
-                {badPct != null && ` (${badPct.toFixed(2)}%)`}
-              </span>
-            )}
-            <div style={{
-              flexBasis: "100%",
-              height: 6,
-              background: "var(--border)",
-              borderRadius: 3,
-              overflow: "hidden",
-              marginTop: 4,
-            }}>
-              <div style={{
-                height: "100%",
-                width: `${rescuedPct}%`,
-                background: bad > 0 ? "#c33" : "#6bbf6b",
-                borderRadius: 3,
-                transition: "width 0.5s",
-              }} />
-            </div>
-          </>
-        )}
-        {!hasProg && output_bytes != null && (
-          <span className="catalogue-dim">{formatBytes(output_bytes)} written</span>
-        )}
-        {ddrescue_unreadable_bytes != null && run.status === "done" && (
-          <span style={{ color: ddrescue_unreadable_bytes > 0 ? "#c33" : "#6bbf6b", fontWeight: 600 }}>
-            {ddrescue_unreadable_bytes > 0
-              ? `${formatBytes(ddrescue_unreadable_bytes)} unrecoverable`
-              : "Fully recovered"}
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+      {(driveHistory || []).map((h) => {
+        const bad = h.unreadable_bytes;
+        const badStr = bad > 0 ? `${fmtBytesShort(bad)} bad` : "clean";
+        const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""} · ${badStr}`;
+        return (
+          <span
+            key={h.drive_label}
+            className={`status-pill ${h.is_current_drive ? "ripping" : "done"}`}
+            style={h.is_current_drive ? { fontWeight: 700, outline: "2px solid currentColor", outlineOffset: 1 } : {}}
+            title={h.is_current_drive ? "Current drive" : undefined}
+          >
+            {label}
           </span>
-        )}
-        {updatedAt && hasProg && (
-          <span className="catalogue-dim" style={{ marginLeft: "auto", fontSize: 12 }}>
-            updated {new Date(updatedAt).toLocaleTimeString()}
-          </span>
-        )}
-      </div>
+        );
+      })}
+      {(untriedDrives || []).map((label) => (
+        <span key={label} className="status-pill idle" style={{ opacity: 0.45 }}>
+          {label} · untried
+        </span>
+      ))}
     </div>
   );
 }
+
+// ── Item 13: Disc sector map ─────────────────────────────────────────────────
+
+function DiscMap({ rescued, bad, untried, total }) {
+  if (!total) return null;
+  const pRescued = (rescued / total) * 100;
+  const pBad     = (bad / total) * 100;
+  const pUntried = (untried / total) * 100;
+  return (
+    <div
+      title={`Rescued ${(pRescued).toFixed(1)}% · Bad ${(pBad).toFixed(2)}% · Untried ${(pUntried).toFixed(1)}%`}
+      style={{
+        height: 8, borderRadius: 4, overflow: "hidden",
+        background: "var(--border)", display: "flex",
+        marginTop: 6, marginBottom: 2,
+      }}
+    >
+      <div style={{ width: `${pRescued}%`, background: "#4a9", flexShrink: 0 }} />
+      <div style={{ width: `${pBad}%`,     background: "#c44", flexShrink: 0 }} />
+      {/* untried is implicit remainder */}
+    </div>
+  );
+}
+
+// ── Item 13: Progress panel ──────────────────────────────────────────────────
+
+function ProgressPanel({ run, existingUnreadable, startedAt }) {
+  const {
+    mapfile_total_bytes: total,
+    mapfile_rescued_bytes: rescued,
+    mapfile_bad_bytes: bad,
+    mapfile_untried_bytes: untried,
+    mapfile_phase: phase,
+    mapfile_updated_at: updatedAt,
+    mapfile_rescued_at: rescuedAt,
+    output_bytes, ddrescue_unreadable_bytes,
+    action, status,
+  } = run;
+
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!STATUS_RUNNING.has(status)) return;
+    const id = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(id);
+  }, [status]);
+
+  const isActive = STATUS_RUNNING.has(status);
+  const isDone = status === "done";
+
+  // ── ddrescue progress ──
+  if (action === "ddrescue") {
+    const hasMap = total != null && total > 0;
+    const rescuedPct  = hasMap ? (rescued / total) * 100 : null;
+    const badPct      = hasMap ? (bad / total) * 100 : null;
+    const untriedLeft = hasMap ? (untried ?? (total - (rescued ?? 0) - (bad ?? 0))) : null;
+
+    // Elapsed time
+    const elapsedMs = startedAt ? now - new Date(startedAt).getTime() : null;
+
+    // Time since rescued bytes last increased
+    const staleSecs = rescuedAt ? (now - new Date(rescuedAt).getTime()) / 1000 : null;
+    const staleAmber = staleSecs != null && staleSecs > 300;
+    const staleRed   = staleSecs != null && staleSecs > 900;
+    const staleColor = staleRed ? "#c33" : staleAmber ? "#d97706" : null;
+
+    // Live comparison vs existing rip
+    let comparisonEl = null;
+    if (hasMap && isDone && ddrescue_unreadable_bytes != null) {
+      if (existingUnreadable == null) {
+        comparisonEl = <span className="catalogue-dim">No previous rip to compare</span>;
+      } else if (existingUnreadable === 0) {
+        comparisonEl = <span className="catalogue-dim">Previous rip was already clean</span>;
+      } else {
+        const diff = existingUnreadable - ddrescue_unreadable_bytes;
+        if (diff > 0) {
+          comparisonEl = <span style={{ color: "#4a9", fontWeight: 600 }}>✓ {fmtBytesShort(diff)} better than existing rip</span>;
+        } else if (diff === 0) {
+          comparisonEl = <span className="catalogue-dim">Same as existing rip</span>;
+        } else {
+          comparisonEl = <span style={{ color: "#c33" }}>Worse than existing rip by {fmtBytesShort(-diff)}</span>;
+        }
+      }
+    } else if (hasMap && isActive && existingUnreadable != null && bad != null) {
+      if (existingUnreadable === 0) {
+        comparisonEl = <span className="catalogue-dim">Previous rip was clean</span>;
+      } else {
+        const diff = existingUnreadable - bad;
+        if (diff > 0) {
+          comparisonEl = <span style={{ color: "#4a9" }}>Already better: {fmtBytesShort(diff)} less bad so far</span>;
+        } else {
+          comparisonEl = <span className="catalogue-dim">Existing rip had {fmtBytesShort(existingUnreadable)} bad</span>;
+        }
+      }
+    }
+
+    return (
+      <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
+        {/* Phase + elapsed */}
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 6 }}>
+          {phaseName(phase) && <span style={{ fontWeight: 600 }}>{phaseName(phase)}</span>}
+          {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
+          {staleColor && isActive && (
+            <span style={{ color: staleColor, fontWeight: staleRed ? 700 : 400 }}>
+              {staleRed
+                ? `No progress for ${Math.floor(staleSecs / 60)} min — consider Cancel and trying another drive`
+                : `No progress for ${Math.floor(staleSecs / 60)} min`}
+            </span>
+          )}
+        </div>
+
+        {/* Bytes row */}
+        {hasMap && (
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
+            <span style={{ color: "#4a9" }}>
+              Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
+            </span>
+            {untriedLeft > 0 && (
+              <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>
+            )}
+            {bad > 0 && (
+              <span style={{ color: "#c33" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>
+            )}
+          </div>
+        )}
+
+        {/* Disc map */}
+        {hasMap && (
+          <DiscMap
+            rescued={rescued ?? 0}
+            bad={bad ?? 0}
+            untried={untriedLeft ?? 0}
+            total={total}
+          />
+        )}
+
+        {/* Progress bar */}
+        {hasMap && (
+          <div style={{ height: 6, background: "var(--border)", borderRadius: 3, overflow: "hidden", marginBottom: 4 }}>
+            <div style={{ height: "100%", width: `${rescuedPct}%`, background: bad > 0 ? "#c44" : "#4a9", borderRadius: 3, transition: "width 0.5s" }} />
+          </div>
+        )}
+
+        {/* Comparison + final summary */}
+        {comparisonEl && <div style={{ marginTop: 4 }}>{comparisonEl}</div>}
+        {isDone && ddrescue_unreadable_bytes != null && (
+          <div style={{ marginTop: 4, fontWeight: 600, color: ddrescue_unreadable_bytes > 0 ? "#c33" : "#4a9" }}>
+            {ddrescue_unreadable_bytes > 0
+              ? `${fmtBytesShort(ddrescue_unreadable_bytes)} unrecoverable`
+              : "Fully recovered — no bad sectors"}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ── make_iso_and_replace progress ──
+  if (action === "make_iso_and_replace") {
+    // Parse completed steps from log
+    const logText = run.log || "";
+    const stepsDone = ISO_STEPS.map((step, i) => {
+      // Steps write "Step N/5:" markers in the log
+      return logText.includes(`Step ${i + 1}/5:`);
+    });
+    const lastDone = stepsDone.lastIndexOf(true);
+    // % from output_bytes vs mapfile_total_bytes (img file size)
+    const pct = (output_bytes && total) ? Math.min(100, (output_bytes / total) * 100) : null;
+
+    return (
+      <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
+        {pct != null && (
+          <>
+            <div style={{ marginBottom: 4 }}>Decrypting: {pct.toFixed(0)}% ({fmtBytesShort(output_bytes)} / {fmtBytesShort(total)})</div>
+            <div style={{ height: 6, background: "var(--border)", borderRadius: 3, overflow: "hidden", marginBottom: 6 }}>
+              <div style={{ height: "100%", width: `${pct}%`, background: "#4a9", borderRadius: 3, transition: "width 0.5s" }} />
+            </div>
+          </>
+        )}
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {ISO_STEPS.slice(0, 4).map((step, i) => (
+            <span
+              key={step}
+              className={`status-pill ${i <= lastDone ? "done" : i === lastDone + 1 && isActive ? "ripping" : "idle"}`}
+              style={{ fontSize: 12, opacity: i > lastDone + 1 ? 0.4 : 1 }}
+            >
+              {i <= lastDone ? `✓ ${step}` : step}
+            </span>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+// ── Main component ───────────────────────────────────────────────────────────
 
 export default function Rescue() {
   const navigate = useNavigate();
@@ -176,8 +333,7 @@ export default function Rescue() {
   const termStateRef = useRef({ lines: [], cursorLine: 0, cursorCol: 0 });
 
   const fetchStatus = useCallback(() => {
-    api
-      .getRescueStatus()
+    api.getRescueStatus()
       .then((d) => {
         setStatus(d);
         setError(null);
@@ -188,7 +344,6 @@ export default function Rescue() {
           termStateRef.current = { lines: [], cursorLine: 0, cursorCol: 0 };
           setLogLines([]);
           setUserScrolledUp(false);
-          // Auto-open output when a run becomes active.
           if (runId !== null) setOutputOpen(true);
         }
       })
@@ -207,7 +362,7 @@ export default function Rescue() {
     }
   }, [status?.enabled, navigate]);
 
-  // Incremental log polling with terminal emulation.
+  // Incremental log polling with terminal emulation and reset detection.
   useEffect(() => {
     let id = null;
     function pollLog() {
@@ -215,10 +370,15 @@ export default function Rescue() {
       if (!run) return;
       const isActive = STATUS_RUNNING.has(run.status);
       if (!isActive && logOffsetRef.current > 0) return;
-      api
-        .getRescueLog(run.id, logOffsetRef.current)
+      api.getRescueLog(run.id, logOffsetRef.current)
         .then((d) => {
-          if (d.text) {
+          if (d.reset) {
+            // Window scrolled past stored offset — replace content with current window.
+            const freshState = applyTerminalChunk({ lines: [], cursorLine: 0, cursorCol: 0 }, d.text);
+            termStateRef.current = freshState;
+            setLogLines(freshState.lines.slice());
+            logOffsetRef.current = d.offset;
+          } else if (d.text) {
             termStateRef.current = applyTerminalChunk(termStateRef.current, d.text);
             setLogLines(termStateRef.current.lines.slice());
             logOffsetRef.current = d.offset;
@@ -242,14 +402,12 @@ export default function Rescue() {
   function handleLogScroll() {
     const el = logRef.current;
     if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-    setUserScrolledUp(!atBottom);
+    setUserScrolledUp(el.scrollHeight - el.scrollTop - el.clientHeight >= 60);
   }
 
   function handleStart(action) {
     setActionPending(true);
-    api
-      .startRescueRun(action)
+    api.startRescueRun(action)
       .then(() => {
         termStateRef.current = { lines: [], cursorLine: 0, cursorCol: 0 };
         logOffsetRef.current = 0;
@@ -266,8 +424,7 @@ export default function Rescue() {
     const runId = status?.current_run?.id;
     if (!runId) return;
     setActionPending(true);
-    api
-      .cancelRescueRun(runId)
+    api.cancelRescueRun(runId)
       .catch((e) => setError(e.message))
       .finally(() => { setActionPending(false); fetchStatus(); });
   }
@@ -275,63 +432,49 @@ export default function Rescue() {
   function handleClearFiles() {
     if (!window.confirm("Delete all rescue files for this disc?")) return;
     setActionPending(true);
-    api
-      .clearRescueFiles()
+    api.clearRescueFiles()
       .then(() => fetchStatus())
       .catch((e) => setError(e.message))
       .finally(() => setActionPending(false));
   }
 
-  if (!status) {
-    return <div className="catalogue-dim">Loading rescue status…</div>;
-  }
+  if (!status) return <div className="catalogue-dim">Loading rescue status…</div>;
 
-  const { enabled, disc, current_run, img_exists, rescue_dir,
-          rescue_dir_free_gb: free_gb,
-          existing_rip_unreadable_bytes, existing_rip_method } = status;
+  const {
+    enabled, disc, current_run, img_exists, rescue_dir,
+    rescue_dir_free_gb: free_gb,
+    existing_rip_unreadable_bytes, existing_rip_method,
+    drive_history, untried_drives,
+  } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
 
   return (
     <div style={{ overflowX: "hidden" }}>
-      <div className="panel">
-        <h2>Rescue</h2>
-      </div>
+      <div className="panel"><h2>Rescue</h2></div>
 
       {error && (
-        <div className="status-pill error" style={{ marginBottom: 12, padding: "6px 12px" }}>
-          {error}
-        </div>
+        <div className="status-pill error" style={{ marginBottom: 12, padding: "6px 12px" }}>{error}</div>
       )}
 
-      {/* Disc info panel */}
+      {/* Disc info */}
       {disc && (
-        <div style={{
-          border: "1px solid var(--border)",
-          borderRadius: 6,
-          padding: "12px 16px",
-          marginBottom: 16,
-        }}>
+        <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "12px 16px", marginBottom: 14 }}>
           <div style={{ fontWeight: 600, marginBottom: 4 }}>
             {disc.temp_name || `Disc #${disc.id}`}
           </div>
           <div className="catalogue-dim" style={{ fontSize: 13, marginBottom: 4 }}>
-            Fingerprint: {disc.disc_fingerprint || "—"} · Quality:{" "}
-            {disc.rip_quality || "—"}
+            Fingerprint: {disc.disc_fingerprint || "—"} · Quality: {disc.rip_quality || "—"}
             {existing_rip_unreadable_bytes != null && existing_rip_unreadable_bytes > 0 && (
-              <span style={{ color: "#c33" }}>
-                {" "}· {formatBytes(existing_rip_unreadable_bytes)} lost ({existing_rip_method || "unknown"})
-              </span>
+              <span style={{ color: "#c33" }}> · {fmtBytesShort(existing_rip_unreadable_bytes)} lost ({existing_rip_method || "unknown"})</span>
             )}
             {existing_rip_unreadable_bytes === 0 && (
-              <span style={{ color: "#6bbf6b" }}> · fully readable</span>
+              <span style={{ color: "#4a9" }}> · fully readable</span>
             )}
           </div>
           {disc.error_message && (
-            <div style={{ fontSize: 13, color: "var(--error-text, #c33)" }}>
-              Error: {disc.error_message}
-            </div>
+            <div style={{ fontSize: 13, color: "var(--error-text, #c33)" }}>Error: {disc.error_message}</div>
           )}
           {rescue_dir && disc.disc_fingerprint && (
             <div className="catalogue-dim" style={{ fontSize: 12, marginTop: 4, fontFamily: "monospace" }}>
@@ -341,90 +484,65 @@ export default function Rescue() {
         </div>
       )}
 
+      {/* Item 4: Drive pills */}
+      <DrivePills driveHistory={drive_history} untriedDrives={untried_drives} />
+
       {/* Action buttons */}
       {enabled && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
-          <button
-            onClick={() => handleStart("ddrescue")}
-            disabled={anyBusy}
-            title={anyBusy ? "Action in progress" : undefined}
-            className="ripping-toggle"
-          >
+          <button onClick={() => handleStart("ddrescue")} disabled={anyBusy} className="ripping-toggle">
             {ACTION_LABELS.ddrescue}
           </button>
           <button
             onClick={() => handleStart("make_iso_and_replace")}
             disabled={anyBusy || !img_exists}
-            title={!img_exists ? "Run ddrescue first to create the image" : anyBusy ? "Action in progress" : undefined}
+            title={!img_exists ? "Run ddrescue first to create the image" : undefined}
             className="ripping-toggle"
           >
             {ACTION_LABELS.make_iso_and_replace}
           </button>
-          <button
-            onClick={handleClearFiles}
-            disabled={anyBusy}
-            className="ripping-pause"
-          >
+          <button onClick={handleClearFiles} disabled={anyBusy} className="ripping-pause">
             {ACTION_LABELS.clear_files}
           </button>
         </div>
       )}
 
-      {/* Free space warning */}
-      {enabled && free_gb !== null && free_gb < 10 && (
-        <div style={{
-          border: "1px solid var(--warning-border, #c80)",
-          borderRadius: 6,
-          padding: "8px 12px",
-          marginBottom: 12,
-          fontSize: 13,
-          color: "var(--warning-text, #850)",
-        }}>
+      {/* Warnings */}
+      {enabled && free_gb != null && free_gb < 10 && (
+        <div style={{ border: "1px solid var(--warning-border, #c80)", borderRadius: 6, padding: "8px 12px", marginBottom: 12, fontSize: 13, color: "var(--warning-text, #850)" }}>
           ⚠ Low disk space: {free_gb} GB free in rescue folder.
         </div>
       )}
-
-      {/* Fingerprint mismatch warning */}
       {run?.fingerprint_mismatch && (
-        <div style={{
-          border: "2px solid var(--error-border, #c33)",
-          borderRadius: 6,
-          padding: "10px 14px",
-          marginBottom: 12,
-          fontSize: 14,
-          fontWeight: 600,
-          color: "var(--error-text, #c33)",
-        }}>
+        <div style={{ border: "2px solid var(--error-border, #c33)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 14, fontWeight: 600, color: "var(--error-text, #c33)" }}>
           ⚠ Fingerprint mismatch — prod import will refuse this ISO
         </div>
       )}
 
-      {/* Current run status row */}
+      {/* Run status row */}
       {run && (
         <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>
             <strong>{ACTION_LABELS[run.action] || run.action}</strong>
             {" — "}
-            <span className={`status-pill ${runPillClass(run)}`}>
-              {run.status}
-            </span>
+            <span className={`status-pill ${runPillClass(run)}`}>{run.status}</span>
           </span>
           {runActive && (
-            <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">
-              Cancel
-            </button>
+            <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">Cancel</button>
           )}
           {run.iso_path && (
-            <span className="catalogue-dim" style={{ fontSize: 12, fontFamily: "monospace" }}>
-              ISO: {run.iso_path}
-            </span>
+            <span className="catalogue-dim" style={{ fontSize: 12, fontFamily: "monospace" }}>ISO: {run.iso_path}</span>
           )}
         </div>
       )}
 
-      {/* ddrescue progress panel */}
-      {run && run.action === "ddrescue" && (
-        <ProgressPanel run={run} />
+      {/* Item 13: Progress panel */}
+      {run && (run.action === "ddrescue" || run.action === "make_iso_and_replace") && (
+        <ProgressPanel
+          run={run}
+          existingUnreadable={existing_rip_unreadable_bytes}
+          startedAt={run.started_at}
+        />
       )}
 
       {/* Collapsible output pane */}
@@ -432,18 +550,7 @@ export default function Rescue() {
         <div>
           <button
             onClick={() => setOutputOpen((o) => !o)}
-            style={{
-              background: "none",
-              border: "none",
-              cursor: "pointer",
-              color: "var(--text-muted, #888)",
-              fontSize: 13,
-              padding: "2px 0",
-              marginBottom: outputOpen ? 6 : 0,
-              display: "flex",
-              alignItems: "center",
-              gap: 4,
-            }}
+            style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted, #888)", fontSize: 13, padding: "2px 0", marginBottom: outputOpen ? 6 : 0, display: "flex", alignItems: "center", gap: 4 }}
           >
             <span>{outputOpen ? "▾" : "▸"}</span>
             <span>Output {logLines.length > 0 ? `(${logLines.length} lines)` : ""}</span>
@@ -452,27 +559,9 @@ export default function Rescue() {
             <div
               ref={logRef}
               onScroll={handleLogScroll}
-              style={{
-                background: "#0a0a0a",
-                color: "#f5d76e",
-                fontFamily: "monospace",
-                fontSize: 14,
-                padding: "10px 12px",
-                borderRadius: 6,
-                width: "100%",
-                boxSizing: "border-box",
-                height: "calc(100vh - 340px)",
-                minHeight: 300,
-                overflowY: "auto",
-                overflowX: "hidden",
-                whiteSpace: "pre-wrap",
-                overflowWrap: "anywhere",
-              }}
+              style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 340px)", minHeight: 300, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
             >
-              {logLines.length > 0
-                ? logLines.join("\n")
-                : <span style={{ color: "#888" }}>No output yet.</span>
-              }
+              {logLines.length > 0 ? logLines.join("\n") : <span style={{ color: "#888" }}>No output yet.</span>}
             </div>
           )}
         </div>

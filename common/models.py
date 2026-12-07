@@ -436,13 +436,21 @@ class RescueRun(Base):
     # Bytes in unreadable sectors after ddrescue completes (NULL until then).
     ddrescue_unreadable_bytes = Column(BigInteger, nullable=True)
 
+    # Total processed chars written to the log file (monotonically increasing).
+    # Enables the API to detect when the sliding log window has scrolled past
+    # a client's stored offset and return a reset flag.
+    log_total_bytes = Column(BigInteger, nullable=True)
+
     # Live mapfile progress (written by the worker every ~10 s while ddrescue runs).
     mapfile_total_bytes    = Column(BigInteger, nullable=True)
     mapfile_rescued_bytes  = Column(BigInteger, nullable=True)
     mapfile_bad_bytes      = Column(BigInteger, nullable=True)
-    # copying | trimming | scraping | retrying | done
+    mapfile_untried_bytes  = Column(BigInteger, nullable=True)
+    # pass number as string ("1", "2", …)
     mapfile_phase          = Column(String(20), nullable=True)
     mapfile_updated_at     = Column(DateTime, nullable=True)
+    # Last time rescued_bytes increased — used for stall detection.
+    mapfile_rescued_at     = Column(DateTime, nullable=True)
 
     disc = relationship("Disc", foreign_keys=[disc_id])
 

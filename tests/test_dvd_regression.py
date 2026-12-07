@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 63 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 64 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -69,6 +69,7 @@ Scenarios:
  61.  dvd_catalogue_includes_disc_unreadable_bytes – /api/catalog/dvd-catalogue returns disc_unreadable_bytes per disc
  62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued filters to rescued-quality discs only
  63.  rescue_eligible_despite_queued_rerip         – dirty disc with queued re-rip job → rescue tab enabled
+ 64.  rescue_log_reset_recovery                    – log window replaced mid-run → API returns reset=True; client replaces content
 """
 import os
 import shutil
@@ -2490,6 +2491,10 @@ def test_rescue_ddrescue_mapfile_columns_written(db):
         f"mapfile_phase must be '2'; got {run_after.mapfile_phase!r}"
     )
     assert run_after.mapfile_updated_at is not None, "mapfile_updated_at must be set"
+    assert run_after.mapfile_untried_bytes == _484M, (
+        f"mapfile_untried_bytes must be {_484M} (the '?' block); got {run_after.mapfile_untried_bytes}"
+    )
+    assert run_after.mapfile_rescued_at is not None, "mapfile_rescued_at must be set"
 
 
 # ---------------------------------------------------------------------------
@@ -2851,3 +2856,59 @@ def test_rescue_eligible_despite_queued_rerip(flask_client):
     assert data.get("reason") is None or "clean" not in (data.get("reason") or ""), (
         f"Reason must not say 'clean'; got {data.get('reason')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 64: log window replaced mid-run → reset flag + content replacement
+# ---------------------------------------------------------------------------
+
+def test_rescue_log_reset_recovery(flask_client):
+    """When the DB log window has scrolled past the client's stored offset,
+    the API must return reset=True with the full current window so the client
+    can replace its content rather than freezing.
+
+    The test simulates this by writing a run with log_total_bytes > LOG_TAIL_BYTES:
+      - run.log = last 50_000 chars of a 90_000-char stream
+      - run.log_total_bytes = 90_000
+      - client requests offset=10_000 (inside the first window, now gone)
+      → reset=True, text = full current window, offset = 90_000
+    Then with offset=90_000 (at the end of the window):
+      → reset=False, text = "", offset = 90_000  (nothing new)
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+    app = client.application
+
+    disc = make_disc(session, drive_id, fingerprint="fp-log64")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+
+    LOG_TAIL = 50_000
+    TOTAL    = 90_000
+    # Craft a window that is exactly LOG_TAIL chars: 'A' * LOG_TAIL
+    window_text = "A" * LOG_TAIL
+    run.log = window_text
+    run.log_total_bytes = TOTAL
+    session.commit()
+
+    # 1. Client at offset=10_000 → inside first window (chars 0–50_000),
+    #    but that window is gone; current window covers chars 40_000–90_000.
+    #    window_start = 90_000 - 50_000 = 40_000 > 10_000 → reset.
+    resp = client.get(f"/api/rescue/log?run_id={run.id}&offset=10000")
+    assert resp.status_code == 200
+    d = resp.get_json()
+    assert d["reset"] is True, f"Expected reset=True; got {d}"
+    assert d["text"] == window_text, "reset response must contain the full current window"
+    assert d["offset"] == TOTAL, f"offset must be {TOTAL}; got {d['offset']}"
+    assert d["total_bytes"] == TOTAL
+
+    # 2. Client now at offset=TOTAL → no new content, no reset.
+    resp2 = client.get(f"/api/rescue/log?run_id={run.id}&offset={TOTAL}")
+    assert resp2.status_code == 200
+    d2 = resp2.get_json()
+    assert d2["reset"] is False, f"Expected reset=False for up-to-date client; got {d2}"
+    assert d2["text"] == "", f"Expected empty text; got {d2['text']!r}"
+    assert d2["offset"] == TOTAL
