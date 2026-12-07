@@ -1374,33 +1374,36 @@ def test_rescue_status_check_order_ripping_first(flask_client):
 # ---------------------------------------------------------------------------
 
 def test_rescue_find_disc_index_resolves_symlink():
-    """find_disc_index must resolve both the input device path and the DRV
-    output device field via realpath so symlinked paths compare correctly.
+    """find_disc_index resolves a symlinked device path by shelling out to
+    realpath on the INPUT before comparing — no extra resolution of the DRV
+    field is needed because MakeMKV already reports the canonical device.
 
-    /dev/sr_drv01 is a symlink to /dev/sr3.  MakeMKV DRV output reports
-    /dev/sr_drv01 (the symlink name).  After resolving both sides the index
-    is found; without the fix the comparison fails and None is returned.
+    Real scenario on rimmer:
+      - drive configured as /dev/sr_drv01 (symlink → /dev/sr3)
+      - `makemkvcon -r info disc:9999` DRV line carries '/dev/sr3'
+      - find_disc_index("/dev/sr_drv01"):
+            real_dev = subprocess.check_output(["realpath", ...]) → "/dev/sr3"
+            dev_field = "/dev/sr3"   (from DRV output, already canonical)
+            "/dev/sr3" == "/dev/sr3" → returns index 0
     """
     from unittest.mock import MagicMock, patch
     from ripper_service.makemkv_worker import find_disc_index
 
-    # DRV line reports the symlink path, not the real path.
-    drv_output = 'DRV:0,2,0,2,"BD-ROM Drive","DISC_LABEL","/dev/sr_drv01"\n'
+    # MakeMKV DRV output carries the canonical device path, as it does on rimmer.
+    drv_output = 'DRV:0,2,0,2,"BD-ROM Drive","DISC_LABEL","/dev/sr3"\n'
     mock_result = MagicMock()
     mock_result.stdout = drv_output
     mock_result.stderr = ""
 
-    def _fake_realpath(p):
-        # Simulate /dev/sr_drv01 → /dev/sr3 symlink resolution.
-        return "/dev/sr3" if p == "/dev/sr_drv01" else p
-
+    # subprocess.check_output(["realpath", "/dev/sr_drv01"]) → "/dev/sr3"
     with patch("subprocess.check_output", return_value="/dev/sr3\n"), \
-         patch("subprocess.run", return_value=mock_result), \
-         patch("ripper_service.makemkv_worker.os.path.realpath",
-               side_effect=_fake_realpath):
+         patch("subprocess.run", return_value=mock_result):
         idx = find_disc_index("/dev/sr_drv01")
 
-    assert idx == 0, f"Expected disc index 0 for symlinked device; got {idx!r}"
+    assert idx == 0, (
+        f"Expected disc index 0: symlinked input /dev/sr_drv01 should resolve "
+        f"to /dev/sr3 (via realpath) and match the DRV canonical path; got {idx!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
