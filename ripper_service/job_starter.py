@@ -19,13 +19,13 @@ import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from common.config import get_store_path
 from common.disc_paths import rename_iso_at_lock
 from common.encode_invalidation import invalidate_encode_jobs_for_rerip
 from common.encode_queue import create_encode_jobs
-from common.models import CDTrack, Disc, DiscStatus, DiscType, EncodeJob, JobStatus, RipJob, RipQuality, Setting, naive_utcnow
+from common.models import CDTrack, Disc, DiscStatus, DiscType, Drive, EncodeJob, JobStatus, RescueRun, RipJob, RipQuality, Setting, naive_utcnow
 from ripper_service import active_jobs
 from ripper_service.cd_toc import read_table_of_contents
 from ripper_service.job_rollback import cancel_all_running_jobs, rollback_excess_jobs, rollback_job
@@ -314,6 +314,23 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
         .order_by(RipJob.created_at)
     ).all()
 
+    # Determine if any rescue run is active so we can skip the rescue drive.
+    _rescue_drive_id: int | None = None
+    _has_active_rescue = False
+    if cfg.get("environment") == "dev" and cfg.get("drives"):
+        rescue_device = cfg["drives"][0].get("device")
+        if rescue_device:
+            rescue_drive_row = session.scalar(
+                select(Drive).where(Drive.device_path == rescue_device)
+            )
+            if rescue_drive_row:
+                _rescue_drive_id = rescue_drive_row.id
+                _has_active_rescue = session.scalar(
+                    select(func.count(RescueRun.id)).where(
+                        RescueRun.status.in_(["pending", "running"])
+                    )
+                ) > 0
+
     for rip_job in queued_jobs:
         if active_count >= max_rippers:
             break
@@ -329,6 +346,12 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
             logger.info(
                 "RipJob %s: drive %s tray is open - skipping until disc reseated",
                 rip_job.id, drive.label or drive.device_path,
+            )
+            continue
+
+        if _has_active_rescue and rip_job.drive_id == _rescue_drive_id:
+            logger.debug(
+                "RipJob %s: skipping rescue drive (rescue run active)", rip_job.id
             )
             continue
 

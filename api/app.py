@@ -32,6 +32,7 @@ from api.routes.audit import audit_bp
 from api.routes.encode import encode_bp
 from api.routes.library import library_bp
 from api.routes.import_bp import import_bp
+from api.routes.rescue import rescue_bp
 
 
 def create_app(env: str | None = None) -> Flask:
@@ -68,6 +69,7 @@ def create_app(env: str | None = None) -> Flask:
     app.register_blueprint(encode_bp, url_prefix="/api/encode")
     app.register_blueprint(library_bp, url_prefix="/api/library")
     app.register_blueprint(import_bp, url_prefix="/api/import")
+    app.register_blueprint(rescue_bp, url_prefix="/api/rescue")
 
     @app.route("/api/ping")
     def ping():

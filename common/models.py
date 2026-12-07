@@ -406,6 +406,31 @@ class RipLogEvent(Base):
     detail = Column(String, nullable=True)
 
 
+class RescueRun(Base):
+    """A single rescue action against the rescue drive (dev-only)."""
+    __tablename__ = "rescue_runs"
+
+    id = Column(Integer, primary_key=True)
+    disc_id = Column(Integer, ForeignKey("discs.id", ondelete="SET NULL"), nullable=True)
+    drive_label = Column(String, nullable=True)
+    # "makemkv_direct" | "ddrescue" | "makemkv_from_image" | "eject"
+    action = Column(String, nullable=False)
+    # "pending" | "running" | "done" | "failed" | "cancelled" | "interrupted"
+    status = Column(String, nullable=False, default="pending")
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    # Last LOG_TAIL_BYTES of processed output (CR-collapsed). Full raw log is on disk.
+    log = Column(Text, default="", nullable=True)
+    cancel_requested = Column(Boolean, default=False, nullable=False)
+    iso_path = Column(String, nullable=True)
+    # True when mkisofs fingerprint doesn't match disc_fingerprint.
+    fingerprint_mismatch = Column(Boolean, default=False, nullable=False)
+    env = Column(String, nullable=False, default="dev")
+    created_at = Column(DateTime, default=naive_utcnow, nullable=False)
+
+    disc = relationship("Disc", foreign_keys=[disc_id])
+
+
 class Setting(Base):
     """Generic key/value app settings (e.g. max_rippers)."""
     __tablename__ = "settings"

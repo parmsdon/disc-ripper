@@ -31,7 +31,21 @@ The tab is enabled only when **both** conditions hold simultaneously:
 | Condition | Detail |
 |-----------|--------|
 | Dev ripping is stopped | `ripping_enabled = false` in the `settings` table |
-| A rescue-eligible disc is in the rescue drive | The disc in `drives[0]` has been fingerprinted (using the same insertion-time `compute_dvd_id` logic as the normal pipeline — no extra button) **and** that fingerprint matches a `Disc` row in the DEV database with `status = error` (Failed) OR `status = ripped` and `rip_quality = "dirty"` (Dirty) |
+| A rescue-eligible disc is in the rescue drive | The disc in `drives[0]` has been fingerprinted (using the same insertion-time `compute_dvd_id` logic as the normal pipeline — no extra button) **and** that fingerprint matches a `Disc` row in the DEV database whose **most recent completed `RipJob`** (status `done` or `error`) has `outcome = "failed"` or `outcome = "dirty"` |
+
+> **Eligibility rule:** A disc is eligible if and only if its most recently-completed rip job has `outcome IN ("failed", "dirty")`.  Discs whose last job was `"clean"`, `"rescue"`, or `"cancelled"`, and discs with no completed jobs, are not eligible.  This check is intentionally independent of `disc.status`: a disc can sit at `DiscStatus.ripped` with `rip_quality = "dirty"` and still be eligible.
+
+If either condition fails, the tab renders in a greyed-out state, with a hover tooltip showing the reason:
+
+- "Start a rescue session by stopping ripping first."
+- "No disc in rescue drive."
+- "Disc not yet fingerprinted — wait for the next poll."
+- "Disc in rescue drive has not been attempted by the normal pipeline yet."
+- "Disc in rescue drive is already clean — no rescue needed."
+
+**Collision guard:** while any `rescue_run` row has `status IN ("pending", "running")` for the rescue drive:
+- `POST /api/settings/ripping_enabled` with `ripping_enabled: true` returns HTTP 409 with a clear message ("A rescue run is in progress. Cancel or wait for it to finish before resuming ripping.").
+- `start_eligible_rip_jobs` skips any queued rip job for the rescue drive.  A re-insertion during this time still creates a queued rip job (normal disc detection), but the job will never start until the rescue run ends.
 
 If either condition fails, the tab renders in a greyed-out state.  The hover tooltip
 shows a short human-readable reason, e.g.:
@@ -143,13 +157,38 @@ A **Cancel** button is always visible while an action is running.  Clicking it s
 `_terminate_process` in `job_rollback.py`.  The mapfile is preserved on cancel so the
 ddrescue run can be resumed later.
 
+#### Log architecture
+
+- **On disk:** full raw stdout+stderr written to `<rescue_dir>/<disc_id>-<safe_fp>/run_<run_id>.log`.  This file is the authoritative record and is never truncated.
+- **In DB:** `rescue_runs.log` holds the last 50 KB of *CR-processed* output (carriage returns collapsed — `\r` overwrites are resolved to their final value, so the pane never floods with thousands of intermediate progress lines).  Updated every ~2 seconds while a tool runs.
+- **UI fetch:** the UI polls `GET /api/rescue/log?run_id=N&offset=M`, which reads from the raw log file and returns new bytes since offset `M`.  The UI processes `\r` characters in JavaScript before display.  This is incremental: only the delta is transferred on each poll, not the whole log.
+
+#### Fingerprint verification after mkisofs
+
+After Actions 1 and 3 produce a finished ISO, `compute_dvd_id` is run against it.
+If the computed fingerprint does not match `disc.disc_fingerprint`, a prominent
+warning is shown in the tab:
+
+> ⚠ Fingerprint mismatch — prod import will refuse this ISO  
+> Disc fingerprint: `ifo:8c690a14d030a797`  
+> ISO fingerprint: `ifo:b8e9f001b2c3d4e5`
+
+The mismatch is also written to `rescue_runs.fingerprint_mismatch = true` and logged to the log file.
+
+#### Startup cleanup
+
+When the ripper service starts, any `rescue_runs` row with `status = "running"` is
+immediately marked `status = "interrupted"`.  The raw image and mapfile are preserved, so
+the user can re-click the ddrescue button to resume from where it left off (ddrescue reads its mapfile automatically).
+
 ### 2.6 Output naming and location
 
-**Rescue work folder root:** configured as `storage.rescue_dir` in `dev.yaml`, e.g.
-`/home/ripper/rescue_work/` (local disk on the ripper machine — not NFS, to avoid
-mapfile corruption if the network drops during a multi-hour ddrescue pass).  The
-directory must exist before the tab is used; the app does not create it.  The user
-moves the finished ISO to PROD `dvd_store/legacy/` manually.
+**Rescue work folder root:** configured as `storage.rescue_dir` in `dev.yaml`
+(e.g. `/projects/dvd_rescue_work`).  This path is on **local disk on the ripper
+machine** — not NFS — to avoid mapfile corruption if the network drops during a
+multi-hour ddrescue pass.  The directory must exist before the tab is used; the
+app does not create it.  The user moves the finished ISO to PROD
+`dvd_store/legacy/` manually.
 
 **Per-disc subfolder:** `<rescue_dir>/<disc_id>-<safe_fingerprint>/` where
 `safe_fingerprint` encodes the disc's `disc_fingerprint` for filesystem use (see §2.7).
@@ -191,7 +230,14 @@ The rescue work folder is entirely separate from the normal datastore layout
 (`dvd_store/`, `cd_store/`, `scratch/`) and must not be touched by any other service
 or script.
 
-### 2.9 Logging (DEV)
+### 2.9 Rescue API access control
+
+All `/api/rescue/*` endpoints return HTTP 403 when `cfg["environment"] != "dev"`.
+This applies even if a client somehow bypasses the hidden tab.
+
+Migration `0046_rescue_runs` creates the empty `rescue_runs` table in **all environments** (including prod) so schema migrations stay synchronised.  The table remains empty in prod under normal operation.
+
+### 2.10 Logging (DEV)
 
 All rescue actions write events to `rip_log_events` in DEV, using the existing schema
 (`disc_id`, `drive_label`, `working_title`, `event_type`, `outcome`, `elapsed_seconds`,

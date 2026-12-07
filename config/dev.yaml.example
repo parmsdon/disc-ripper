@@ -19,6 +19,9 @@ storage:
   raw_subfolder: "raw"
   # Local scratch space on the RIPPER machine for dvdbackup intermediate files
   scratch_dir: "/tmp/discripper_scratch"
+  # Local disk on the RIPPER machine for ddrescue images and rescue work.
+  # Must exist before starting a rescue action; the app does not create it.
+  rescue_dir: "/home/ripper/rescue_work"
 
 # Drive mappings - only relevant on the ripper/drive machine, not the app/db machine.
 # Each drive is assigned to exactly one environment (dev or prod).

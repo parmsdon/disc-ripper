@@ -10,8 +10,9 @@ from ever enabling them).
 import logging
 
 from flask import Blueprint, jsonify, current_app, request
+from sqlalchemy import func, select
 
-from common.models import Setting
+from common.models import RescueRun, Setting
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,18 @@ def set_ripping_enabled():
 
     if not isinstance(raw, bool):
         return jsonify({"error": "ripping_enabled must be a boolean"}), 400
+
+    if raw:
+        active_rescue = session.scalar(
+            select(func.count(RescueRun.id)).where(
+                RescueRun.status.in_(["pending", "running"])
+            )
+        ) or 0
+        if active_rescue > 0:
+            return jsonify({
+                "error": "A rescue run is in progress. Cancel or wait for it to finish before resuming ripping.",
+                "rescue_active": True,
+            }), 409
 
     value_str = "true" if raw else "false"
     setting = session.get(Setting, _RIPPING_ENABLED_KEY)

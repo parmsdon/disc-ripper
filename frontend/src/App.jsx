@@ -14,6 +14,7 @@ import Log from "./pages/Log.jsx";
 import Audit from "./pages/Audit.jsx";
 import Library from "./pages/Library.jsx";
 import Import from "./pages/Import.jsx";
+import Rescue from "./pages/Rescue.jsx";
 
 const TABS = [
   { path: "/drive-status", label: "Drive Status" },
@@ -250,6 +251,14 @@ export default function App() {
                 {tab.label}
               </NavLink>
             ))}
+            {env === "dev" && (
+              <NavLink
+                to="/rescue"
+                className={({ isActive }) => `tab-link${isActive ? " active" : ""}`}
+              >
+                Rescue
+              </NavLink>
+            )}
           </div>
           <div className="nav-services">
             <NavServiceStatus
@@ -282,6 +291,7 @@ export default function App() {
             <Route path="/library" element={<Library />} />
             <Route path="/import" element={<Import />} />
             <Route path="/drive-health" element={<DriveHealth />} />
+            {env === "dev" && <Route path="/rescue" element={<Rescue />} />}
           </Routes>
         </main>
       </div>

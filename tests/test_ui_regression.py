@@ -617,6 +617,18 @@ def test_discord_board_text(ui_engine):
     )
 
 
+def test_rescue_tab_hidden_in_prod(ui_page, ui_server):
+    """The Rescue tab must NOT be visible in the nav when env != 'dev'.
+    The UI test suite runs against env='test', which behaves like prod for this gate.
+    """
+    ui_page.goto(f"http://127.0.0.1:{ui_server.server_address[1]}/drive-status")
+    ui_page.wait_for_selector(".tabs-links", timeout=5000)
+    nav_text = ui_page.locator(".tabs-links").inner_text()
+    assert "Rescue" not in nav_text, (
+        f"Rescue tab must be hidden when env != dev, but found 'Rescue' in nav: {nav_text!r}"
+    )
+
+
 def test_discord_board_header_format():
     """Header line uses HH:MM:SS and stays within _MAX_LINE chars for every state."""
     import re

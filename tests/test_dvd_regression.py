@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 29 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 34 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -35,6 +35,11 @@ Scenarios:
  27.  stuck_ripping_repaired_by_safety_net – disc stuck at ripping >5 min; safety net restores to error
  28.  rerip_fail_done_disc_stays_done      – failed re-rip of fully-encoded disc → disc=done not ripped
  29.  crashed_job_repaired_by_safety_net   – running job with no live thread, started >5 min → safety net
+ 30.  rescue_quality_no_rerip_on_reinsertion – rip_quality=rescue → no auto re-rip on reinsertion
+ 31.  rescue_run_does_not_count_toward_max_rippers – RescueRun in running state ≠ RipJob slot
+ 32.  start_ripping_refused_during_rescue_run – PUT ripping-enabled=true while rescue active → 409
+ 33.  rescue_endpoints_return_403_in_prod  – rescue API endpoints return 403 when env=prod
+ 34.  rescue_interrupted_on_startup        – rescue_worker marks running runs as interrupted at startup
 """
 import os
 import shutil
@@ -49,7 +54,7 @@ from common.disc_paths import rename_iso_at_lock, sanitize_iso_name
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
     Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
-    JobStatus, RipJob, Setting,
+    JobStatus, RescueRun, RipJob, Setting, naive_utcnow,
 )
 from ripper_service import active_jobs
 from ripper_service.job_rollback import (
@@ -1097,3 +1102,181 @@ def test_dvd_crashed_job_repaired_by_safety_net(db):
     )
     assert job_after.status == JobStatus.error, "orphaned running job must be marked error"
     assert job_after.outcome == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 30: rescue-quality disc — no auto re-rip on reinsertion
+# ---------------------------------------------------------------------------
+
+def test_rescue_quality_no_rerip_on_reinsertion(db):
+    """A disc with rip_quality='rescue' is treated the same as 'clean' on
+    reinsertion — the main poll loop must NOT create a new RipJob for it.
+    """
+    from ripper_service.main import _find_existing_disc
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, status=DiscStatus.ripped,
+                     quality="rescue", fingerprint="fp-rescue-reinsertion-30")
+    session.commit()
+
+    # Simulate the main.py detection: is there a completed disc for this fingerprint?
+    _, completed = _find_existing_disc(session, "fp-rescue-reinsertion-30")
+    assert completed is not None
+    assert completed.id == disc.id
+
+    # The re-queue condition must be False for a rescue-quality disc.
+    would_rerip = (
+        completed.status in (DiscStatus.error, DiscStatus.protected, DiscStatus.cancelled)
+        or completed.rip_quality == "dirty"
+    )
+    assert not would_rerip, (
+        f"rescue-quality disc must NOT be re-queued on reinsertion "
+        f"(status={completed.status.value}, rip_quality={completed.rip_quality})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 31: rescue run does not count toward max simultaneous rips
+# ---------------------------------------------------------------------------
+
+def test_rescue_run_does_not_count_toward_max_rippers(db):
+    """A RescueRun with status='running' must not occupy a rip slot.
+    _count_running only counts RipJob rows; RescueRun is a separate table.
+    """
+    from ripper_service.job_starter import _count_running
+
+    session, factory, drive_id, cfg, root = db
+
+    # Create a RescueRun in running state.
+    disc = make_disc(session, drive_id, fingerprint="fp-rescue-slot-31")
+    rescue_run = RescueRun(
+        disc_id=disc.id,
+        action="ddrescue",
+        status="running",
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+    session.commit()
+
+    # No RipJobs are running, so _count_running must return 0.
+    count = _count_running(session)
+    assert count == 0, (
+        f"RescueRun in running state must not count toward max_rippers slot; "
+        f"_count_running returned {count}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 32: Start Ripping refused during rescue run (409)
+# ---------------------------------------------------------------------------
+
+def test_start_ripping_refused_during_rescue_run(flask_client):
+    """PUT /api/settings/ripping-enabled with ripping_enabled=true must return
+    409 while a rescue run is pending or running.
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    # Need env="dev" so the rescue check is active.
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rescue-refuse-32")
+    rescue_run = RescueRun(
+        disc_id=disc.id,
+        action="ddrescue",
+        status="running",
+        env="dev",
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.put(
+            "/api/settings/ripping-enabled",
+            json={"ripping_enabled": True},
+            content_type="application/json",
+        )
+    assert resp.status_code == 409, (
+        f"Start Ripping must be refused (409) while rescue run active; got {resp.status_code}"
+    )
+    data = resp.get_json()
+    assert data.get("rescue_active") is True
+
+
+# ---------------------------------------------------------------------------
+# Scenario 33: rescue endpoints return 403 in prod
+# ---------------------------------------------------------------------------
+
+def test_rescue_endpoints_return_403_in_prod(flask_client):
+    """All /api/rescue/* endpoints must return 403 when env=prod."""
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    prod_cfg = dict(cfg_orig)
+    prod_cfg["environment"] = "prod"
+    app.config["DISCRIPPER_CFG"] = prod_cfg
+
+    with app.test_client() as c:
+        for method, path in [
+            ("GET", "/api/rescue/status"),
+            ("POST", "/api/rescue/start"),
+            ("POST", "/api/rescue/999/cancel"),
+            ("DELETE", "/api/rescue/files"),
+        ]:
+            resp = c.open(path, method=method, json={}, content_type="application/json")
+            assert resp.status_code == 403, (
+                f"{method} {path} must return 403 in prod; got {resp.status_code}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 34: rescue startup cleanup marks running runs as interrupted
+# ---------------------------------------------------------------------------
+
+def test_rescue_interrupted_on_startup(db):
+    """rescue_worker._do_startup_cleanup must mark any rescue_run with
+    status='running' as 'interrupted' so the ripper service can restart safely.
+    ddrescue can be resumed via its preserved mapfile.
+    """
+    from ripper_service.rescue_worker import _do_startup_cleanup
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rescue-startup-34")
+    running_run = RescueRun(
+        disc_id=disc.id,
+        action="ddrescue",
+        status="running",
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    pending_run = RescueRun(
+        disc_id=disc.id,
+        action="makemkv_direct",
+        status="pending",
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    session.add_all([running_run, pending_run])
+    session.commit()
+
+    _do_startup_cleanup(session)
+
+    session.expire_all()
+    assert session.get(RescueRun, running_run.id).status == "interrupted", (
+        "running rescue run must be marked interrupted at startup"
+    )
+    assert session.get(RescueRun, pending_run.id).status == "pending", (
+        "pending rescue run must remain pending at startup"
+    )

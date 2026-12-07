@@ -41,6 +41,7 @@ from ripper_service.disc_id import compute_dvd_id
 from ripper_service.drive_registry import sync_physical_drives
 from ripper_service.job_rollback import rollback_excess_jobs, rollback_job
 from ripper_service.job_starter import _restore_disc_status, start_eligible_rip_jobs
+from ripper_service.rescue_worker import process_rescue_runs
 from ripper_service.log_writer import write_log_event
 from ripper_service.discord_notifier import ensure_discord_avatar, notify_discord
 from ripper_service.pending_actions import process_pending_actions
@@ -776,6 +777,10 @@ def run(cfg: dict) -> None:
 
             with Session() as session:
                 start_eligible_rip_jobs(session, cfg, Session)
+
+            if cfg.get("environment") == "dev":
+                with Session() as session:
+                    process_rescue_runs(session, cfg, Session)
 
             with Session() as session:
                 _set_setting(session, _SERVICE_HEARTBEAT_KEY, datetime.now(timezone.utc).isoformat())

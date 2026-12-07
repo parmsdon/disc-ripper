@@ -118,6 +118,10 @@ def _write_test_config(dev_cfg: dict) -> None:
         "environment": _TEST_ENV,
         "database": {**dev_cfg["database"], "name": _TEST_DB_NAME},
         "drives": [],
+        "storage": {
+            **dev_cfg.get("storage", {}),
+            "rescue_dir": "/tmp/rescue_test",
+        },
     }
     # Strip external-service keys that must never fire in tests
     # (Discord webhooks, Discogs API, MusicBrainz contact)

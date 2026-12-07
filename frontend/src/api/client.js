@@ -186,4 +186,14 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ encoder_service_command: command }),
     }),
+
+  // Rescue tab (dev-only)
+  getRescueStatus: () => request("/rescue/status"),
+  getRescueLog: (runId, offset) =>
+    request(`/rescue/log?run_id=${runId}&offset=${offset}`),
+  startRescueRun: (action) =>
+    request("/rescue/start", { method: "POST", body: JSON.stringify({ action }) }),
+  cancelRescueRun: (runId) =>
+    request(`/rescue/${runId}/cancel`, { method: "POST" }),
+  clearRescueFiles: () => request("/rescue/files", { method: "DELETE" }),
 };

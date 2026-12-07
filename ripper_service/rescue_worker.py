@@ -1,0 +1,480 @@
+"""
+Rescue action worker (dev-only).
+
+process_rescue_runs(session, cfg, session_factory) is called from the main
+poll loop.  It handles:
+1. Startup cleanup: marks any rescue_runs left 'running' as 'interrupted'
+   (ddrescue can resume from its mapfile).
+2. Cancel requests: signals the active run's subprocess.
+3. Starting the next pending run in a background thread.
+
+Log handling:
+- Full raw stdout+stderr written to <rescue_dir>/<disc_id>-<fp>/run_<id>.log
+- DB column rescue_runs.log holds the last LOG_TAIL_BYTES of CR-processed output
+- UI uses GET /api/rescue/log?run_id=N&offset=M to fetch incrementally from file
+"""
+
+import logging
+import os
+import select
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from sqlalchemy import select as sa_select
+
+from common.models import Catalog, Disc, RescueRun, naive_utcnow
+from ripper_service.disc_id import compute_dvd_id
+
+logger = logging.getLogger(__name__)
+
+LOG_TAIL_BYTES = 50_000
+
+_startup_done = False
+_active_lock = threading.Lock()
+# {run_id: {"thread": Thread, "proc": Popen|None, "cancelled": Event}}
+_active: dict = {}
+
+
+def process_rescue_runs(session, cfg: dict, session_factory) -> None:
+    global _startup_done
+
+    if not _startup_done:
+        _do_startup_cleanup(session)
+        _startup_done = True
+
+    # Handle cancel requests for the running action.
+    with _active_lock:
+        active_run_ids = list(_active.keys())
+
+    for run_id in active_run_ids:
+        run = session.get(RescueRun, run_id)
+        if run and run.cancel_requested:
+            with _active_lock:
+                info = _active.get(run_id)
+            if info and not info["cancelled"].is_set():
+                info["cancelled"].set()
+                proc = info.get("proc")
+                if proc and proc.poll() is None:
+                    logger.info("Rescue run %s: sending SIGTERM (cancel requested)", run_id)
+                    proc.terminate()
+
+    # Clean up dead threads.
+    with _active_lock:
+        dead = [rid for rid, info in _active.items() if not info["thread"].is_alive()]
+        for rid in dead:
+            del _active[rid]
+
+    # Start next pending run only if nothing is currently active.
+    with _active_lock:
+        already_running = bool(_active)
+    if already_running:
+        return
+
+    pending = session.scalars(
+        sa_select(RescueRun)
+        .where(RescueRun.status == "pending", RescueRun.env == "dev")
+        .order_by(RescueRun.created_at)
+        .limit(1)
+    ).first()
+    if pending is None:
+        return
+
+    pending.status = "running"
+    pending.started_at = naive_utcnow()
+    session.commit()
+
+    cancelled_event = threading.Event()
+    t = threading.Thread(
+        target=_run_action,
+        args=(pending.id, cfg, session_factory, cancelled_event),
+        daemon=True,
+    )
+    with _active_lock:
+        _active[pending.id] = {"thread": t, "proc": None, "cancelled": cancelled_event}
+
+    t.start()
+    logger.info("Rescue run %s started (action=%s)", pending.id, pending.action)
+
+
+def _do_startup_cleanup(session) -> None:
+    stuck = session.scalars(
+        sa_select(RescueRun).where(RescueRun.status == "running")
+    ).all()
+    for run in stuck:
+        run.status = "interrupted"
+        logger.warning("Rescue run %s marked interrupted (was running at startup)", run.id)
+    if stuck:
+        session.commit()
+
+
+def _update_active_proc(run_id: int, proc) -> None:
+    with _active_lock:
+        if run_id in _active:
+            _active[run_id]["proc"] = proc
+
+
+def _terminate_proc(proc) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait()
+
+
+def _process_cr(text: str) -> str:
+    """Collapse carriage-return progress redraws into clean lines."""
+    result = []
+    current = []
+    for ch in text:
+        if ch == '\r':
+            current.clear()
+        elif ch == '\n':
+            result.append(''.join(current))
+            current.clear()
+        else:
+            current.append(ch)
+    if current:
+        result.append(''.join(current))
+    return '\n'.join(result)
+
+
+def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
+    """Update the DB log tail from the current raw log file."""
+    if not log_path.exists():
+        return
+    session = session_factory()
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            # Read twice as much raw to give CR processing enough material
+            start = max(0, size - LOG_TAIL_BYTES * 2)
+            f.seek(start)
+            raw = f.read()
+        clean = _process_cr(raw.decode("utf-8", errors="replace"))
+        if len(clean) > LOG_TAIL_BYTES:
+            clean = clean[-LOG_TAIL_BYTES:]
+        run = session.get(RescueRun, run_id)
+        if run:
+            run.log = clean
+            session.commit()
+    except Exception:
+        logger.warning("Failed to refresh DB log for rescue run %s", run_id, exc_info=True)
+    finally:
+        session.close()
+
+
+def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
+                       cancelled: threading.Event, cwd=None):
+    """
+    Run cmd, stream output to log_file, update DB tail every ~2s.
+    Returns (returncode, was_cancelled).
+    """
+    import subprocess
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+        cwd=cwd,
+    )
+    _update_active_proc(run_id, proc)
+    last_db_update = time.time()
+
+    try:
+        while proc.poll() is None:
+            if cancelled.is_set():
+                _terminate_proc(proc)
+                break
+            rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
+            if rlist:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if chunk:
+                    log_file.write(chunk)
+                    log_file.flush()
+                    if time.time() - last_db_update > 2.0:
+                        _refresh_db_log(run_id, Path(log_file.name), session_factory)
+                        last_db_update = time.time()
+        # Drain remaining output.
+        remaining = proc.stdout.read()
+        if remaining:
+            log_file.write(remaining)
+            log_file.flush()
+        proc.wait()
+    finally:
+        _update_active_proc(run_id, None)
+        _refresh_db_log(run_id, Path(log_file.name), session_factory)
+
+    was_cancelled = cancelled.is_set()
+    return proc.returncode if not was_cancelled else -1, was_cancelled
+
+
+def _write_log_line(log_file, msg: str) -> None:
+    log_file.write((msg + "\n").encode("utf-8", errors="replace"))
+    log_file.flush()
+
+
+def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Event) -> None:
+    session = session_factory()
+    try:
+        run = session.get(RescueRun, run_id)
+        if run is None:
+            return
+        disc = session.get(Disc, run.disc_id) if run.disc_id else None
+        rescue_dir = cfg.get("storage", {}).get("rescue_dir")
+
+        if not rescue_dir or not disc:
+            _finish_run(session, run, "failed", "rescue_dir not configured or disc missing")
+            return
+
+        safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
+        work_folder = Path(rescue_dir) / f"{disc.id}-{safe_fp}"
+        work_folder.mkdir(parents=True, exist_ok=True)
+        log_path = work_folder / f"run_{run_id}.log"
+
+        drives = cfg.get("drives", [])
+        if not drives:
+            with open(log_path, "ab") as lf:
+                _write_log_line(lf, "ERROR: no drives configured")
+            _finish_run(session, run, "failed", "No drives configured")
+            return
+        device_path = drives[0]["device"]
+
+        catalog = session.get(Catalog, disc.catalog_id) if disc.catalog_id else None
+        iso_name = _build_iso_name(disc, catalog)
+        iso_path = work_folder / iso_name
+        action = run.action
+
+        final_status = "failed"
+        iso_path_result = None
+        fp_mismatch = False
+        error_msg = None
+
+        with open(log_path, "ab") as log_file:
+            _write_log_line(log_file, f"=== Rescue run {run_id}: action={action} ===")
+            _write_log_line(log_file, f"disc_id={disc.id} device={device_path}")
+            _write_log_line(log_file, f"iso_path={iso_path}")
+            _write_log_line(log_file, "")
+
+            if action == "makemkv_direct":
+                ok, iso_path_result, fp_mismatch = _action_makemkv(
+                    run_id, "disc", device_path, iso_path, work_folder,
+                    disc, log_file, session_factory, cancelled, cfg,
+                )
+                final_status = "done" if ok else "failed"
+
+            elif action == "ddrescue":
+                img_path = work_folder / f"{disc.id}.img"
+                map_path = work_folder / f"{disc.id}.map"
+                ok = _action_ddrescue(
+                    run_id, device_path, img_path, map_path,
+                    log_file, session_factory, cancelled,
+                )
+                final_status = "done" if ok else "failed"
+
+            elif action == "makemkv_from_image":
+                img_path = work_folder / f"{disc.id}.img"
+                if not img_path.exists():
+                    _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
+                    error_msg = "ddrescue image not found"
+                    final_status = "failed"
+                else:
+                    ok, iso_path_result, fp_mismatch = _action_makemkv(
+                        run_id, "iso", str(img_path), iso_path, work_folder,
+                        disc, log_file, session_factory, cancelled, cfg,
+                    )
+                    final_status = "done" if ok else "failed"
+            else:
+                _write_log_line(log_file, f"ERROR: unknown action {action!r}")
+                final_status = "failed"
+                error_msg = f"unknown action: {action!r}"
+
+        if cancelled.is_set():
+            final_status = "cancelled"
+
+        # Persist final state.
+        run_fresh = session.get(RescueRun, run_id)
+        if run_fresh:
+            run_fresh.status = final_status
+            run_fresh.completed_at = naive_utcnow()
+            if iso_path_result and final_status == "done":
+                run_fresh.iso_path = str(iso_path_result)
+            if fp_mismatch:
+                run_fresh.fingerprint_mismatch = True
+            if log_path.exists():
+                _refresh_db_log(run_id, log_path, session_factory)
+            session.commit()
+        logger.info("Rescue run %s finished: %s", run_id, final_status)
+
+    except Exception:
+        logger.exception("Rescue run %s: unexpected error", run_id)
+        try:
+            run_fresh = session.get(RescueRun, run_id)
+            if run_fresh and run_fresh.status == "running":
+                run_fresh.status = "failed"
+                run_fresh.completed_at = naive_utcnow()
+                session.commit()
+        except Exception:
+            pass
+    finally:
+        session.close()
+        with _active_lock:
+            _active.pop(run_id, None)
+
+
+def _finish_run(session, run: RescueRun, status: str, error_msg: str) -> None:
+    run.status = status
+    run.completed_at = naive_utcnow()
+    session.commit()
+    logger.warning("Rescue run %s finished early: %s — %s", run.id, status, error_msg)
+
+
+def _action_makemkv(
+    run_id: int,
+    source_type: str,  # "disc" or "iso"
+    source: str,
+    iso_path: Path,
+    work_folder: Path,
+    disc,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+    cfg: dict,
+) -> tuple[bool, Path | None, bool]:
+    """
+    Run makemkvcon backup (from device or image) then mkisofs.
+    Returns (success, final_iso_path, fingerprint_mismatch).
+    """
+    tmp_dir = work_folder / "makemkv_tmp"
+    tmp_dir.mkdir(exist_ok=True)
+
+    if source_type == "disc":
+        # Find the disc index for makemkvcon (drive N in its numbering).
+        try:
+            from ripper_service.makemkv_worker import find_disc_index
+            disc_index = find_disc_index(source)
+        except Exception as exc:
+            _write_log_line(log_file, f"ERROR: could not find MakeMKV disc index: {exc}")
+            return False, None, False
+        mkv_source = f"disc:{disc_index}"
+    else:
+        mkv_source = f"iso:{source}"
+
+    _write_log_line(log_file, f"=== makemkvcon backup {mkv_source} -> {tmp_dir} ===")
+    mkv_cmd = [
+        "makemkvcon", "-r", "--progress=-same",
+        "backup", "--decrypt",
+        mkv_source, str(tmp_dir),
+    ]
+    rc, was_cancelled = _stream_subprocess(run_id, mkv_cmd, log_file, session_factory, cancelled)
+    if was_cancelled:
+        return False, None, False
+
+    # makemkvcon always exits 0; detect failure by text.
+    with open(log_file.name, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - 65536))
+        tail = f.read().decode("utf-8", errors="replace")
+    backup_failed = "Backup failed" in tail
+    if backup_failed or rc != 0:
+        _write_log_line(log_file, f"MakeMKV failed (Backup failed detected={backup_failed}, rc={rc})")
+        return False, None, False
+
+    # Find the output directory created by makemkvcon.
+    output_dirs = [d for d in tmp_dir.iterdir() if d.is_dir()]
+    if not output_dirs:
+        _write_log_line(log_file, "ERROR: makemkvcon produced no output directory")
+        return False, None, False
+    video_ts_parent = output_dirs[0]
+
+    disc_label = disc.volume_label or f"disc_{disc.id}"
+    _write_log_line(log_file, f"=== mkisofs -dvd-video -o {iso_path} {video_ts_parent} ===")
+    mkiso_cmd = [
+        "mkisofs", "-dvd-video",
+        "-o", str(iso_path),
+        str(video_ts_parent),
+    ]
+    rc2, was_cancelled2 = _stream_subprocess(run_id, mkiso_cmd, log_file, session_factory, cancelled)
+    if was_cancelled2:
+        return False, None, False
+    if rc2 != 0:
+        _write_log_line(log_file, f"mkisofs failed (rc={rc2})")
+        return False, None, False
+
+    # Clean up tmp_dir on success.
+    import shutil
+    try:
+        shutil.rmtree(str(tmp_dir))
+        _write_log_line(log_file, f"Removed tmp dir: {tmp_dir}")
+    except Exception as exc:
+        _write_log_line(log_file, f"Warning: could not remove tmp dir: {exc}")
+
+    # Fingerprint verification.
+    fp_mismatch = False
+    if disc.disc_fingerprint and iso_path.exists():
+        try:
+            computed_fp = compute_dvd_id(str(iso_path))
+            if computed_fp and computed_fp != disc.disc_fingerprint:
+                fp_mismatch = True
+                msg = (
+                    f"\n⚠ FINGERPRINT MISMATCH — prod import will refuse this ISO\n"
+                    f"  Disc fingerprint: {disc.disc_fingerprint}\n"
+                    f"  ISO fingerprint:  {computed_fp}\n"
+                )
+                _write_log_line(log_file, msg)
+                logger.warning("Rescue run %s: %s", run_id, msg.strip())
+            else:
+                _write_log_line(log_file, f"Fingerprint verified: {computed_fp}")
+        except Exception as exc:
+            _write_log_line(log_file, f"Warning: fingerprint check failed: {exc}")
+
+    _write_log_line(log_file, f"\nISO ready: {iso_path}")
+    return True, iso_path, fp_mismatch
+
+
+def _action_ddrescue(
+    run_id: int,
+    device_path: str,
+    img_path: Path,
+    map_path: Path,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+) -> bool:
+    """Two-pass ddrescue (fast + scrape).  Mapfile is always preserved."""
+    _write_log_line(log_file, f"=== ddrescue pass 1 (fast) {device_path} -> {img_path} ===")
+    cmd1 = ["ddrescue", "-n", str(device_path), str(img_path), str(map_path)]
+    rc1, was_cancelled = _stream_subprocess(run_id, cmd1, log_file, session_factory, cancelled)
+    if was_cancelled:
+        return False
+
+    _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r3) {device_path} -> {img_path} ===")
+    cmd2 = ["ddrescue", "-d", "-r3", str(device_path), str(img_path), str(map_path)]
+    rc2, was_cancelled2 = _stream_subprocess(run_id, cmd2, log_file, session_factory, cancelled)
+    if was_cancelled2:
+        return False
+
+    if rc1 != 0 or rc2 != 0:
+        _write_log_line(log_file, f"ddrescue finished (rc1={rc1} rc2={rc2}) — check mapfile for unread sectors")
+    else:
+        _write_log_line(log_file, f"ddrescue finished successfully (rc1={rc1} rc2={rc2})")
+    return True
+
+
+def _build_iso_name(disc, catalog) -> str:
+    if catalog and catalog.title:
+        title = catalog.title
+        year = f" [{catalog.year}]" if catalog.year else ""
+    else:
+        title = disc.temp_name or f"disc_{disc.id}"
+        year = ""
+    safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
+    # Sanitise title for filesystem use.
+    for ch in r'\/:*?"<>|':
+        title = title.replace(ch, "_")
+    return f"{title}{year} ({safe_fp}).iso"
