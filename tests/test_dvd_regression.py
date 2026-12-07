@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 64 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 67 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -70,6 +70,9 @@ Scenarios:
  62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued filters to rescued-quality discs only
  63.  rescue_eligible_despite_queued_rerip         – dirty disc with queued re-rip job → rescue tab enabled
  64.  rescue_log_reset_recovery                    – log window replaced mid-run → API returns reset=True; client replaces content
+ 65.  keep_best_rescued_vs_clean                   – rescued disc re-ripped clean → disc replaced, rip_quality=clean
+ 66.  keep_best_rescued_vs_dirty_fewer_bytes       – rescued disc re-ripped dirty with fewer bytes → disc replaced, rip_quality=dirty
+ 67.  keep_best_rescued_vs_dirty_more_bytes        – rescued disc re-ripped dirty with more/equal bytes → rescued result kept
 """
 import os
 import shutil
@@ -2912,3 +2915,110 @@ def test_rescue_log_reset_recovery(flask_client):
     assert d2["reset"] is False, f"Expected reset=False for up-to-date client; got {d2}"
     assert d2["text"] == "", f"Expected empty text; got {d2['text']!r}"
     assert d2["offset"] == TOTAL
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 65–67: keep-best ranking with Rescued
+# ---------------------------------------------------------------------------
+
+def _make_rescued_disc(session, drive_id, root, rescue_unreadable_bytes, fingerprint):
+    """Create a disc with rip_quality='rescued', a matching ISO dir, and a rescue run."""
+    disc = make_disc(
+        session, drive_id,
+        status=DiscStatus.ripped, quality="rescued",
+        fingerprint=fingerprint,
+        raw_path=f"dvd_store/raw/{fingerprint}",
+    )
+    # Create the ISO dir + file so _dirty_iso_exists returns True.
+    iso_dir = Path(root) / "dvd_store" / "raw" / fingerprint
+    iso_dir.mkdir(parents=True, exist_ok=True)
+    (iso_dir / "TEST_DISC.iso").write_bytes(b"\x00" * 2048)
+
+    rescue_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        env="test", created_at=naive_utcnow(),
+        ddrescue_unreadable_bytes=rescue_unreadable_bytes,
+    )
+    session.add(rescue_run)
+    session.flush()
+    return disc, iso_dir
+
+
+def test_keep_best_rescued_vs_clean(db, _encode_profile_id):
+    """Clean re-rip always replaces a rescued disc."""
+    session, factory, drive_id, cfg, root = db
+    disc, iso_dir = _make_rescued_disc(session, drive_id, root, 2 * 1024 * 1024, "fp-kb65")
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir, cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=False,
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "clean", (
+        f"Clean re-rip must replace rescued; got {disc_after.rip_quality!r}"
+    )
+    assert disc_after.status == DiscStatus.ripped
+
+
+def test_keep_best_rescued_vs_dirty_fewer_bytes(db, _encode_profile_id):
+    """Dirty re-rip with strictly fewer bytes replaces the rescued result."""
+    session, factory, drive_id, cfg, root = db
+    rescue_bytes = 4 * 1024 * 1024
+    disc, iso_dir = _make_rescued_disc(session, drive_id, root, rescue_bytes, "fp-kb66")
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # Inject a dvdbackup log with fewer padding blocks than the rescue lost (1 block = 2048 bytes)
+    job.log = "padding 1 blocks\n"  # 1 * 2048 = 2048 bytes < rescue_bytes
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir, cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "dirty", (
+        f"Dirty re-rip with fewer bytes must replace rescued; got {disc_after.rip_quality!r}"
+    )
+    job_after = session.get(RipJob, job.id)
+    assert job_after.unreadable_bytes == 2048, (
+        f"unreadable_bytes must be 2048; got {job_after.unreadable_bytes}"
+    )
+
+
+def test_keep_best_rescued_vs_dirty_more_bytes(db, _encode_profile_id):
+    """Dirty re-rip with equal or more bytes keeps the rescued result."""
+    session, factory, drive_id, cfg, root = db
+    rescue_bytes = 2048  # rescue lost 1 block
+    disc, iso_dir = _make_rescued_disc(session, drive_id, root, rescue_bytes, "fp-kb67")
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # New dirty rip lost 2 blocks (4096 bytes) — worse than rescue
+    job.log = "padding 2 blocks\n"
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir, cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "rescued", (
+        f"Dirty re-rip with more bytes must NOT replace rescued; got {disc_after.rip_quality!r}"
+    )
+    assert disc_after.status == DiscStatus.ripped, (
+        f"disc.status must stay ripped; got {disc_after.status!r}"
+    )

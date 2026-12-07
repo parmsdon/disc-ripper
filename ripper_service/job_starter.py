@@ -99,7 +99,7 @@ def _check_dvd_fingerprint_match(rip_job_id: int, device_path: str, disc_id: int
             rip_job.outcome = "cancelled"
             rip_job.error_message = "Wrong disc in drive at job start (disc was swapped)"
         if disc is not None and disc.status == DiscStatus.ripping:
-            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
+            has_usable_iso = disc.rip_quality in ("clean", "dirty", "rescued") and disc.raw_path
             disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
         session.commit()
     finally:
@@ -135,7 +135,7 @@ def _check_cd_fingerprint_match(rip_job_id: int, device_path: str, disc_id: int,
             rip_job.outcome = "cancelled"
             rip_job.error_message = "Wrong disc in drive at job start (disc was swapped)"
         if disc is not None and disc.status == DiscStatus.ripping:
-            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
+            has_usable_iso = disc.rip_quality in ("clean", "dirty", "rescued") and disc.raw_path
             disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
         session.commit()
     finally:
@@ -589,9 +589,18 @@ def _finish_success_makemkv(
 
         disc.rip_method = "makemkv"
         # Keep disc.rip_reason (do not clear it — UI shows "MakeMKV · protected" etc.)
-        disc.rip_quality = "dirty" if dirty else "clean"
-        disc.needs_rerip = dirty
-        disc.error_message = None  # clear any error from a previous failed attempt
+        # MakeMKV path: no byte count available, so pass None — a dirty MakeMKV rip
+        # never replaces a rescued result (no way to compare quality).
+        replace = _should_replace_rescued(session, disc, dirty, new_unreadable_bytes=None)
+        if replace:
+            disc.rip_quality = "dirty" if dirty else "clean"
+            disc.needs_rerip = dirty
+            disc.error_message = None  # clear any error from a previous failed attempt
+        else:
+            logger.info(
+                "RipJob %s (MakeMKV): keeping rescued result for disc #%s (new rip is dirty)",
+                rip_job_id, disc_id,
+            )
         disc.status = DiscStatus.ripped
 
         rip_job.status = JobStatus.done
@@ -994,14 +1003,25 @@ def _finish_success(
                         computed_fp, other.id,
                     )
 
-        # dirty -> flag for a re-rip next time this disc is reinserted
-        # (main.py's detection dedup checks needs_rerip). clean -> clear
-        # any prior dirty flag, e.g. this is a re-rip that's now succeeded.
-        disc.rip_quality = "dirty" if dirty else "clean"
-        disc.needs_rerip = dirty
-        disc.error_message = None  # clear any error from a previous failed attempt
+        new_unreadable = _parse_dvdbackup_unreadable_bytes(rip_job.log)
+        replace = _should_replace_rescued(session, disc, dirty, new_unreadable)
 
-        disc.status = DiscStatus.ripped
+        if replace:
+            # dirty -> flag for a re-rip next time this disc is reinserted
+            # (main.py's detection dedup checks needs_rerip). clean -> clear
+            # any prior dirty flag, e.g. this is a re-rip that's now succeeded.
+            disc.rip_quality = "dirty" if dirty else "clean"
+            disc.needs_rerip = dirty
+            disc.error_message = None  # clear any error from a previous failed attempt
+            disc.status = DiscStatus.ripped
+        else:
+            # Rescued result is better than this dirty rip — keep rescued.
+            logger.info(
+                "Rip job %s: keeping rescued result for disc #%s "
+                "(new dirty=%s bytes, rescue was better)",
+                rip_job_id, disc_id, new_unreadable,
+            )
+            disc.status = DiscStatus.ripped
 
         rip_job.status = JobStatus.done
         rip_job.completed_at = naive_utcnow()
@@ -1017,7 +1037,7 @@ def _finish_success(
             rip_job.iso_size_bytes = os.path.getsize(iso_path)
         except OSError:
             pass
-        rip_job.unreadable_bytes = _parse_dvdbackup_unreadable_bytes(rip_job.log)
+        rip_job.unreadable_bytes = new_unreadable
 
         session.commit()
         logger.info(
@@ -1057,6 +1077,36 @@ def _finish_success(
         _cleanup_scratch_dir(scratch_dir)
 
 
+def _should_replace_rescued(session, disc, dirty: bool, new_unreadable_bytes) -> bool:
+    """Keep-best ranking: Clean > Rescued > Dirty > Failed.
+
+    Returns True if the new rip result should replace a 'rescued' disc.
+    - Clean always replaces.
+    - Dirty only replaces when it has strictly fewer unreadable bytes than the rescue.
+    For non-rescued discs always returns True (no change to existing behaviour).
+    """
+    if disc.rip_quality != "rescued":
+        return True
+    if not dirty:
+        return True  # clean beats rescued
+    # Dirty: replace only if strictly fewer bytes lost than the rescue
+    if new_unreadable_bytes is None:
+        return False
+    rescue_run = session.scalars(
+        select(RescueRun)
+        .where(
+            RescueRun.disc_id == disc.id,
+            RescueRun.action == "ddrescue",
+            RescueRun.ddrescue_unreadable_bytes.isnot(None),
+        )
+        .order_by(RescueRun.created_at.desc())
+        .limit(1)
+    ).first()
+    if rescue_run is None:
+        return False
+    return new_unreadable_bytes < rescue_run.ddrescue_unreadable_bytes
+
+
 def _dirty_iso_exists(disc, datastore_root: str) -> bool:
     """Return True if the disc's ISO file is present on disk."""
     disc_label = disc.volume_label or f"disc_{disc.id}"
@@ -1079,7 +1129,7 @@ def _restore_disc_status(session, disc, datastore_root: str | None = None) -> No
     Used by _fail_job, _fail_cd_job, and _repair_stuck_ripping_discs.
     """
     if disc.type == DiscType.dvd:
-        if (disc.rip_quality in ("clean", "dirty")
+        if (disc.rip_quality in ("clean", "dirty", "rescued")
                 and disc.raw_path is not None
                 and datastore_root is not None
                 and _dirty_iso_exists(disc, datastore_root)):
@@ -1159,7 +1209,7 @@ def _fail_job(
         if disc is not None:
             # Determine whether a usable ISO from a prior rip survives on disk.
             has_prior_iso = (
-                disc.rip_quality in ("clean", "dirty")
+                disc.rip_quality in ("clean", "dirty", "rescued")
                 and disc.raw_path is not None
                 and datastore_root is not None
                 and _dirty_iso_exists(disc, datastore_root)
@@ -1170,8 +1220,8 @@ def _fail_job(
                     disc.id, disc.rip_quality, disc.rip_quality,
                 )
             else:
-                if disc.rip_quality == "dirty":
-                    disc.rip_quality = None  # no usable ISO; clear stale dirty flag
+                if disc.rip_quality in ("dirty", "rescued"):
+                    disc.rip_quality = None  # no usable ISO; clear stale quality flag
                 # Remove the raw dir if it was left empty (no usable ISO produced).
                 # Never remove a non-empty dir — it may hold a partial ISO worth inspecting.
                 if datastore_root is not None:

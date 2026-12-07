@@ -148,7 +148,7 @@ function DiscMap({ rescued, bad, untried, total }) {
 
 // ── Item 13: Progress panel ──────────────────────────────────────────────────
 
-function ProgressPanel({ run, existingUnreadable, startedAt }) {
+function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
   const {
     mapfile_total_bytes: total,
     mapfile_rescued_bytes: rescued,
@@ -219,10 +219,13 @@ function ProgressPanel({ run, existingUnreadable, startedAt }) {
 
     return (
       <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
-        {/* Phase + elapsed */}
+        {/* Phase + elapsed + read rate */}
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 6 }}>
           {phaseName(phase) && <span style={{ fontWeight: 600 }}>{phaseName(phase)}</span>}
           {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
+          {readRate != null && readRate > 0 && isActive && (
+            <span className="catalogue-dim">{fmtBytesShort(readRate)}/s</span>
+          )}
           {staleColor && isActive && (
             <span style={{ color: staleColor, fontWeight: staleRed ? 700 : 400 }}>
               {staleRed
@@ -327,10 +330,13 @@ export default function Rescue() {
   const [outputOpen, setOutputOpen] = useState(false);
   const [actionPending, setActionPending] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
   const logRef = useRef(null);
   const logOffsetRef = useRef(0);
   const activeRunIdRef = useRef(null);
   const termStateRef = useRef({ lines: [], cursorLine: 0, cursorCol: 0 });
+  // Track previous mapfile sample for read-rate computation
+  const prevMapfileRef = useRef(null); // { rescued_bytes, ts }
 
   const fetchStatus = useCallback(() => {
     api.getRescueStatus()
@@ -344,7 +350,24 @@ export default function Rescue() {
           termStateRef.current = { lines: [], cursorLine: 0, cursorCol: 0 };
           setLogLines([]);
           setUserScrolledUp(false);
+          prevMapfileRef.current = null;
+          setReadRate(null);
           if (runId !== null) setOutputOpen(true);
+        }
+        // Compute read rate from rescued_bytes change between consecutive polls.
+        const run = d.current_run;
+        if (run && STATUS_RUNNING.has(run.status) && run.mapfile_rescued_bytes != null) {
+          const now = Date.now();
+          const prev = prevMapfileRef.current;
+          if (prev != null && run.mapfile_rescued_bytes > prev.rescued_bytes) {
+            const dt = (now - prev.ts) / 1000;
+            if (dt > 0.5) {
+              setReadRate((run.mapfile_rescued_bytes - prev.rescued_bytes) / dt);
+            }
+          }
+          prevMapfileRef.current = { rescued_bytes: run.mapfile_rescued_bytes, ts: now };
+        } else if (!run || !STATUS_RUNNING.has(run?.status)) {
+          setReadRate(null);
         }
       })
       .catch((e) => setError(e.message));
@@ -542,6 +565,7 @@ export default function Rescue() {
           run={run}
           existingUnreadable={existing_rip_unreadable_bytes}
           startedAt={run.started_at}
+          readRate={readRate}
         />
       )}
 
