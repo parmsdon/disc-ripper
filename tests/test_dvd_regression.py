@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 51 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 52 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -57,6 +57,7 @@ Scenarios:
  49.  rescue_final_status_retries_on_operational_error – final status write retries on DB disconnect
  50.  rescue_ddrescue_b2048_in_both_passes          – -b 2048 present in pass 1 and pass 2 commands
  51.  rescue_ddrescue_nonzero_rc_returns_false       – non-zero ddrescue exit code → ok=False, error in log
+ 52.  rescue_unreadable_bytes_dvdbackup_parsing      – _finish_success parses padding K blocks → unreadable_bytes = K×2048
 """
 import os
 import shutil
@@ -2156,3 +2157,55 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
         assert "ERROR" in log_text and "rc=1" in log_text, (
             f"Log must contain 'ERROR' and 'rc=1'; got excerpt: {log_text[-400:]!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 52: _finish_success parses padding K blocks → unreadable_bytes = K×2048
+# ---------------------------------------------------------------------------
+
+def test_rescue_unreadable_bytes_dvdbackup_parsing(db):
+    """_finish_success must parse 'padding N blocks' lines from the dvdbackup log
+    and write N×2048 bytes to rip_job.unreadable_bytes without affecting outcome.
+
+    Two padding lines: 512 + 48 = 560 blocks → 560 × 2048 = 1 146 880 bytes.
+    A parse error must leave unreadable_bytes NULL and not alter status/outcome.
+    """
+    from ripper_service.job_starter import _finish_success
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-unreachable-bytes-52")
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+
+    # Pre-populate log with dvdbackup padding lines exactly as the tool emits them.
+    dvdbackup_log = (
+        "Title foo: padding 512 blocks\n"
+        "Title foo part 2: padding 48 blocks\n"
+        "Title bar: 0 errors\n"
+    )
+    job.log = dvdbackup_log
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True,
+        dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    job_after = session.get(RipJob, job.id)
+    disc_after = session.get(Disc, disc.id)
+
+    # Outcome logic must be unchanged.
+    assert job_after.status == JobStatus.done, f"Expected done, got {job_after.status}"
+    assert job_after.outcome == "dirty", f"Expected dirty, got {job_after.outcome}"
+    assert disc_after.rip_quality == "dirty"
+
+    expected_bytes = (512 + 48) * 2048  # 1 146 880
+    assert job_after.unreadable_bytes == expected_bytes, (
+        f"Expected {expected_bytes} unreadable bytes from two padding lines; "
+        f"got {job_after.unreadable_bytes!r}"
+    )

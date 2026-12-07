@@ -1017,6 +1017,7 @@ def _finish_success(
             rip_job.iso_size_bytes = os.path.getsize(iso_path)
         except OSError:
             pass
+        rip_job.unreadable_bytes = _parse_dvdbackup_unreadable_bytes(rip_job.log)
 
         session.commit()
         logger.info(
@@ -1555,6 +1556,23 @@ def _first_dirty_line(log_text: str) -> str | None:
         if _dirty_re.search(line):
             return line.strip()[:200]
     return None
+
+
+def _parse_dvdbackup_unreadable_bytes(log: str | None) -> int | None:
+    """Sum N×2048 for each 'padding N blocks' line in a dvdbackup log.
+
+    Returns 0 when the log has no padding lines (fully clean read).
+    Returns None when log is absent or on any parse error (never raises).
+    """
+    if not log:
+        return None
+    try:
+        _padding_re = re.compile(r"padding\s+(\d+)\s+blocks", re.IGNORECASE)
+        total = sum(int(m.group(1)) for m in _padding_re.finditer(log))
+        return total * 2048
+    except Exception:
+        logger.warning("Failed to parse dvdbackup unreadable bytes", exc_info=True)
+        return None
 
 
 def _extract_mkv_error_message(log_text: str, return_code) -> str:
