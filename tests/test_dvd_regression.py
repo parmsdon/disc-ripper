@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 24 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 27 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -31,10 +31,13 @@ Scenarios:
  23.  pause_cancel_unblocks_start          – drain set → cancelled → queued job starts
  24.  eject_failed_disc_stays_error        – failed disc re-queued by restart; eject keeps error status
  25.  eject_dirty_disc_stays_ripped        – dirty disc re-queued by restart; eject keeps ripped/dirty status
+ 26.  rerip_fail_keeps_prior_dirty         – prior dirty ISO exists; re-rip fails → disc=ripped/dirty
+ 27.  stuck_ripping_repaired_by_safety_net – disc stuck at ripping >5 min; safety net restores to error
 """
 import os
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -57,6 +60,7 @@ from ripper_service.job_starter import (
     _finish_success,
     _finish_success_makemkv,
     _mark_disc_protected,
+    _repair_stuck_ripping_discs,
     _set_rip_reason,
     start_eligible_rip_jobs,
 )
@@ -935,3 +939,84 @@ def test_eject_dirty_disc_stays_ripped(db):
         f"dirty disc must stay ripped after eject, got {disc_after.status.value}"
     )
     assert disc_after.rip_quality == "dirty"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 26: failed re-rip with prior dirty ISO → disc stays ripped/dirty
+# ---------------------------------------------------------------------------
+
+def test_dvd_rerip_fail_keeps_prior_dirty(db):
+    """Prior dirty ISO file exists; re-rip job (dvdbackup timed out + MakeMKV failed)
+    → disc must become ripped/dirty again, not remain ripping or become error.
+    Also asserts that rip_method is cleared (it was clobbered by _set_rip_reason
+    mid-job, which is called before the failure is known).
+    """
+    session, factory, drive_id, cfg, root = db
+
+    # Set up a disc that previously had a dirty dvdbackup rip, ISO file on disk
+    raw_rel = f"dvd_store/raw/9100"
+    iso_dir = Path(root) / raw_rel
+    iso_dir.mkdir(parents=True, exist_ok=True)
+    (iso_dir / "TEST_DISC.iso").write_bytes(b"fake")
+
+    disc = make_disc(session, drive_id, status=DiscStatus.ripping, quality="dirty",
+                     fingerprint="fp-rerip-dirty-26", raw_path=raw_rel)
+    # The prior completed job (the one that produced the dirty ISO)
+    prior_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.done)
+    prior_job.outcome = "dirty"
+    session.flush()
+
+    # The failing re-rip job — currently running
+    rerip_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # Simulate _set_rip_reason being called mid-job (clobbers rip_method)
+    disc.rip_method = "makemkv"
+    session.commit()
+
+    _fail_job(
+        rerip_job.id, "Drive 1",
+        {"log": "MakeMKV: Backup failed; rc=0", "return_code": 0},
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        datastore_root=root,
+        dvdbackup_outcome="timeout",
+        makemkv_outcome="failed",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    job_after = session.get(RipJob, rerip_job.id)
+
+    assert disc_after.status == DiscStatus.ripped, (
+        f"disc must be ripped (prior dirty ISO kept), got {disc_after.status.value}"
+    )
+    assert disc_after.rip_quality == "dirty", "rip_quality must stay dirty"
+    assert disc_after.rip_method is None, "rip_method must be cleared after failed re-rip"
+    assert job_after.status == JobStatus.error
+    assert job_after.outcome == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 27: disc stuck at ripping > 5 min → safety net restores to error
+# ---------------------------------------------------------------------------
+
+def test_dvd_stuck_ripping_repaired_by_safety_net(db):
+    """Disc stuck at status=ripping with no running job and an error job completed
+    >5 minutes ago.  _repair_stuck_ripping_discs must restore disc.status to error
+    (the last job had outcome='failed' and there is no prior ISO to fall back to).
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, status=DiscStatus.ripping,
+                     fingerprint="fp-stuck-ripping-27")
+    stuck_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.error)
+    stuck_job.outcome = "failed"
+    stuck_job.completed_at = datetime(2000, 1, 1)  # far in the past, well past 5-min grace
+    session.commit()
+
+    _repair_stuck_ripping_discs(session, cfg)
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.status == DiscStatus.error, (
+        f"safety net must restore stuck ripping disc to error, got {disc_after.status.value}"
+    )

@@ -16,7 +16,7 @@ import os
 import re
 import shutil
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import select
@@ -143,9 +143,60 @@ def _check_cd_fingerprint_match(rip_job_id: int, device_path: str, disc_id: int,
     return False
 
 
+def _repair_stuck_ripping_discs(session, cfg) -> None:
+    """Safety net: find discs stuck at status=ripping with no running job for
+    at least 5 minutes and restore their status from the last real outcome.
+
+    Runs every poll cycle.  The 5-minute grace period avoids a race with a job
+    that just launched (disc.status=ripping and job.status=running are written
+    in one atomic commit, so the only way to have ripping/no-running-job is a
+    genuine stuck state, but the buffer is an extra safeguard).
+    """
+    datastore_root = cfg.get("storage", {}).get("datastore_root")
+    five_min_ago = naive_utcnow() - timedelta(minutes=5)
+
+    stuck = session.scalars(
+        select(Disc)
+        .where(
+            Disc.status == DiscStatus.ripping,
+            ~select(RipJob.id).where(
+                RipJob.disc_id == Disc.id,
+                RipJob.status == JobStatus.running,
+            ).correlate(Disc).exists(),
+            select(RipJob.id).where(
+                RipJob.disc_id == Disc.id,
+                RipJob.status.in_([JobStatus.done, JobStatus.error]),
+                RipJob.completed_at < five_min_ago,
+            ).correlate(Disc).exists(),
+        )
+    ).all()
+
+    repaired = []
+    for disc in stuck:
+        disc_job_ids = session.scalars(
+            select(RipJob.id).where(RipJob.disc_id == disc.id)
+        ).all()
+        if any(active_jobs.is_alive(jid) for jid in disc_job_ids):
+            continue
+
+        old_status = disc.status
+        _restore_disc_status(session, disc, datastore_root)
+        logger.warning(
+            "Safety net: disc #%s (%s) stuck at %s with no running job for >5 min — "
+            "restored to %s",
+            disc.id, disc.disc_fingerprint, old_status.value, disc.status.value,
+        )
+        repaired.append(disc.id)
+
+    if repaired:
+        session.commit()
+
+
 def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
     global _drain_logged
     now = naive_utcnow()
+
+    _repair_stuck_ripping_discs(session, cfg)
 
     ripping_enabled = _get_ripping_enabled(session)
     max_rippers = _get_max_rippers(session)
@@ -948,6 +999,49 @@ def _dirty_iso_exists(disc, datastore_root: str) -> bool:
     return iso_path.is_file()
 
 
+def _restore_disc_status(session, disc, datastore_root: str | None = None) -> None:
+    """Set disc.status after a failed rip, keeping any usable prior result.
+
+    DVD: prior ISO file still on disk → ripped (independent of the current
+    job's outcome, which is "failed").
+    CD: at least one good/imperfect track → ripped.
+    Fallback: infer from the most recent completed rip job.
+
+    Used by _fail_job, _fail_cd_job, and _repair_stuck_ripping_discs so the
+    logic lives in one place.
+    """
+    if disc.type == DiscType.dvd:
+        if (disc.rip_quality in ("clean", "dirty")
+                and disc.raw_path is not None
+                and datastore_root is not None
+                and _dirty_iso_exists(disc, datastore_root)):
+            disc.status = DiscStatus.ripped
+            return
+
+    if disc.type == DiscType.cd:
+        has_usable = any(
+            t.rip_quality in (RipQuality.good, RipQuality.imperfect)
+            for t in disc.tracks
+        )
+        if has_usable:
+            disc.status = DiscStatus.ripped
+            return
+
+    last_done = session.scalars(
+        select(RipJob)
+        .where(
+            RipJob.disc_id == disc.id,
+            RipJob.status.in_([JobStatus.done, JobStatus.error]),
+        )
+        .order_by(RipJob.created_at.desc())
+        .limit(1)
+    ).first()
+    if last_done is not None:
+        disc.status = DiscStatus.ripped if last_done.outcome in ("clean", "dirty") else DiscStatus.error
+    else:
+        disc.status = DiscStatus.cancelled
+
+
 def _fail_job(
     rip_job_id, label, result, scratch_dir, session_factory,
     error_override: str | None = None,
@@ -978,26 +1072,29 @@ def _fail_job(
         if makemkv_start and rip_job.completed_at:
             rip_job.makemkv_seconds = (rip_job.completed_at - makemkv_start).total_seconds()
         if disc is not None:
-            # Keep dirty outcome if a valid ISO from a prior rip still exists on disk.
+            # Determine whether a usable ISO from a prior rip survives on disk.
             has_prior_iso = (
-                disc.rip_quality == "dirty"
+                disc.rip_quality in ("clean", "dirty")
                 and disc.raw_path is not None
                 and datastore_root is not None
                 and _dirty_iso_exists(disc, datastore_root)
             )
             if has_prior_iso:
                 logger.info(
-                    "Re-rip of disc #%s failed but prior dirty ISO exists — keeping Dirty status",
-                    disc.id,
+                    "Re-rip of disc #%s failed but prior %s ISO exists — restoring ripped/%s status",
+                    disc.id, disc.rip_quality, disc.rip_quality,
                 )
+                # _set_rip_reason writes "makemkv" mid-job even on failure;
+                # clear it so the kept ISO's original method is not misrepresented.
+                disc.rip_method = None
             else:
                 if disc.rip_quality == "dirty":
                     disc.rip_quality = None  # no usable ISO; clear stale dirty flag
-                disc.status = DiscStatus.error
                 # Remove the raw dir if it was left empty (no usable ISO produced).
                 # Never remove a non-empty dir — it may hold a partial ISO worth inspecting.
                 if datastore_root is not None:
                     _remove_empty_raw_dir(disc.id, datastore_root)
+            _restore_disc_status(session, disc, datastore_root)
 
         session.commit()
         logger.warning("Rip job %s (%s) failed: %s", rip_job_id, label, error_message)
@@ -1354,9 +1451,7 @@ def _fail_cd_job(rip_job_id, label, disc_id, result, session_factory) -> None:
         rip_job.dvdbackup_outcome = "not_run"
         rip_job.makemkv_outcome = "not_run"
         if disc is not None:
-            has_usable = any(t.rip_quality in (RipQuality.good, RipQuality.imperfect) for t in disc.tracks)
-            if not has_usable:
-                disc.status = DiscStatus.error
+            _restore_disc_status(session, disc)
 
         session.commit()
         logger.warning(

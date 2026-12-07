@@ -33,6 +33,7 @@ Scenarios:
  25.  failed_to_imperfect_gets_fresh_encodes – failed→imperfect improvement supersedes stale encodes  [Step D fix]
  26.  eject_failed_cd_stays_error          – failed CD re-queued by restart; eject keeps error status
  27.  eject_clean_cd_stays_ripped          – clean CD re-queued by restart; eject keeps ripped/clean status
+ 28.  cd_rerip_fail_with_usable_tracks     – CD job aborts; some tracks already good → disc=ripped
 """
 import os
 import tempfile
@@ -54,6 +55,7 @@ from ripper_service.job_starter import (
     _record_track_result,
     _run_cd_job_inner,
     start_eligible_rip_jobs,
+    _repair_stuck_ripping_discs,
 )
 from ripper_service.main import _cancel_queued_jobs_for_disc, _find_existing_disc, _handle_cd_reinsertion
 from api.app import create_app as _create_flask_app
@@ -975,3 +977,44 @@ def test_cd_eject_clean_disc_stays_ripped(db):
         f"clean CD must stay ripped after eject, got {disc_after.status.value}"
     )
     assert disc_after.rip_quality == "clean"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 28: CD job aborts with some tracks already usable → disc stays ripped
+# ---------------------------------------------------------------------------
+
+def test_cd_rerip_fail_with_usable_tracks_stays_ripped(db):
+    """CD job fails with a drive/device error (not a per-track failure).  Some
+    tracks were already ripped good in a prior job.  _fail_cd_job must restore
+    disc.status to ripped, not leave it at ripping or set it to error.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_cd_disc(session, drive_id, status=DiscStatus.ripping, quality="dirty",
+                        fingerprint="cd-fp-rerip-fail-28", tracks=3)
+    tracks = session.scalars(
+        select(CDTrack).where(CDTrack.disc_id == disc.id).order_by(CDTrack.track_number)
+    ).all()
+    # Tracks 1 and 2 ripped well in a prior job; track 3 is unripped
+    tracks[0].rip_quality = RipQuality.good
+    tracks[1].rip_quality = RipQuality.good
+    session.flush()
+
+    job = make_cd_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    _fail_cd_job(
+        job.id, "Drive 1", disc.id,
+        {"log": "cdparanoia: device vanished", "return_code": -1},
+        factory,
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    job_after = session.get(RipJob, job.id)
+
+    assert disc_after.status == DiscStatus.ripped, (
+        f"CD disc with usable tracks must be ripped after job abort, got {disc_after.status.value}"
+    )
+    assert job_after.status == JobStatus.error
+    assert job_after.outcome == "failed"
