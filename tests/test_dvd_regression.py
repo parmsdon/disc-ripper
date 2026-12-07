@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 36 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 41 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -44,6 +44,9 @@ Scenarios:
  36.  rescue_status_check_order_ripping_first – ripping-running reason takes priority over no-drive reason
  37.  rescue_find_disc_index_resolves_symlink – find_disc_index resolves DRV device field via realpath
  38.  rescue_prelaunch_failure_recorded_in_log – pre-launch failure writes error to run.log, never silent
+ 39.  rescue_makemkv_per_run_tmpdir        – _action_makemkv uses makemkv_tmp_<id>, cleans stale dirs, no -r
+ 40.  rescue_log_api_db_fallback_file_missing – log endpoint falls back to DB when log file absent
+ 41.  rescue_log_api_db_fallback_no_rescue_dir – log endpoint falls back to DB when rescue_dir not in cfg
 """
 import os
 import shutil
@@ -1449,3 +1452,162 @@ def test_rescue_prelaunch_failure_recorded_in_log(db):
     assert "rescue_dir" in log_lower or "not configured" in log_lower, (
         f"Log must mention missing rescue_dir; got: {run.log!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 39: _action_makemkv uses a fresh per-run temp folder
+# ---------------------------------------------------------------------------
+
+def test_rescue_makemkv_per_run_tmpdir(db):
+    """_action_makemkv must:
+    - Name the temp dir makemkv_tmp_<run_id> so each run gets a unique path.
+    - Remove any stale makemkv_tmp_* dirs from earlier runs before starting.
+    - NOT pre-create the temp dir (MakeMKV creates it; pre-creating causes
+      "already contains a backup" errors on reruns).
+    - Call makemkvcon without -r (human-readable output, not robot mode).
+    """
+    from unittest.mock import patch
+    from ripper_service.rescue_worker import _action_makemkv
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        iso_path = work_folder / "test.iso"
+        log_path = work_folder / "run_42.log"
+
+        # Two stale temp dirs from earlier runs.
+        stale1 = work_folder / "makemkv_tmp_1"
+        stale2 = work_folder / "makemkv_tmp_999"
+        stale1.mkdir()
+        stale2.mkdir()
+
+        disc = make_disc(session, drive_id, fingerprint="fp-tmpdir-39")
+        cancelled = threading.Event()
+        run_id = 42
+
+        captured_cmd = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None):
+            captured_cmd[:] = list(cmd)
+            # Simulate MakeMKV failure — detection reads from log file.
+            lf.write(b"Backup failed\n")
+            lf.flush()
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with patch("ripper_service.rescue_worker._stream_subprocess",
+                       side_effect=fake_stream):
+                _action_makemkv(
+                    run_id, "iso", str(work_folder / "dummy.img"),
+                    iso_path, work_folder, disc, log_file, factory, cancelled, cfg,
+                )
+
+        assert not stale1.exists(), "stale makemkv_tmp_1 dir should have been removed"
+        assert not stale2.exists(), "stale makemkv_tmp_999 dir should have been removed"
+
+        new_tmp = work_folder / f"makemkv_tmp_{run_id}"
+        assert not new_tmp.exists(), (
+            f"{new_tmp.name} must NOT be pre-created by the app — MakeMKV creates it"
+        )
+
+        assert captured_cmd, "_stream_subprocess was never called"
+        assert "-r" not in captured_cmd, (
+            f"makemkvcon must not use robot mode (-r) in rescue runs; cmd: {captured_cmd}"
+        )
+        assert "--progress=-same" not in captured_cmd, (
+            f"makemkvcon must not use --progress=-same in rescue runs; cmd: {captured_cmd}"
+        )
+        target = captured_cmd[-1]
+        assert f"makemkv_tmp_{run_id}" in target, (
+            f"makemkvcon target must include run_id {run_id}; got: {target!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 40: log API falls back to DB log when log file doesn't exist
+# ---------------------------------------------------------------------------
+
+def test_rescue_log_api_db_fallback_file_missing(flask_client):
+    """GET /api/rescue/log must return the DB run.log column when the log
+    file is absent (pre-launch failure that never created the file).
+    rescue_dir is configured here but points to an empty temp dir with no files.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        from api.app import create_app as _mk_app
+        app = _mk_app("dev")
+        app.config["TESTING"] = True
+        app.config["DB_SESSION"] = factory
+        dev_cfg = dict(cfg_orig)
+        dev_cfg["environment"] = "dev"
+        dev_cfg["storage"] = dict(cfg_orig["storage"])
+        dev_cfg["storage"]["rescue_dir"] = rescue_dir
+        app.config["DISCRIPPER_CFG"] = dev_cfg
+
+        disc = make_disc(session, drive_id, fingerprint="fp-logfallback-40")
+        rescue_run = RescueRun(
+            disc_id=disc.id,
+            action="makemkv_direct",
+            status="failed",
+            log="FATAL: pre-launch error — rescue_dir missing\n",
+            env="test",
+            created_at=naive_utcnow(),
+        )
+        session.add(rescue_run)
+        session.flush()
+
+        with app.test_client() as c:
+            resp = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=0")
+        assert resp.status_code == 200, resp.data
+        data = resp.get_json()
+        assert "FATAL" in data["text"], (
+            f"DB log content must be returned when log file absent; got: {data['text']!r}"
+        )
+        assert data["done"] is True
+        assert data["offset"] > 0, "offset must advance past the returned content"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 41: log API falls back to DB log when rescue_dir not in config
+# ---------------------------------------------------------------------------
+
+def test_rescue_log_api_db_fallback_no_rescue_dir(flask_client):
+    """GET /api/rescue/log must return the DB run.log column (not 500) when
+    rescue_dir is not configured — this is the normal state on the API machine
+    (ripperdev) which has no rescue_dir in its config.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["storage"] = {k: v for k, v in cfg_orig["storage"].items() if k != "rescue_dir"}
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    disc = make_disc(session, drive_id, fingerprint="fp-logfallback-41")
+    rescue_run = RescueRun(
+        disc_id=disc.id,
+        action="makemkv_direct",
+        status="failed",
+        log="FATAL: rescue_dir not configured in dev.yaml storage section\n",
+        env="test",
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=0")
+    assert resp.status_code == 200, (
+        f"Log endpoint must return 200 (not 500) when rescue_dir absent; got {resp.status_code}"
+    )
+    data = resp.get_json()
+    assert "FATAL" in data["text"], (
+        f"DB log must be returned when rescue_dir not in config; got: {data['text']!r}"
+    )
+    assert data["done"] is True

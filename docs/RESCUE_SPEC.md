@@ -62,6 +62,10 @@ The tab re-evaluates every 2 s.
 
 The first failing check in this sequence is what the tooltip shows:
 
+0. **rescue_dir missing** — `storage.rescue_dir not set in dev.yaml — configure it on the ripper host`.
+   Must be set in `config/dev.yaml` on the **ripper machine** (rimmer).  The path must also be
+   reachable from the API machine if log files are to be served directly (NFS path recommended);
+   if it is not reachable the log API falls back to the DB log column transparently.
 1. **Ripping running** — "Start a rescue session by stopping ripping first."
 2. **No rescue drive** — "No rescue drive configured."
 3. **No disc** — "No disc in rescue drive."

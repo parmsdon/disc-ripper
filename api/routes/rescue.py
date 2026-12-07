@@ -93,6 +93,10 @@ def rescue_status():
     eligible = False
     eligibility_reason = None
 
+    # 0. rescue_dir must be configured on this host.
+    if not rescue_dir:
+        eligibility_reason = "storage.rescue_dir not set in dev.yaml — configure it on the ripper host"
+
     # 1. Ripping must be stopped first.
     ripping_setting = session.get(Setting, "ripping_enabled")
     ripping_enabled = ripping_setting.value == "true" if ripping_setting else False
@@ -216,37 +220,43 @@ def rescue_log():
     except (TypeError, ValueError):
         return jsonify({"error": "run_id and offset must be integers"}), 400
 
-    rescue_dir = cfg.get("storage", {}).get("rescue_dir")
-    if not rescue_dir:
-        return jsonify({"error": "rescue_dir not configured"}), 500
-
     run = session.get(RescueRun, run_id)
     if run is None:
         return jsonify({"error": f"rescue run {run_id} not found"}), 404
 
-    disc = session.get(Disc, run.disc_id) if run.disc_id else None
-    if disc is None:
-        return jsonify({"error": "rescue run has no associated disc"}), 404
-
-    log_path = _log_file_path(rescue_dir, disc.id, disc.disc_fingerprint or "", run_id)
     done = run.status not in ("pending", "running")
+    rescue_dir = cfg.get("storage", {}).get("rescue_dir")
 
-    if not log_path.exists():
-        return jsonify({"text": "", "offset": 0, "done": done})
+    # Try to serve from the log file when rescue_dir is reachable from this host.
+    if rescue_dir and run.disc_id:
+        disc = session.get(Disc, run.disc_id)
+        if disc:
+            log_path = _log_file_path(rescue_dir, disc.id, disc.disc_fingerprint or "", run_id)
+            if log_path.exists():
+                try:
+                    with open(log_path, "rb") as f:
+                        f.seek(0, 2)
+                        total = f.tell()
+                        read_offset = max(0, min(offset, total))
+                        f.seek(read_offset)
+                        chunk = f.read(_LOG_SERVE_BYTES)
+                    text = chunk.decode("utf-8", errors="replace")
+                    new_offset = read_offset + len(chunk)
+                    return jsonify({"text": text, "offset": new_offset, "done": done})
+                except Exception as exc:
+                    logger.warning("rescue log file read error: %s", exc)
+                    # Fall through to DB fallback.
 
-    try:
-        with open(log_path, "rb") as f:
-            f.seek(0, 2)
-            total = f.tell()
-            read_offset = max(0, min(offset, total))
-            f.seek(read_offset)
-            chunk = f.read(_LOG_SERVE_BYTES)
-        text = chunk.decode("utf-8", errors="replace")
-        new_offset = read_offset + len(chunk)
-        return jsonify({"text": text, "offset": new_offset, "done": done})
-    except Exception as exc:
-        logger.warning("rescue log read error: %s", exc)
-        return jsonify({"error": "log read error"}), 500
+    # DB fallback: used when rescue_dir is not on this host (API machine), when the
+    # log file does not exist (pre-launch failure), or when the file read fails.
+    db_bytes = (run.log or "").encode("utf-8")
+    safe_offset = max(0, min(offset, len(db_bytes)))
+    chunk = db_bytes[safe_offset:]
+    return jsonify({
+        "text": chunk.decode("utf-8", errors="replace"),
+        "offset": safe_offset + len(chunk),
+        "done": done,
+    })
 
 
 @rescue_bp.route("/start", methods=["POST"])

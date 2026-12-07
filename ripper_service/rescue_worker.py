@@ -17,6 +17,7 @@ Log handling:
 import logging
 import os
 import select
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -405,8 +406,18 @@ def _action_makemkv(
     Run makemkvcon backup (from device or image) then mkisofs.
     Returns (success, final_iso_path, fingerprint_mismatch).
     """
-    tmp_dir = work_folder / "makemkv_tmp"
-    tmp_dir.mkdir(exist_ok=True)
+    tmp_dir = work_folder / f"makemkv_tmp_{run_id}"
+    # Remove any leftover temp dirs from earlier runs before starting so
+    # MakeMKV never sees an existing backup folder and refuses with
+    # "already contains a backup".
+    for stale in work_folder.glob("makemkv_tmp_*"):
+        if stale.is_dir():
+            try:
+                shutil.rmtree(str(stale))
+                _write_log_line(log_file, f"Removed stale temp dir: {stale.name}")
+            except Exception as exc:
+                _write_log_line(log_file, f"Warning: could not remove stale temp dir {stale.name}: {exc}")
+    # Do NOT pre-create tmp_dir — MakeMKV must create it itself.
 
     if source_type == "disc":
         # Find the disc index for makemkvcon (drive N in its numbering).
@@ -430,7 +441,7 @@ def _action_makemkv(
 
     _write_log_line(log_file, f"=== makemkvcon backup {mkv_source} -> {tmp_dir} ===")
     mkv_cmd = [
-        "makemkvcon", "-r", "--progress=-same",
+        "makemkvcon",
         "backup", "--decrypt",
         mkv_source, str(tmp_dir),
     ]
@@ -471,7 +482,6 @@ def _action_makemkv(
         return False, None, False
 
     # Clean up tmp_dir on success.
-    import shutil
     try:
         shutil.rmtree(str(tmp_dir))
         _write_log_line(log_file, f"Removed tmp dir: {tmp_dir}")
