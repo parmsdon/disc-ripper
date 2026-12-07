@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 55 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 57 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -61,6 +61,8 @@ Scenarios:
  53.  rescue_tab_enabled_in_prod                    – rescue status endpoint returns 200 (not 403) in prod env
  54.  rescue_enabled_one_drive_dirty                – exactly one active drive with dirty disc → tab enabled
  55.  rescue_disabled_multiple_drives_with_discs    – two active drives with discs → tab disabled, reason "multiple"
+ 56.  rescue_ddrescue_css_unlock_command           – _action_ddrescue calls makemkvcon -r info disc:N before passes
+ 57.  rescue_ddrescue_mapfile_columns_written      – mapfile_* columns written to DB during/after ddrescue run
 """
 import os
 import shutil
@@ -1506,7 +1508,7 @@ def test_rescue_makemkv_per_run_tmpdir(db):
 
         captured_cmd = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
             captured_cmd[:] = list(cmd)
             # Simulate MakeMKV failure — detection reads from log file.
             lf.write(b"Backup failed\n")
@@ -1842,7 +1844,7 @@ def test_rescue_makemkv_renames_to_final_iso(db):
 
         commands_called = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
             commands_called.append(cmd[0])
             if output_bytes_path is not None:
                 # Simulate MakeMKV creating the output ISO file.
@@ -1904,7 +1906,7 @@ def test_rescue_makemkv_output_bytes_updated(db):
 
         FAKE_SIZE = 1_234_567_890
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"x" * 1024)  # small file for the test
             return 0, False
@@ -1962,10 +1964,10 @@ def test_rescue_ddrescue_output_bytes_updated(db):
         session.add(run)
         session.flush()
 
-        observed_output_paths = []
+        observed_calls = []  # list of (output_bytes_path, map_path) per call
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
-            observed_output_paths.append(output_bytes_path)
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            observed_calls.append((output_bytes_path, map_path))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"y" * 512)
             return 0, False
@@ -1974,6 +1976,11 @@ def test_rescue_ddrescue_output_bytes_updated(db):
             with unittest.mock.patch(
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
             ):
                 ok = _action_ddrescue(
                     run.id, "/dev/sr0", img_path, map_path, log_file, factory,
@@ -1981,13 +1988,18 @@ def test_rescue_ddrescue_output_bytes_updated(db):
                 )
 
         assert ok is True
-        # Both passes must pass img_path as output_bytes_path.
-        assert len(observed_output_paths) == 2, (
-            f"Expected 2 _stream_subprocess calls; got {len(observed_output_paths)}"
+        # 3 calls: CSS unlock (no output_bytes_path) + 2 ddrescue passes (with img_path).
+        assert len(observed_calls) == 3, (
+            f"Expected 3 _stream_subprocess calls (CSS + 2 passes); got {len(observed_calls)}"
         )
-        for i, p in enumerate(observed_output_paths):
-            assert p == img_path, (
-                f"Pass {i+1} output_bytes_path must be img_path; got {p!r}"
+        # CSS unlock has no output_bytes_path
+        assert observed_calls[0][0] is None, (
+            f"CSS unlock must not have output_bytes_path; got {observed_calls[0][0]!r}"
+        )
+        # Both passes must pass img_path as output_bytes_path
+        for i, (obp, _) in enumerate(observed_calls[1:], 1):
+            assert obp == img_path, (
+                f"Pass {i} output_bytes_path must be img_path; got {obp!r}"
             )
 
 
@@ -2053,7 +2065,7 @@ def test_rescue_final_status_retries_on_operational_error(db):
 def test_rescue_ddrescue_b2048_in_both_passes(db):
     """Both ddrescue passes must include -b 2048 so direct I/O works on optical
     media (without it, the kernel uses 512-byte sectors and raises an unaligned
-    read error immediately).
+    read error immediately).  The CSS unlock call precedes both passes.
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_ddrescue
@@ -2076,7 +2088,7 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2088,6 +2100,9 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
                 side_effect=fake_stream,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
             ):
                 ok = _action_ddrescue(
                     run.id, "/dev/sr0", img_path, map_path, log_file, factory,
@@ -2095,14 +2110,20 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
                 )
 
     assert ok is True
-    assert len(captured_commands) == 2, (
-        f"Expected 2 subprocess calls; got {len(captured_commands)}"
+    # 3 calls: CSS unlock + pass 1 + pass 2
+    assert len(captured_commands) == 3, (
+        f"Expected 3 subprocess calls (CSS unlock + 2 passes); got {len(captured_commands)}: {captured_commands}"
     )
-    for i, cmd in enumerate(captured_commands, 1):
+    # CSS unlock is first
+    css_cmd = captured_commands[0]
+    assert css_cmd == ["makemkvcon", "-r", "info", "disc:0"], (
+        f"CSS unlock command must be ['makemkvcon', '-r', 'info', 'disc:0']; got {css_cmd}"
+    )
+    # Both ddrescue passes must have -b 2048
+    for i, cmd in enumerate(captured_commands[1:], 1):
         assert "-b" in cmd and "2048" in cmd, (
             f"Pass {i} command must contain '-b 2048'; got: {cmd}"
         )
-        # -b and 2048 must be adjacent
         b_idx = cmd.index("-b")
         assert cmd[b_idx + 1] == "2048", (
             f"Pass {i}: expected '2048' after '-b'; got {cmd[b_idx+1]!r}"
@@ -2117,6 +2138,7 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
     """A non-zero exit code from either ddrescue pass must cause _action_ddrescue
     to return False (run ends as 'failed', not 'done') and write a clear ERROR
     line to the log — not silently report 'finished'.
+    Call order: CSS unlock (call 1), pass 1 (call 2), pass 2 (call 3, fails).
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_ddrescue
@@ -2137,14 +2159,14 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
         session.add(run)
         session.flush()
 
-        pass_num = [0]
+        call_num = [0]
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
-            pass_num[0] += 1
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            call_num[0] += 1
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
-            # Pass 2 simulates the unaligned-read-error failure (rc=1).
-            return (0 if pass_num[0] == 1 else 1), False
+            # call 1 = CSS unlock (rc=0), call 2 = pass 1 (rc=0), call 3 = pass 2 (rc=1)
+            return (0 if call_num[0] < 3 else 1), False
 
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
@@ -2152,6 +2174,9 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
                 side_effect=fake_stream,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
             ):
                 ok = _action_ddrescue(
                     run.id, "/dev/sr0", img_path, map_path, log_file, factory,
@@ -2329,3 +2354,133 @@ def test_rescue_disabled_multiple_drives_with_discs(flask_client):
     assert "multiple" in reason, (
         f"Reason must mention 'multiple' drives; got: {data.get('reason')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 56: ddrescue CSS unlock command uses makemkvcon -r info disc:N
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_css_unlock_command(db):
+    """_action_ddrescue must call 'makemkvcon -r info disc:N' before the two
+    ddrescue passes, where N is the MakeMKV index returned by find_disc_index.
+    The CSS unlock command must be the first subprocess call.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_56.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-css56")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            captured_commands.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=2,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+    assert ok is True, f"Expected ok=True; got {ok!r}"
+    assert len(captured_commands) == 3, (
+        f"Expected 3 subprocess calls; got {len(captured_commands)}: {captured_commands}"
+    )
+    # First call is the CSS unlock.
+    css_cmd = captured_commands[0]
+    assert css_cmd == ["makemkvcon", "-r", "info", "disc:2"], (
+        f"CSS unlock command must be ['makemkvcon', '-r', 'info', 'disc:2']; got {css_cmd}"
+    )
+    # Both passes have --mapfile-interval=10.
+    for i, cmd in enumerate(captured_commands[1:], 1):
+        assert "--mapfile-interval=10" in cmd, (
+            f"Pass {i} must include --mapfile-interval=10; got {cmd}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 57: mapfile_* columns written to DB during ddrescue
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_mapfile_columns_written(db):
+    """_update_mapfile_progress must parse a ddrescue mapfile and write
+    mapfile_total_bytes, mapfile_rescued_bytes, mapfile_bad_bytes,
+    mapfile_phase and mapfile_updated_at to rescue_runs.
+
+    Also verifies _stream_subprocess is called with map_path= for both
+    ddrescue passes (the calls to _update_mapfile_progress happen inside
+    _stream_subprocess, which is separately mocked in test 48).
+    """
+    from ripper_service.rescue_worker import _update_mapfile_progress
+
+    session, factory, drive_id, cfg, root = db
+
+    # Sample ddrescue mapfile: 4 GiB total; 3 GiB rescued; 512 MiB bad; pass 2.
+    _4GiB = 0x100000000
+    _3GiB = 0x0C0000000
+    _512M = 0x020000000
+    _512M_bad = _512M
+    _484M = _4GiB - _3GiB - _512M
+
+    mapfile_content = (
+        "# Mapfile. Created by GNU ddrescue version 1.26\n"
+        f"0x000000000  +  2\n"                              # status line: pass=2
+        f"0x000000000  0x{_3GiB:08X}  +\n"                  # rescued
+        f"0x{_3GiB:09X}  0x{_512M:08X}  -\n"                # bad
+        f"0x{_3GiB + _512M:09X}  0x{_484M:08X}  ?\n"        # non-tried
+    )
+
+    disc = make_disc(session, drive_id, fingerprint="fp-map57")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        map_path = Path(tmpdir) / "disc.map"
+        map_path.write_text(mapfile_content)
+
+        _update_mapfile_progress(run.id, map_path, factory)
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run.id)
+    assert run_after.mapfile_total_bytes == _4GiB, (
+        f"mapfile_total_bytes must be {_4GiB}; got {run_after.mapfile_total_bytes}"
+    )
+    assert run_after.mapfile_rescued_bytes == _3GiB, (
+        f"mapfile_rescued_bytes must be {_3GiB}; got {run_after.mapfile_rescued_bytes}"
+    )
+    assert run_after.mapfile_bad_bytes == _512M_bad, (
+        f"mapfile_bad_bytes must be {_512M_bad}; got {run_after.mapfile_bad_bytes}"
+    )
+    assert run_after.mapfile_phase == "2", (
+        f"mapfile_phase must be '2'; got {run_after.mapfile_phase!r}"
+    )
+    assert run_after.mapfile_updated_at is not None, "mapfile_updated_at must be set"

@@ -1,5 +1,5 @@
 """
-Rescue action worker (dev-only).
+Rescue action worker (both prod and dev).
 
 process_rescue_runs(session, cfg, session_factory) is called from the main
 poll loop.  It handles:
@@ -28,6 +28,7 @@ from sqlalchemy.exc import OperationalError
 
 from common.models import Catalog, Disc, DiscStatus, Drive, RescueRun, Setting, naive_utcnow
 from ripper_service.disc_id import compute_dvd_id
+from ripper_service.makemkv_worker import find_disc_index
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ def _update_rescue_settings(session, cfg: dict) -> None:
       ripper_rescue_free_gb — free disk space as a decimal string, else ""
       ripper_rescue_img    — abs path to ddrescue .img for the current disc, else ""
     """
+    env = cfg.get("environment", "dev")
     rescue_dir = cfg.get("storage", {}).get("rescue_dir") or ""
 
     if rescue_dir and os.path.isdir(rescue_dir):
@@ -64,7 +66,7 @@ def _update_rescue_settings(session, cfg: dict) -> None:
     if dir_value:
         drive = session.scalars(
             sa_select(Drive)
-            .where(Drive.env == "dev", Drive.active.is_(True))
+            .where(Drive.env == env, Drive.active.is_(True))
             .order_by(Drive.id)
             .limit(1)
         ).first()
@@ -138,9 +140,10 @@ def process_rescue_runs(session, cfg: dict, session_factory) -> None:
     if already_running:
         return
 
+    env = cfg.get("environment", "dev")
     pending = session.scalars(
         sa_select(RescueRun)
-        .where(RescueRun.status == "pending", RescueRun.env == "dev")
+        .where(RescueRun.status == "pending", RescueRun.env == env)
         .order_by(RescueRun.created_at)
         .limit(1)
     ).first()
@@ -228,6 +231,82 @@ def _update_output_bytes(run_id: int, path: Path, session_factory) -> None:
         session.close()
 
 
+def _parse_mapfile(map_path: Path) -> "dict | None":
+    """Parse a ddrescue mapfile and return progress totals, or None on error.
+
+    Returns dict with total_bytes, rescued_bytes, bad_bytes, phase (pass number).
+    The first non-comment line is the status line (pos/status/pass); subsequent
+    non-comment lines are block lines (pos  size  status).
+    """
+    try:
+        with open(map_path, "r", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+
+    total_bytes = 0
+    rescued_bytes = 0
+    bad_bytes = 0
+    phase = None
+    status_line_seen = False
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 3:
+            continue
+        if not status_line_seen:
+            status_line_seen = True
+            try:
+                phase = str(int(parts[2]))
+            except (ValueError, IndexError):
+                pass
+            continue
+        try:
+            size = int(parts[1], 16)
+            status = parts[2]
+            total_bytes += size
+            if status == "+":
+                rescued_bytes += size
+            elif status == "-":
+                bad_bytes += size
+        except (ValueError, IndexError):
+            continue
+
+    if not status_line_seen:
+        return None
+
+    return {
+        "total_bytes": total_bytes,
+        "rescued_bytes": rescued_bytes,
+        "bad_bytes": bad_bytes,
+        "phase": phase,
+    }
+
+
+def _update_mapfile_progress(run_id: int, map_path: Path, session_factory) -> None:
+    """Write ddrescue mapfile progress columns to rescue_runs."""
+    info = _parse_mapfile(map_path)
+    if info is None:
+        return
+    session = session_factory()
+    try:
+        run = session.get(RescueRun, run_id)
+        if run:
+            run.mapfile_total_bytes = info["total_bytes"]
+            run.mapfile_rescued_bytes = info["rescued_bytes"]
+            run.mapfile_bad_bytes = info["bad_bytes"]
+            run.mapfile_phase = info["phase"]
+            run.mapfile_updated_at = naive_utcnow()
+            session.commit()
+    except Exception:
+        logger.warning("Failed to update mapfile progress for rescue run %s", run_id, exc_info=True)
+    finally:
+        session.close()
+
+
 def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
     """Update the DB log tail from the current raw log file."""
     if not log_path.exists():
@@ -255,11 +334,13 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
 
 
 def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
-                       cancelled: threading.Event, cwd=None, output_bytes_path=None):
+                       cancelled: threading.Event, cwd=None, output_bytes_path=None,
+                       map_path=None):
     """
     Run cmd, stream output to log_file, update DB tail every ~2s.
     If output_bytes_path is set, also update rescue_runs.output_bytes with the
     current file size every poll cycle (no tool-output parsing needed).
+    If map_path is set, also parse the ddrescue mapfile and write progress columns.
     Returns (returncode, was_cancelled).
     """
     import subprocess
@@ -288,6 +369,8 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
                         _refresh_db_log(run_id, Path(log_file.name), session_factory)
                         if output_bytes_path is not None:
                             _update_output_bytes(run_id, output_bytes_path, session_factory)
+                        if map_path is not None:
+                            _update_mapfile_progress(run_id, map_path, session_factory)
                         last_db_update = time.time()
         # Drain remaining output.
         remaining = proc.stdout.read()
@@ -300,6 +383,8 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
         _refresh_db_log(run_id, Path(log_file.name), session_factory)
         if output_bytes_path is not None:
             _update_output_bytes(run_id, output_bytes_path, session_factory)
+        if map_path is not None:
+            _update_mapfile_progress(run_id, map_path, session_factory)
 
     was_cancelled = cancelled.is_set()
     return proc.returncode if not was_cancelled else -1, was_cancelled
@@ -477,13 +562,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                 if action == "clear_files":
                     ok = _action_clear_files(
                         run_id, work_folder, log_path, log_file, session_factory
-                    )
-                    final_status = "done" if ok else "failed"
-
-                elif action == "makemkv_direct":
-                    ok, iso_path_result, fp_mismatch = _action_makemkv(
-                        run_id, "disc", device_path, iso_path, work_folder,
-                        disc, log_file, session_factory, cancelled, cfg,
                     )
                     final_status = "done" if ok else "failed"
 
@@ -723,17 +801,45 @@ def _action_ddrescue(
     session_factory,
     cancelled: threading.Event,
 ) -> bool:
-    """Two-pass ddrescue (fast + scrape).  Mapfile is always preserved.
+    """CSS unlock + two-pass ddrescue (fast + scrape).  Mapfile always preserved.
+
+    CSS unlock: makemkvcon -r info disc:N authenticates the drive so ddrescue
+    can read CSS-scrambled sectors without getting "Invalid field in CDB" errors.
 
     -b 2048 is required for optical media: without it direct I/O raises
     "Unaligned read error" because the kernel defaults to 512-byte sectors.
+    --mapfile-interval=10 keeps the mapfile fresh for the progress panel.
     A non-zero exit code from either pass is treated as a hard failure;
     ddrescuelog -t summary is logged after each pass for visibility.
     """
-    _write_log_line(log_file, f"=== ddrescue pass 1 (fast) {device_path} -> {img_path} ===")
-    cmd1 = ["ddrescue", "-b", "2048", "-n", str(device_path), str(img_path), str(map_path)]
+    # CSS unlock via MakeMKV drive info scan.
+    disc_idx = None
+    try:
+        disc_idx = find_disc_index(device_path)
+    except Exception as exc:
+        _write_log_line(log_file, f"Warning: could not get MakeMKV disc index for CSS unlock: {exc}")
+
+    if disc_idx is not None:
+        css_cmd = ["makemkvcon", "-r", "info", f"disc:{disc_idx}"]
+        _write_log_line(log_file, f"=== CSS unlock: {' '.join(css_cmd)} ===")
+        css_rc, was_cancelled = _stream_subprocess(
+            run_id, css_cmd, log_file, session_factory, cancelled,
+        )
+        if was_cancelled:
+            return False
+        if css_rc != 0:
+            _write_log_line(log_file, f"Warning: CSS unlock exited with rc={css_rc} (continuing)")
+    else:
+        _write_log_line(log_file, "Warning: CSS unlock skipped (drive index not found)")
+
+    _write_log_line(log_file, f"\n=== ddrescue pass 1 (fast) {device_path} -> {img_path} ===")
+    cmd1 = [
+        "ddrescue", "-b", "2048", "-n", "--mapfile-interval=10",
+        str(device_path), str(img_path), str(map_path),
+    ]
     rc1, was_cancelled = _stream_subprocess(
-        run_id, cmd1, log_file, session_factory, cancelled, output_bytes_path=img_path,
+        run_id, cmd1, log_file, session_factory, cancelled,
+        output_bytes_path=img_path, map_path=map_path,
     )
     if was_cancelled:
         return False
@@ -743,9 +849,13 @@ def _action_ddrescue(
         return False
 
     _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r3) {device_path} -> {img_path} ===")
-    cmd2 = ["ddrescue", "-b", "2048", "-d", "-r3", str(device_path), str(img_path), str(map_path)]
+    cmd2 = [
+        "ddrescue", "-b", "2048", "-d", "-r3", "--mapfile-interval=10",
+        str(device_path), str(img_path), str(map_path),
+    ]
     rc2, was_cancelled2 = _stream_subprocess(
-        run_id, cmd2, log_file, session_factory, cancelled, output_bytes_path=img_path,
+        run_id, cmd2, log_file, session_factory, cancelled,
+        output_bytes_path=img_path, map_path=map_path,
     )
     if was_cancelled2:
         return False
