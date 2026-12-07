@@ -14,7 +14,7 @@ from sqlalchemy import case, func, select, update
 
 from common.catalog_dups import load_dup_roles
 from common.config import get_db_url
-from common.models import Catalog, Disc, DiscStatus, DiscType, SyncState, naive_utcnow
+from common.models import Catalog, Disc, DiscStatus, DiscType, JobStatus, RipJob, SyncState, naive_utcnow
 from mymovies_sync.sync import run_sync
 
 logger = logging.getLogger(__name__)
@@ -231,6 +231,8 @@ def dvd_catalogue():
             return q.where(Disc.rip_quality == "clean")
         if quality == "dirty":
             return q.where(Disc.rip_quality == "dirty")
+        if quality == "rescued":
+            return q.where(Disc.rip_quality == "rescued")
         if quality == "failed":
             return q.where(Disc.status == DiscStatus.error)
         if quality == "legacy":
@@ -244,6 +246,20 @@ def dvd_catalogue():
             Disc.temp_name.ilike(f"%{search}%") | Disc.disc_fingerprint.ilike(f"%{search}%")
         )
 
+    # Pre-fetch most-recent completed rip job unreadable_bytes per disc (for Dirty pill).
+    _rj_rn = func.row_number().over(
+        partition_by=RipJob.disc_id,
+        order_by=RipJob.created_at.desc(),
+    ).label("rn")
+    _rj_sub = select(RipJob.disc_id, RipJob.unreadable_bytes, _rj_rn).where(
+        RipJob.status.in_([JobStatus.done, JobStatus.error]),
+        RipJob.disc_id.isnot(None),
+    ).subquery()
+    _disc_unreadable: dict = dict(session.execute(
+        select(_rj_sub.c.disc_id, _rj_sub.c.unreadable_bytes)
+        .where(_rj_sub.c.rn == 1)
+    ).all())
+
     def _disc_fields(disc):
         return {
             "disc_id": disc.id,
@@ -256,6 +272,7 @@ def dvd_catalogue():
             "disc_rip_method": disc.rip_method,
             "disc_rip_reason": disc.rip_reason,
             "disc_imported": bool(disc.imported),
+            "disc_unreadable_bytes": _disc_unreadable.get(disc.id),
         }
 
     def _catalog_fields(catalog):
@@ -320,6 +337,7 @@ def dvd_catalogue():
                 "disc_volume_label": None, "disc_ripped_at": None,
                 "disc_rip_quality": None, "disc_status": None,
                 "disc_rip_method": None, "disc_rip_reason": None, "disc_imported": False,
+                "disc_unreadable_bytes": None,
             })
 
     # ── unmatched_rip rows: DVD discs with no catalog entry ───────────────────

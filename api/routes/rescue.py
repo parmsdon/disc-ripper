@@ -191,9 +191,21 @@ def rescue_status():
     enabled = eligible or run_active
 
     disc_data = None
+    existing_rip_unreadable_bytes = None
+    existing_rip_method = None
     if disc:
         # Latest completed rip job for quality comparison.
         last_rip = _last_completed_rip_job(session, disc.id)
+        existing_rip_unreadable_bytes = last_rip.unreadable_bytes if last_rip else None
+        if last_rip:
+            if last_rip.dvdbackup_outcome not in (None, "not_run"):
+                existing_rip_method = "dvdbackup"
+            elif last_rip.makemkv_outcome not in (None, "not_run"):
+                existing_rip_method = "makemkv"
+            else:
+                existing_rip_method = disc.rip_method  # fall back to disc-level method
+        else:
+            existing_rip_method = None
         disc_data = {
             "id": disc.id,
             "temp_name": disc.temp_name,
@@ -201,10 +213,8 @@ def rescue_status():
             "rip_quality": disc.rip_quality,
             "error_message": disc.error_message,
             "status": disc.status.value,
-            "unreadable_bytes": last_rip.unreadable_bytes if last_rip else None,
-            "rip_method": last_rip.dvdbackup_outcome if last_rip and last_rip.dvdbackup_outcome not in (None, "not_run") else (
-                "makemkv" if last_rip and last_rip.makemkv_outcome not in (None, "not_run") else None
-            ),
+            "unreadable_bytes": existing_rip_unreadable_bytes,
+            "rip_method": existing_rip_method,
         }
 
     # Drive history: per-drive most-recent ddrescue run with unreadable_bytes.
@@ -245,10 +255,12 @@ def rescue_status():
         "current_run": current_run,
         "img_exists": img_exists,
         "rescue_dir": rescue_dir,
-        "free_gb": free_gb,
+        "rescue_dir_free_gb": free_gb,
         "active_rescue_count": _active_rescue_count(session, env),
         "drive_history": drive_history,
         "untried_drives": untried_drives,
+        "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
+        "existing_rip_method": existing_rip_method,
     })
 
 

@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 59 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 62 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -65,6 +65,9 @@ Scenarios:
  57.  rescue_ddrescue_mapfile_columns_written      – mapfile_* columns written to DB during/after ddrescue run
  58.  rescue_make_iso_replaces_disc               – make_iso_and_replace updates disc, copies ISO, queues encodes
  59.  rescue_make_iso_fp_mismatch_aborts          – fingerprint mismatch → no replace, ISO removed
+ 60.  rescue_status_has_existing_rip_fields       – /api/rescue/status includes existing_rip_unreadable_bytes and existing_rip_method
+ 61.  dvd_catalogue_includes_disc_unreadable_bytes – /api/catalog/dvd-catalogue returns disc_unreadable_bytes per disc
+ 62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued filters to rescued-quality discs only
 """
 import os
 import shutil
@@ -2642,4 +2645,148 @@ def test_rescue_make_iso_fp_mismatch_aborts(db):
     )
     assert disc_after.rip_method != "ddrescue", (
         "rip_method must NOT be updated when fingerprint mismatches"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 60: /api/rescue/status returns existing_rip_unreadable_bytes and
+#              existing_rip_method top-level fields (Step 6)
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_has_existing_rip_fields(flask_client):
+    """The rescue status response must include existing_rip_unreadable_bytes and
+    existing_rip_method at the top level, populated from the most recent
+    completed rip job for the disc in the drive.
+    """
+    from common.models import JobStatus, RipJob
+
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+    from api.app import create_app as _create_flask_app
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["drives"] = []
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Seed rescue_dir so check 0 passes.
+    s = session.get(Setting, "ripper_rescue_dir")
+    if s:
+        s.value = "/projects/dvd_rescue_work/dev"
+    else:
+        session.add(Setting(key="ripper_rescue_dir", value="/projects/dvd_rescue_work/dev"))
+
+    drv = Drive(device_path="/dev/sr_test60", label="Drive 1", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-60-status")
+    disc.status = DiscStatus.ripped
+    disc.rip_quality = "dirty"
+
+    disc.rip_method = "dvdbackup"
+    rip_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drv.id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=2_244_608,
+        created_at=naive_utcnow(),
+    )
+    session.add(rip_job)
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert "existing_rip_unreadable_bytes" in data, (
+        "Response must include existing_rip_unreadable_bytes"
+    )
+    assert data["existing_rip_unreadable_bytes"] == 2_244_608, (
+        f"existing_rip_unreadable_bytes must be 2244608; got {data['existing_rip_unreadable_bytes']!r}"
+    )
+    assert data.get("existing_rip_method") == "dvdbackup", (
+        f"existing_rip_method must be 'dvdbackup'; got {data.get('existing_rip_method')!r}"
+    )
+    assert "rescue_dir_free_gb" in data, "Response must include rescue_dir_free_gb"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 61: dvd_catalogue returns disc_unreadable_bytes per disc
+# ---------------------------------------------------------------------------
+
+def test_dvd_catalogue_includes_disc_unreadable_bytes(flask_client):
+    """Each disc row in /api/catalog/dvd-catalogue must include
+    disc_unreadable_bytes from the most recent completed rip job.
+    """
+    from common.models import JobStatus, RipJob
+
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+    app = client.application
+
+    disc = make_disc(session, drive_id, fingerprint="fp-cat61")
+    disc.status = DiscStatus.ripped
+    disc.rip_quality = "dirty"
+    # Give the disc a catalog entry for it to appear as a "matched" row.
+    from common.models import Catalog
+    cat = Catalog(title="Test Film 61", year=2024, collection_number=9961)
+    session.add(cat)
+    session.flush()
+    disc.catalog_id = cat.id
+
+    rip_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=1_048_576,
+        created_at=naive_utcnow(),
+    )
+    session.add(rip_job)
+    session.commit()
+
+    resp = client.get("/api/catalog/dvd-catalogue")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    disc_rows = [r for r in rows if r.get("disc_id") == disc.id]
+    assert disc_rows, f"Expected disc {disc.id} in catalogue response; got {[r.get('disc_id') for r in rows]}"
+    row = disc_rows[0]
+    assert "disc_unreadable_bytes" in row, "Row must include disc_unreadable_bytes"
+    assert row["disc_unreadable_bytes"] == 1_048_576, (
+        f"disc_unreadable_bytes must be 1048576; got {row['disc_unreadable_bytes']!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 62: ?quality=rescued filters to rescued-quality discs
+# ---------------------------------------------------------------------------
+
+def test_dvd_catalogue_rescued_quality_filter(flask_client):
+    """?quality=rescued must return only discs with rip_quality='rescued'."""
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    # Disc with rescued quality.
+    disc_rescued = make_disc(session, drive_id, fingerprint="fp-cat62r")
+    disc_rescued.status = DiscStatus.ripped
+    disc_rescued.rip_quality = "rescued"
+
+    # Disc with clean quality (should not appear).
+    disc_clean = make_disc(session, drive_id, fingerprint="fp-cat62c")
+    disc_clean.status = DiscStatus.ripped
+    disc_clean.rip_quality = "clean"
+    session.commit()
+
+    resp = client.get("/api/catalog/dvd-catalogue?quality=rescued")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    ids = {r["disc_id"] for r in rows if r.get("disc_id")}
+    assert disc_rescued.id in ids, (
+        f"Rescued disc {disc_rescued.id} must appear in ?quality=rescued; got ids: {ids}"
+    )
+    assert disc_clean.id not in ids, (
+        f"Clean disc {disc_clean.id} must NOT appear in ?quality=rescued; got ids: {ids}"
     )
