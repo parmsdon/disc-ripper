@@ -207,6 +207,26 @@ def _process_cr(text: str) -> str:
     return '\n'.join(result)
 
 
+def _update_output_bytes(run_id: int, path: Path, session_factory) -> None:
+    """Write current file size of path to rescue_runs.output_bytes."""
+    try:
+        size = path.stat().st_size if path.exists() else None
+    except OSError:
+        return
+    if size is None:
+        return
+    session = session_factory()
+    try:
+        run = session.get(RescueRun, run_id)
+        if run:
+            run.output_bytes = size
+            session.commit()
+    except Exception:
+        logger.warning("Failed to update output_bytes for rescue run %s", run_id, exc_info=True)
+    finally:
+        session.close()
+
+
 def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
     """Update the DB log tail from the current raw log file."""
     if not log_path.exists():
@@ -234,9 +254,11 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
 
 
 def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
-                       cancelled: threading.Event, cwd=None):
+                       cancelled: threading.Event, cwd=None, output_bytes_path=None):
     """
     Run cmd, stream output to log_file, update DB tail every ~2s.
+    If output_bytes_path is set, also update rescue_runs.output_bytes with the
+    current file size every poll cycle (no tool-output parsing needed).
     Returns (returncode, was_cancelled).
     """
     import subprocess
@@ -263,6 +285,8 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
                     log_file.flush()
                     if time.time() - last_db_update > 2.0:
                         _refresh_db_log(run_id, Path(log_file.name), session_factory)
+                        if output_bytes_path is not None:
+                            _update_output_bytes(run_id, output_bytes_path, session_factory)
                         last_db_update = time.time()
         # Drain remaining output.
         remaining = proc.stdout.read()
@@ -273,6 +297,8 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
     finally:
         _update_active_proc(run_id, None)
         _refresh_db_log(run_id, Path(log_file.name), session_factory)
+        if output_bytes_path is not None:
+            _update_output_bytes(run_id, output_bytes_path, session_factory)
 
     was_cancelled = cancelled.is_set()
     return proc.returncode if not was_cancelled else -1, was_cancelled
@@ -479,24 +505,22 @@ def _action_makemkv(
     cfg: dict,
 ) -> tuple[bool, Path | None, bool]:
     """
-    Run makemkvcon backup (from device or image) then mkisofs.
+    Run makemkvcon backup (from device or image file).
+    MakeMKV v2.0 writes the ISO directly to the given path; no mkisofs step.
     Returns (success, final_iso_path, fingerprint_mismatch).
     """
-    tmp_dir = work_folder / f"makemkv_tmp_{run_id}"
-    # Remove any leftover temp dirs from earlier runs before starting so
-    # MakeMKV never sees an existing backup folder and refuses with
-    # "already contains a backup".
-    for stale in work_folder.glob("makemkv_tmp_*"):
-        if stale.is_dir():
+    tmp_iso = work_folder / f"makemkv_tmp_{run_id}.iso"
+
+    # Remove stale temp ISOs from prior runs so MakeMKV never sees an existing file.
+    for stale in work_folder.glob("makemkv_tmp_*.iso"):
+        if stale != tmp_iso:
             try:
-                shutil.rmtree(str(stale))
-                _write_log_line(log_file, f"Removed stale temp dir: {stale.name}")
+                stale.unlink()
+                _write_log_line(log_file, f"Removed stale temp file: {stale.name}")
             except Exception as exc:
-                _write_log_line(log_file, f"Warning: could not remove stale temp dir {stale.name}: {exc}")
-    # Do NOT pre-create tmp_dir — MakeMKV must create it itself.
+                _write_log_line(log_file, f"Warning: could not remove {stale.name}: {exc}")
 
     if source_type == "disc":
-        # Find the disc index for makemkvcon (drive N in its numbering).
         try:
             from ripper_service.makemkv_worker import find_disc_index
             disc_index = find_disc_index(source)
@@ -515,17 +539,16 @@ def _action_makemkv(
     else:
         mkv_source = f"iso:{source}"
 
-    _write_log_line(log_file, f"=== makemkvcon backup {mkv_source} -> {tmp_dir} ===")
-    mkv_cmd = [
-        "makemkvcon",
-        "backup", "--decrypt",
-        mkv_source, str(tmp_dir),
-    ]
-    rc, was_cancelled = _stream_subprocess(run_id, mkv_cmd, log_file, session_factory, cancelled)
+    _write_log_line(log_file, f"=== makemkvcon backup {mkv_source} -> {tmp_iso} ===")
+    mkv_cmd = ["makemkvcon", "backup", "--decrypt", mkv_source, str(tmp_iso)]
+    rc, was_cancelled = _stream_subprocess(
+        run_id, mkv_cmd, log_file, session_factory, cancelled,
+        output_bytes_path=tmp_iso,
+    )
     if was_cancelled:
         return False, None, False
 
-    # makemkvcon always exits 0; detect failure by text.
+    # makemkvcon always exits 0; detect failure by scanning the log tail.
     with open(log_file.name, "rb") as f:
         f.seek(0, 2)
         size = f.tell()
@@ -536,33 +559,18 @@ def _action_makemkv(
         _write_log_line(log_file, f"MakeMKV failed (Backup failed detected={backup_failed}, rc={rc})")
         return False, None, False
 
-    # Find the output directory created by makemkvcon.
-    output_dirs = [d for d in tmp_dir.iterdir() if d.is_dir()]
-    if not output_dirs:
-        _write_log_line(log_file, "ERROR: makemkvcon produced no output directory")
-        return False, None, False
-    video_ts_parent = output_dirs[0]
-
-    disc_label = disc.volume_label or f"disc_{disc.id}"
-    _write_log_line(log_file, f"=== mkisofs -dvd-video -o {iso_path} {video_ts_parent} ===")
-    mkiso_cmd = [
-        "mkisofs", "-dvd-video",
-        "-o", str(iso_path),
-        str(video_ts_parent),
-    ]
-    rc2, was_cancelled2 = _stream_subprocess(run_id, mkiso_cmd, log_file, session_factory, cancelled)
-    if was_cancelled2:
-        return False, None, False
-    if rc2 != 0:
-        _write_log_line(log_file, f"mkisofs failed (rc={rc2})")
+    if not tmp_iso.exists() or tmp_iso.stat().st_size == 0:
+        _write_log_line(log_file, "ERROR: MakeMKV produced no output file")
         return False, None, False
 
-    # Clean up tmp_dir on success.
-    try:
-        shutil.rmtree(str(tmp_dir))
-        _write_log_line(log_file, f"Removed tmp dir: {tmp_dir}")
-    except Exception as exc:
-        _write_log_line(log_file, f"Warning: could not remove tmp dir: {exc}")
+    # Move tmp ISO to the final named path.
+    if iso_path.is_dir():
+        shutil.rmtree(str(iso_path))
+    elif iso_path.exists():
+        iso_path.unlink()
+    tmp_iso.rename(iso_path)
+    _write_log_line(log_file, f"Renamed to: {iso_path.name}")
+    _update_output_bytes(run_id, iso_path, session_factory)
 
     # Fingerprint verification.
     fp_mismatch = False
@@ -643,13 +651,17 @@ def _action_ddrescue(
     """Two-pass ddrescue (fast + scrape).  Mapfile is always preserved."""
     _write_log_line(log_file, f"=== ddrescue pass 1 (fast) {device_path} -> {img_path} ===")
     cmd1 = ["ddrescue", "-n", str(device_path), str(img_path), str(map_path)]
-    rc1, was_cancelled = _stream_subprocess(run_id, cmd1, log_file, session_factory, cancelled)
+    rc1, was_cancelled = _stream_subprocess(
+        run_id, cmd1, log_file, session_factory, cancelled, output_bytes_path=img_path,
+    )
     if was_cancelled:
         return False
 
     _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r3) {device_path} -> {img_path} ===")
     cmd2 = ["ddrescue", "-d", "-r3", str(device_path), str(img_path), str(map_path)]
-    rc2, was_cancelled2 = _stream_subprocess(run_id, cmd2, log_file, session_factory, cancelled)
+    rc2, was_cancelled2 = _stream_subprocess(
+        run_id, cmd2, log_file, session_factory, cancelled, output_bytes_path=img_path,
+    )
     if was_cancelled2:
         return False
 

@@ -23,6 +23,13 @@ function runPillClass(run) {
   return "";
 }
 
+function formatBytes(bytes) {
+  if (bytes == null) return null;
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`;
+  return `${(bytes / 1e3).toFixed(0)} KB`;
+}
+
 function processCarriageReturns(text) {
   return text
     .split("\n")
@@ -276,6 +283,11 @@ export default function Rescue() {
               {run.status}
             </span>
           </span>
+          {run.output_bytes != null && (
+            <span className="catalogue-dim" style={{ fontSize: 13 }}>
+              {formatBytes(run.output_bytes)}
+            </span>
+          )}
           {runActive && (
             <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">
               Cancel

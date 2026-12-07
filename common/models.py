@@ -425,6 +425,9 @@ class RescueRun(Base):
     iso_path = Column(String, nullable=True)
     # True when mkisofs fingerprint doesn't match disc_fingerprint.
     fingerprint_mismatch = Column(Boolean, default=False, nullable=False)
+    # Current size of the primary output file in bytes (updated every ~2 s while running).
+    # Action 1/3: growing .iso; Action 2: ddrescue .img.
+    output_bytes = Column(BigInteger, nullable=True)
     env = Column(String, nullable=False, default="dev")
     created_at = Column(DateTime, default=naive_utcnow, nullable=False)
 

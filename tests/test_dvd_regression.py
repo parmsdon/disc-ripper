@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 45 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 48 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -48,6 +48,9 @@ Scenarios:
  40.  rescue_log_api_db_only_file_missing    – log endpoint serves DB-only when log file absent
  41.  rescue_log_api_db_only_no_rescue_dir  – log endpoint serves DB-only when rescue_dir not in cfg
  42.  rescue_worker_updates_rescue_settings – _update_rescue_settings writes ripper state to Settings
+ 46.  rescue_makemkv_renames_to_final_iso    – MakeMKV v2: tmp ISO renamed to final, no mkisofs
+ 47.  rescue_makemkv_output_bytes_updated    – output_bytes set during/after makemkv run
+ 48.  rescue_ddrescue_output_bytes_updated   – output_bytes set during ddrescue
  43.  rescue_clear_files_enqueues_run       – API endpoint creates RescueRun(action=clear_files)
  44.  rescue_clear_files_refused_while_active – 409 when another run is pending/running
  45.  rescue_action_clear_files_removes_folder – _action_clear_files deletes folder and logs content
@@ -1464,11 +1467,10 @@ def test_rescue_prelaunch_failure_recorded_in_log(db):
 
 def test_rescue_makemkv_per_run_tmpdir(db):
     """_action_makemkv must:
-    - Name the temp dir makemkv_tmp_<run_id> so each run gets a unique path.
-    - Remove any stale makemkv_tmp_* dirs from earlier runs before starting.
-    - NOT pre-create the temp dir (MakeMKV creates it; pre-creating causes
-      "already contains a backup" errors on reruns).
-    - Call makemkvcon without -r (human-readable output, not robot mode).
+    - Name the temp ISO makemkv_tmp_<run_id>.iso so each run gets a unique path.
+    - Remove any stale makemkv_tmp_*.iso files from earlier runs before starting.
+    - Call makemkvcon without -r or --progress=-same (human-readable output).
+    - MakeMKV v2.0 writes an ISO file directly; no mkisofs step.
     """
     from unittest.mock import patch
     from ripper_service.rescue_worker import _action_makemkv
@@ -1480,11 +1482,11 @@ def test_rescue_makemkv_per_run_tmpdir(db):
         iso_path = work_folder / "test.iso"
         log_path = work_folder / "run_42.log"
 
-        # Two stale temp dirs from earlier runs.
-        stale1 = work_folder / "makemkv_tmp_1"
-        stale2 = work_folder / "makemkv_tmp_999"
-        stale1.mkdir()
-        stale2.mkdir()
+        # Two stale temp ISOs from earlier runs.
+        stale1 = work_folder / "makemkv_tmp_1.iso"
+        stale2 = work_folder / "makemkv_tmp_999.iso"
+        stale1.write_bytes(b"stale")
+        stale2.write_bytes(b"stale")
 
         disc = make_disc(session, drive_id, fingerprint="fp-tmpdir-39")
         cancelled = threading.Event()
@@ -1492,7 +1494,7 @@ def test_rescue_makemkv_per_run_tmpdir(db):
 
         captured_cmd = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
             captured_cmd[:] = list(cmd)
             # Simulate MakeMKV failure — detection reads from log file.
             lf.write(b"Backup failed\n")
@@ -1507,13 +1509,8 @@ def test_rescue_makemkv_per_run_tmpdir(db):
                     iso_path, work_folder, disc, log_file, factory, cancelled, cfg,
                 )
 
-        assert not stale1.exists(), "stale makemkv_tmp_1 dir should have been removed"
-        assert not stale2.exists(), "stale makemkv_tmp_999 dir should have been removed"
-
-        new_tmp = work_folder / f"makemkv_tmp_{run_id}"
-        assert not new_tmp.exists(), (
-            f"{new_tmp.name} must NOT be pre-created by the app — MakeMKV creates it"
-        )
+        assert not stale1.exists(), "stale makemkv_tmp_1.iso should have been removed"
+        assert not stale2.exists(), "stale makemkv_tmp_999.iso should have been removed"
 
         assert captured_cmd, "_stream_subprocess was never called"
         assert "-r" not in captured_cmd, (
@@ -1523,8 +1520,8 @@ def test_rescue_makemkv_per_run_tmpdir(db):
             f"makemkvcon must not use --progress=-same in rescue runs; cmd: {captured_cmd}"
         )
         target = captured_cmd[-1]
-        assert f"makemkv_tmp_{run_id}" in target, (
-            f"makemkvcon target must include run_id {run_id}; got: {target!r}"
+        assert f"makemkv_tmp_{run_id}.iso" in target, (
+            f"makemkvcon target must be makemkv_tmp_{run_id}.iso; got: {target!r}"
         )
 
 
@@ -1802,3 +1799,181 @@ def test_rescue_action_clear_files_removes_folder(db):
         assert "some_file.iso" in log_text, f"ISO file must appear in log; got: {log_text!r}"
         assert "some_file.img" in log_text, f"IMG file must appear in log; got: {log_text!r}"
         assert "makemkv_tmp_123" in log_text, f"Sub-dir must appear in log; got: {log_text!r}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 46: MakeMKV v2.0 — tmp ISO renamed to final, no mkisofs
+# ---------------------------------------------------------------------------
+
+def test_rescue_makemkv_renames_to_final_iso(db):
+    """_action_makemkv must rename makemkv_tmp_<run_id>.iso to iso_path on
+    success, with no mkisofs invocation (MakeMKV v2.0 writes ISO directly).
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_makemkv
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        iso_path = work_folder / "Movie Title (fp-mkv46).iso"
+        log_path = work_folder / "run_46.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-mkv46")
+
+        run = RescueRun(
+            disc_id=disc.id, action="makemkv_direct", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        commands_called = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+            commands_called.append(cmd[0])
+            if output_bytes_path is not None:
+                # Simulate MakeMKV creating the output ISO file.
+                output_bytes_path.write_bytes(b"fake iso content x" * 100)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.compute_dvd_id",
+                return_value="fp-mkv46",
+            ):
+                ok, iso_result, fp_mismatch = _action_makemkv(
+                    run.id, "iso", str(work_folder / "dummy.img"),
+                    iso_path, work_folder, disc, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+        assert ok is True, "action must succeed when MakeMKV produces the ISO"
+        assert iso_result == iso_path
+        assert iso_path.exists(), "Final ISO must exist after rename"
+        tmp_iso = work_folder / f"makemkv_tmp_{run.id}.iso"
+        assert not tmp_iso.exists(), "Temp ISO must be gone after rename"
+        assert not fp_mismatch
+
+        # Only one subprocess call — no mkisofs.
+        assert commands_called == ["makemkvcon"], (
+            f"Expected only makemkvcon (no mkisofs); got: {commands_called}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 47: output_bytes updated during/after MakeMKV run
+# ---------------------------------------------------------------------------
+
+def test_rescue_makemkv_output_bytes_updated(db):
+    """rescue_runs.output_bytes must reflect the size of the final ISO after
+    _action_makemkv completes successfully.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_makemkv
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        iso_path = work_folder / "Movie Title (fp-mkv47).iso"
+        log_path = work_folder / "run_47.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-mkv47")
+        run = RescueRun(
+            disc_id=disc.id, action="makemkv_direct", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        FAKE_SIZE = 1_234_567_890
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"x" * 1024)  # small file for the test
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.compute_dvd_id",
+                return_value="fp-mkv47",
+            ):
+                ok, _, _ = _action_makemkv(
+                    run.id, "iso", str(work_folder / "dummy.img"),
+                    iso_path, work_folder, disc, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+        assert ok is True
+        session.expire(run)
+        run_fresh = session.get(RescueRun, run.id)
+        assert run_fresh.output_bytes is not None, (
+            "output_bytes must be set after a successful MakeMKV run"
+        )
+        assert run_fresh.output_bytes == iso_path.stat().st_size, (
+            f"output_bytes must equal the final ISO size; "
+            f"got {run_fresh.output_bytes} vs {iso_path.stat().st_size}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 48: output_bytes updated during ddrescue run
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_output_bytes_updated(db):
+    """_action_ddrescue must pass img_path as output_bytes_path to
+    _stream_subprocess so that rescue_runs.output_bytes tracks the growing image.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_48.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-ddr48")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        observed_output_paths = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None):
+            observed_output_paths.append(output_bytes_path)
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"y" * 512)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+        assert ok is True
+        # Both passes must pass img_path as output_bytes_path.
+        assert len(observed_output_paths) == 2, (
+            f"Expected 2 _stream_subprocess calls; got {len(observed_output_paths)}"
+        )
+        for i, p in enumerate(observed_output_paths):
+            assert p == img_path, (
+                f"Pass {i+1} output_bytes_path must be img_path; got {p!r}"
+            )

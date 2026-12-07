@@ -104,19 +104,17 @@ needing a raw image.
 
 Steps (run sequentially with no timeout):
 
-1. Run `makemkvcon -r --progress=-same backup --decrypt disc:N <tmp_dir>/` where `N` is
-   determined by scanning which MakeMKV device index corresponds to
-   `drives[0].device_path` (reuse `find_disc_index` from `makemkv_worker.py`).  The
-   `<tmp_dir>` is a temporary directory inside the per-disc rescue work folder.
+1. Run `makemkvcon backup --decrypt disc:N <tmp_iso>` where `N` is determined by
+   scanning which MakeMKV device index corresponds to `drives[0].device_path`
+   (reuse `find_disc_index` from `makemkv_worker.py`).  `<tmp_iso>` is a temporary
+   file `makemkv_tmp_<run_id>.iso` inside the per-disc rescue work folder.
+   MakeMKV v2.0 writes the ISO directly to this path.
 
-2. If `makemkvcon` exits 0, run `mkisofs -dvd-video -o <iso_path> <tmp_dir>/` to
-   produce the final ISO (reuse the same invocation as `run_mkisofs` in
-   `rip_worker.py`).  `<iso_path>` is the final named ISO (see §2.6).
+2. On success, rename `<tmp_iso>` to the final ISO name (see §2.6).  No mkisofs step.
 
-3. Remove `<tmp_dir>` on success.
+Any stale `makemkv_tmp_*.iso` files from prior runs are removed before starting.
 
-The resulting file is a standard `.iso` image, not the raw decrypted-backup folder
-that the normal MakeMKV rip pipeline stores.
+The resulting file is a standard `.iso` image.
 
 #### Action 2 — ddrescue raw image
 
@@ -152,12 +150,11 @@ The button is greyed with "Run ddrescue first" if `<disc>.img` does not exist.
 
 Steps (run sequentially with no timeout):
 
-1. Run `makemkvcon -r --progress=-same backup --decrypt iso:<disc>.img <tmp_dir>/`.
+1. Run `makemkvcon backup --decrypt iso:<disc>.img <tmp_iso>` where `<tmp_iso>` is
+   `makemkv_tmp_<run_id>.iso` inside the per-disc rescue work folder.
+   MakeMKV v2.0 writes the ISO directly to this path.
 
-2. If `makemkvcon` exits 0, run `mkisofs -dvd-video -o <iso_path> <tmp_dir>/` (same
-   as Action 1 step 2).
-
-3. Remove `<tmp_dir>` on success.
+2. On success, rename `<tmp_iso>` to the final ISO name (see §2.6).  No mkisofs step.
 
 The raw `.img` file and `.map` file are **not removed** after Action 3 succeeds.
 
@@ -178,15 +175,21 @@ A **Cancel** button is always visible while an action is running.  Clicking it s
 `_terminate_process` in `job_rollback.py`.  The mapfile is preserved on cancel so the
 ddrescue run can be resumed later.
 
+Next to the Cancel button, the **current size of the primary output file** is shown
+(e.g. "3.42 GB"), updated each status poll.  For Actions 1 and 3, the growing `.iso`
+file is used; for Action 2, the ddrescue `.img` file.  The size is read from
+`rescue_runs.output_bytes` (updated by the ripper every ~2 s via file `stat()` — no
+tool-output parsing).  The final size remains visible after the run completes.
+
 #### Log architecture
 
 - **On disk:** full raw stdout+stderr written to `<rescue_dir>/<disc_id>-<safe_fp>/run_<run_id>.log`.  This file is the authoritative record and is never truncated.
 - **In DB:** `rescue_runs.log` holds the last 50 KB of *CR-processed* output (carriage returns collapsed — `\r` overwrites are resolved to their final value, so the pane never floods with thousands of intermediate progress lines).  Updated every ~2 seconds while a tool runs.
 - **UI fetch:** the UI polls `GET /api/rescue/log?run_id=N&offset=M`, which reads from the raw log file and returns new bytes since offset `M`.  The UI processes `\r` characters in JavaScript before display.  This is incremental: only the delta is transferred on each poll, not the whole log.
 
-#### Fingerprint verification after mkisofs
+#### Fingerprint verification
 
-After Actions 1 and 3 produce a finished ISO, `compute_dvd_id` is run against it.
+After Actions 1 and 3 produce a finished ISO (after the rename to the final name), `compute_dvd_id` is run against it.
 If the computed fingerprint does not match `disc.disc_fingerprint`, a prominent
 warning is shown in the tab:
 

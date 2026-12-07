@@ -160,6 +160,7 @@ def rescue_status():
                 "completed_at": run.completed_at.isoformat() if run.completed_at else None,
                 "iso_path": run.iso_path,
                 "fingerprint_mismatch": run.fingerprint_mismatch,
+                "output_bytes": run.output_bytes,
                 "log": run.log or "",
                 "cancel_requested": run.cancel_requested,
             }
