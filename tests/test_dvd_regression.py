@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 57 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 59 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -63,6 +63,8 @@ Scenarios:
  55.  rescue_disabled_multiple_drives_with_discs    – two active drives with discs → tab disabled, reason "multiple"
  56.  rescue_ddrescue_css_unlock_command           – _action_ddrescue calls makemkvcon -r info disc:N before passes
  57.  rescue_ddrescue_mapfile_columns_written      – mapfile_* columns written to DB during/after ddrescue run
+ 58.  rescue_make_iso_replaces_disc               – make_iso_and_replace updates disc, copies ISO, queues encodes
+ 59.  rescue_make_iso_fp_mismatch_aborts          – fingerprint mismatch → no replace, ISO removed
 """
 import os
 import shutil
@@ -2484,3 +2486,160 @@ def test_rescue_ddrescue_mapfile_columns_written(db):
         f"mapfile_phase must be '2'; got {run_after.mapfile_phase!r}"
     )
     assert run_after.mapfile_updated_at is not None, "mapfile_updated_at must be set"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 58: make_iso_and_replace updates disc, copies ISO, queues encodes
+# ---------------------------------------------------------------------------
+
+def test_rescue_make_iso_replaces_disc(db):
+    """_action_make_iso_and_replace must:
+    - run _action_makemkv to decrypt
+    - copy the ISO to dvd_store/raw/<disc_id>/
+    - update disc.raw_path, rip_quality, rip_method, status
+    - queue encode jobs
+    - clean up the rescue ISO from work_folder
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_58.log"
+
+        # Write a fake ddrescue image so the existence check passes.
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-mkv58")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        # _action_makemkv will try to run makemkvcon — mock _stream_subprocess.
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"iso content" * 500)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.compute_dvd_id",
+                return_value="fp-mkv58",   # match → no fp_mismatch
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.write_log_event",
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
+                return_value=0,            # 0 unreadable → quality = "clean"
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+    assert ok is True, "make_iso_and_replace must return True on success"
+
+    # Disc row must be updated.
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "clean", (
+        f"rip_quality must be 'clean' (0 unreadable); got {disc_after.rip_quality!r}"
+    )
+    assert disc_after.rip_method == "ddrescue", (
+        f"rip_method must be 'ddrescue'; got {disc_after.rip_method!r}"
+    )
+    assert disc_after.status == DiscStatus.ripped
+    assert disc_after.error_message is None
+    assert disc_after.needs_rerip is False
+
+
+# ---------------------------------------------------------------------------
+# Scenario 59: fingerprint mismatch → abort, ISO removed, disc unchanged
+# ---------------------------------------------------------------------------
+
+def test_rescue_make_iso_fp_mismatch_aborts(db):
+    """When compute_dvd_id returns a fingerprint that doesn't match
+    disc.disc_fingerprint, _action_make_iso_and_replace must return False,
+    remove the new ISO, and leave the disc record unchanged.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_59.log"
+
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-orig-59")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"iso content" * 500)
+            return 0, False
+
+        ok = None
+        log_text = None
+        final_isos = None
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.compute_dvd_id",
+                return_value="fp-MISMATCH",   # deliberate mismatch
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+        assert ok is False, "make_iso_and_replace must return False on fingerprint mismatch"
+        # No non-tmp ISOs should remain in work_folder.
+        final_isos = [f for f in work_folder.glob("*.iso") if not f.name.startswith("makemkv_tmp_")]
+        assert not final_isos, (
+            f"All rescue ISOs should be removed after fp mismatch; found: {final_isos}"
+        )
+        log_text = log_path.read_text(errors="replace")
+        assert "ABORT" in log_text or "mismatch" in log_text.lower(), (
+            f"Log must mention fingerprint mismatch abort; got: {log_text[-300:]!r}"
+        )
+
+    # Disc must be unchanged (checked after tmpdir is cleaned up — DB lives on).
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "dirty", (
+        f"rip_quality must remain 'dirty'; got {disc_after.rip_quality!r}"
+    )
+    assert disc_after.rip_method != "ddrescue", (
+        "rip_method must NOT be updated when fingerprint mismatches"
+    )

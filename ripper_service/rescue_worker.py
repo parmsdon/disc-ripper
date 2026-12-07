@@ -26,8 +26,15 @@ from pathlib import Path
 from sqlalchemy import select as sa_select
 from sqlalchemy.exc import OperationalError
 
-from common.models import Catalog, Disc, DiscStatus, Drive, RescueRun, Setting, naive_utcnow
+from common.config import get_store_path
+from common.encode_invalidation import invalidate_encode_jobs_for_rerip
+from common.encode_queue import create_encode_jobs
+from common.models import (
+    Catalog, Disc, DiscStatus, Drive, DiscType,
+    RescueRun, RipJob, Setting, naive_utcnow,
+)
 from ripper_service.disc_id import compute_dvd_id
+from ripper_service.log_writer import write_log_event
 from ripper_service.makemkv_worker import find_disc_index
 
 logger = logging.getLogger(__name__)
@@ -506,7 +513,10 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             # their values are cached in Python memory and remain accessible
             # after the session is closed (detached instances retain loaded values).
             if disc:
-                _ = disc.id, disc.disc_fingerprint, disc.temp_name, disc.catalog_id
+                _ = (disc.id, disc.disc_fingerprint, disc.temp_name, disc.catalog_id,
+                     disc.volume_label, disc.status, disc.rip_quality, disc.rip_method,
+                     disc.type, disc.name_confirmed, disc.error_message, disc.needs_rerip,
+                     disc.ripped_at, disc.raw_path)
             if catalog:
                 _ = catalog.title, catalog.year
         finally:
@@ -574,17 +584,14 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                     )
                     final_status = "done" if ok else "failed"
 
-                elif action == "makemkv_from_image":
+                elif action == "make_iso_and_replace":
                     img_path = work_folder / f"{disc.id}.img"
-                    if not img_path.exists():
-                        _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
-                        final_status = "failed"
-                    else:
-                        ok, iso_path_result, fp_mismatch = _action_makemkv(
-                            run_id, "iso", str(img_path), iso_path, work_folder,
-                            disc, log_file, session_factory, cancelled, cfg,
-                        )
-                        final_status = "done" if ok else "failed"
+                    map_path = work_folder / f"{disc.id}.map"
+                    ok = _action_make_iso_and_replace(
+                        run_id, disc.id, work_folder, img_path, map_path,
+                        disc, catalog, log_file, session_factory, cancelled, cfg,
+                    )
+                    final_status = "done" if ok else "failed"
 
                 else:
                     _write_log_line(log_file, f"ERROR: unknown action {action!r}")
@@ -769,6 +776,202 @@ def _action_clear_files(
     return True
 
 
+def _write_rescue_unreadable_bytes(run_id: int, map_path: Path, session_factory) -> int | None:
+    """Parse mapfile and write ddrescue_unreadable_bytes; return the value or None."""
+    info = _parse_mapfile(map_path)
+    if info is None:
+        return None
+    unreadable = info["total_bytes"] - info["rescued_bytes"]
+    sess = session_factory()
+    try:
+        rr = sess.get(RescueRun, run_id)
+        if rr:
+            rr.ddrescue_unreadable_bytes = unreadable
+            sess.commit()
+    except Exception:
+        logger.warning("Failed to write ddrescue_unreadable_bytes for run %s", run_id, exc_info=True)
+    finally:
+        sess.close()
+    return unreadable
+
+
+def _action_make_iso_and_replace(
+    run_id: int,
+    disc_id: int,
+    work_folder: Path,
+    img_path: Path,
+    map_path: Path,
+    disc,
+    catalog,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+    cfg: dict,
+) -> bool:
+    """Decrypt ddrescue image → ISO, verify fingerprint, replace the existing rip.
+
+    Steps:
+      1. Check disc.img exists.
+      2. Decrypt via _action_makemkv (from image).
+      3. Fingerprint check — abort if mismatch.
+      4. Write ddrescue_unreadable_bytes from mapfile to this run.
+      5. Copy new ISO to dvd_store/raw/<disc_id>/ on the datastore.
+      6. Invalidate existing encode jobs.
+      7. Delete old ISO if any.
+      8. Update Disc fields.
+      9. Queue encode jobs.
+     10. Write rescue_imported log event.
+     11. Cleanup disc.img + disc.map if quality==clean.
+    """
+    if not img_path.exists():
+        _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
+        return False
+
+    _write_log_line(log_file, "Step 1/5: Decrypting ddrescue image via MakeMKV…")
+    iso_name = _build_iso_name(disc, catalog)
+    iso_path = work_folder / iso_name
+    ok, iso_path_result, fp_mismatch = _action_makemkv(
+        run_id, "iso", str(img_path), iso_path, work_folder,
+        disc, log_file, session_factory, cancelled, cfg,
+    )
+    if not ok:
+        return False
+    if fp_mismatch:
+        _write_log_line(log_file, "ABORT: fingerprint mismatch — existing rip NOT replaced.")
+        if iso_path_result and iso_path_result.exists():
+            iso_path_result.unlink(missing_ok=True)
+        return False
+
+    _write_log_line(log_file, "Step 2/5: Fingerprint OK — calculating rescue quality…")
+    # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
+    unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+    rip_quality = "clean" if unreadable == 0 else "rescued"
+    if unreadable is None:
+        _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
+        rip_quality = "rescued"
+    _write_log_line(log_file, f"  ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
+
+    _write_log_line(log_file, "Step 3/5: Copying ISO to datastore…")
+    datastore_root = cfg["storage"]["datastore_root"]
+    dest_dir = get_store_path(cfg, "dvd_store", "raw", str(disc_id))
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _write_log_line(log_file, f"ERROR: cannot create dest dir {dest_dir}: {exc}")
+        return False
+
+    disc_label = disc.volume_label if hasattr(disc, "volume_label") and disc.volume_label else f"disc_{disc_id}"
+    dest_iso = dest_dir / f"{disc_label}.iso"
+    _write_log_line(log_file, f"  {iso_path_result} → {dest_iso}")
+    try:
+        shutil.copy2(str(iso_path_result), str(dest_iso))
+    except OSError as exc:
+        _write_log_line(log_file, f"ERROR: copy failed: {exc}")
+        return False
+    _write_log_line(log_file, f"  Copied ({dest_iso.stat().st_size:,} bytes)")
+
+    _write_log_line(log_file, "Step 4/5: Updating disc record and queuing encodes…")
+    sess = session_factory()
+    try:
+        disc_row = sess.get(Disc, disc_id)
+        if disc_row is None:
+            _write_log_line(log_file, f"ERROR: disc {disc_id} vanished")
+            return False
+
+        # Remember old raw_path for cleanup.
+        old_raw_path = disc_row.raw_path
+
+        relative_path = str(dest_dir.relative_to(Path(datastore_root)))
+        disc_row.raw_path = relative_path
+        disc_row.rip_quality = rip_quality
+        disc_row.rip_method = "ddrescue"
+        disc_row.status = DiscStatus.ripped
+        disc_row.error_message = None
+        disc_row.needs_rerip = False
+        disc_row.ripped_at = naive_utcnow()
+        sess.commit()
+
+        # Invalidate old encode jobs.
+        n_inv, n_running = invalidate_encode_jobs_for_rerip(sess, disc_id, datastore_root)
+        if n_inv:
+            logger.info("Rescue make_iso: invalidated %d encode job(s) for disc %s", n_inv, disc_id)
+
+        # Delete old ISO.
+        if old_raw_path:
+            old_iso_dir = Path(datastore_root) / old_raw_path
+            if old_iso_dir.exists() and old_iso_dir.is_dir():
+                for f in old_iso_dir.iterdir():
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+
+        # Queue new encode jobs.
+        try:
+            if disc_row.name_confirmed and disc_row.type == DiscType.dvd:
+                from common.disc_paths import rename_iso_at_lock
+                rename_iso_at_lock(disc_id, disc_row.temp_name, disc_row.raw_path, datastore_root)
+            n = create_encode_jobs(sess, disc_id, "dvd")
+            if n:
+                logger.info("Rescue make_iso: queued %d encode job(s) for disc %s", n, disc_id)
+        except Exception:
+            logger.exception("Rescue make_iso: encode job creation failed — replace stands")
+
+        sess.commit()
+    except Exception as exc:
+        _write_log_line(log_file, f"ERROR: DB update failed: {exc}")
+        return False
+    finally:
+        sess.close()
+
+    _write_log_line(log_file, "Step 5/5: Writing log event and cleaning up…")
+    try:
+        # Determine existing rip lost bytes for the log detail.
+        s2 = session_factory()
+        try:
+            from sqlalchemy import select as _sa_select
+            last_rip = s2.scalars(
+                _sa_select(RipJob)
+                .where(RipJob.disc_id == disc_id)
+                .order_by(RipJob.created_at.desc())
+                .limit(1)
+            ).first()
+            existing_lost = last_rip.unreadable_bytes if last_rip else None
+        finally:
+            s2.close()
+        detail = (
+            f"rescue_bad={unreadable}; "
+            f"existing_lost={existing_lost if existing_lost is not None else 'unknown'}; "
+            f"previous status={disc.status.value if disc.status else 'unknown'}, "
+            f"quality={disc.rip_quality if disc.rip_quality else 'unknown'}"
+        )
+        write_log_event(
+            session_factory, "rescue_imported",
+            drive_label=None, disc_id=disc_id,
+            working_title=disc.temp_name or f"disc_{disc_id}",
+            outcome=rip_quality, detail=detail,
+        )
+    except Exception:
+        logger.warning("Rescue make_iso: log event failed", exc_info=True)
+
+    # Cleanup: remove rescue tmp ISO; remove img+map if fully clean.
+    try:
+        if iso_path_result and iso_path_result.exists():
+            iso_path_result.unlink(missing_ok=True)
+        if rip_quality == "clean":
+            for f in [img_path, map_path]:
+                if f.exists():
+                    f.unlink(missing_ok=True)
+                    _write_log_line(log_file, f"Removed (fully recovered): {f.name}")
+        else:
+            _write_log_line(log_file, "Keeping disc.img + disc.map (rescued quality — further recovery possible)")
+    except Exception as exc:
+        _write_log_line(log_file, f"Warning: cleanup partial: {exc}")
+
+    _write_log_line(log_file, f"\nISO replaced. rip_quality={rip_quality}")
+    return True
+
+
 def _run_ddrescuelog_summary(map_path: Path, log_file) -> None:
     """Append ddrescuelog -t summary to the log pane.
 
@@ -865,6 +1068,22 @@ def _action_ddrescue(
         return False
 
     _write_log_line(log_file, f"ddrescue completed successfully (pass 1 rc={rc1}, pass 2 rc={rc2})")
+
+    # Write unreadable bytes from final mapfile.
+    mapfile_info = _parse_mapfile(map_path)
+    if mapfile_info:
+        unreadable = mapfile_info["total_bytes"] - mapfile_info["rescued_bytes"]
+        sess = session_factory()
+        try:
+            rr = sess.get(RescueRun, run_id)
+            if rr:
+                rr.ddrescue_unreadable_bytes = unreadable
+                sess.commit()
+        except Exception:
+            logger.warning("Failed to write ddrescue_unreadable_bytes for run %s", run_id, exc_info=True)
+        finally:
+            sess.close()
+
     return True
 
 
