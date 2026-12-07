@@ -13,6 +13,15 @@ const ACTION_LABELS = {
 
 const STATUS_RUNNING = new Set(["pending", "running"]);
 
+function runPillClass(run) {
+  if (!run) return "";
+  if (STATUS_RUNNING.has(run.status)) return "ripping";
+  if (run.status === "done") return "done";
+  if (run.status === "failed") return "failed";
+  if (run.status === "cancelled" || run.status === "interrupted") return "idle";
+  return "";
+}
+
 function processCarriageReturns(text) {
   return text
     .split("\n")
@@ -28,8 +37,8 @@ export default function Rescue() {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
   const [logText, setLogText] = useState("");
-  const [logOffset, setLogOffset] = useState(0);
   const [actionPending, setActionPending] = useState(false);
+  const [userScrolledUp, setUserScrolledUp] = useState(false);
   const logRef = useRef(null);
   const logOffsetRef = useRef(0);
   const activeRunIdRef = useRef(null);
@@ -46,7 +55,7 @@ export default function Rescue() {
           activeRunIdRef.current = runId;
           logOffsetRef.current = 0;
           setLogText("");
-          setLogOffset(0);
+          setUserScrolledUp(false);
         }
       })
       .catch((e) => setError(e.message));
@@ -59,8 +68,6 @@ export default function Rescue() {
   }, [fetchStatus]);
 
   // Navigate away when the tab becomes disabled (no active run).
-  // The tab in App.jsx is already unclickable when disabled; this handles
-  // the case where the user is already on the page when conditions change.
   useEffect(() => {
     if (status && !status.enabled) {
       navigate("/drive-status", { replace: true });
@@ -82,7 +89,6 @@ export default function Rescue() {
             const processed = processCarriageReturns(d.text);
             setLogText((prev) => prev + processed);
             logOffsetRef.current = d.offset;
-            setLogOffset(d.offset);
           }
         })
         .catch(() => {});
@@ -94,12 +100,19 @@ export default function Rescue() {
     return () => { if (id) clearInterval(id); };
   }, [status?.current_run?.id, status?.current_run?.status]);
 
-  // Auto-scroll log pane.
+  // Auto-scroll: follow new output unless the user has scrolled up.
   useEffect(() => {
-    if (logRef.current) {
+    if (!userScrolledUp && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
-  }, [logText]);
+  }, [logText, userScrolledUp]);
+
+  function handleLogScroll() {
+    const el = logRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    setUserScrolledUp(!atBottom);
+  }
 
   function handleStart(action) {
     setActionPending(true);
@@ -108,7 +121,7 @@ export default function Rescue() {
       .then(() => {
         setLogText("");
         logOffsetRef.current = 0;
-        setLogOffset(0);
+        setUserScrolledUp(false);
         fetchStatus();
       })
       .catch((e) => setError(e.message))
@@ -136,17 +149,20 @@ export default function Rescue() {
   }
 
   if (!status) {
-    return <div className="catalogue-dim" style={{ padding: 24 }}>Loading rescue status…</div>;
+    return <div className="catalogue-dim">Loading rescue status…</div>;
   }
 
-  const { enabled, reason, disc, current_run, img_exists, rescue_dir, free_gb } = status;
+  const { enabled, disc, current_run, img_exists, rescue_dir, free_gb } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
 
   return (
-    <div style={{ padding: 24, maxWidth: 900 }}>
-      <h2 style={{ marginBottom: 16 }}>Rescue</h2>
+    <div>
+      {/* Standard tab header — same component and style as DRIVE HEALTH, LOG, etc. */}
+      <div className="panel">
+        <h2>Rescue</h2>
+      </div>
 
       {error && (
         <div className="status-pill error" style={{ marginBottom: 12, padding: "6px 12px" }}>
@@ -183,9 +199,9 @@ export default function Rescue() {
         </div>
       )}
 
-      {/* Action buttons */}
+      {/* Action buttons — same style as Stop/Pause Ripping on Drive Status */}
       {enabled && (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 16 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
           {["makemkv_direct", "ddrescue", "makemkv_from_image"].map((action) => {
             const isFromImage = action === "makemkv_from_image";
             const disabled = anyBusy || (isFromImage && !img_exists);
@@ -200,7 +216,7 @@ export default function Rescue() {
                 onClick={() => handleStart(action)}
                 disabled={disabled}
                 title={title}
-                className="btn"
+                className="ripping-toggle"
               >
                 {ACTION_LABELS[action]}
               </button>
@@ -209,7 +225,7 @@ export default function Rescue() {
           <button
             onClick={handleClearFiles}
             disabled={anyBusy}
-            className="btn btn-secondary"
+            className="ripping-pause"
           >
             Clear Rescue Files
           </button>
@@ -255,12 +271,12 @@ export default function Rescue() {
           <span>
             <strong>{ACTION_LABELS[run.action] || run.action}</strong>
             {" — "}
-            <span className={`status-pill ${runActive ? "ripping" : run.status === "done" ? "done" : run.status === "failed" ? "error" : ""}`}>
+            <span className={`status-pill ${runPillClass(run)}`}>
               {run.status}
             </span>
           </span>
           {runActive && (
-            <button onClick={handleCancel} disabled={actionPending} className="btn btn-secondary">
+            <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">
               Cancel
             </button>
           )}
@@ -272,24 +288,28 @@ export default function Rescue() {
         </div>
       )}
 
-      {/* Live output pane */}
+      {/* Live output pane — full content width, fills remaining viewport height */}
       {run && (
         <div
           ref={logRef}
+          onScroll={handleLogScroll}
           style={{
-            background: "var(--log-bg, #111)",
-            color: "var(--log-text, #ddd)",
+            background: "#0a0a0a",
+            color: "#f5d76e",
             fontFamily: "monospace",
             fontSize: 12,
             padding: "10px 12px",
             borderRadius: 6,
-            height: 400,
+            height: "calc(100vh - 320px)",
+            minHeight: 400,
             overflowY: "auto",
             whiteSpace: "pre-wrap",
             wordBreak: "break-all",
           }}
         >
-          {logText || <span className="catalogue-dim">No output yet.</span>}
+          {logText || (
+            <span style={{ color: "rgba(245, 215, 110, 0.45)" }}>No output yet.</span>
+          )}
         </div>
       )}
     </div>
