@@ -284,8 +284,9 @@ export default function App() {
                 : (
                   <span
                     className="tab-link"
-                    style={{ opacity: 0.45, cursor: "default", pointerEvents: "none" }}
+                    style={{ opacity: 0.45, cursor: "not-allowed" }}
                     title={rescueDisabledReason || "Rescue not available"}
+                    aria-disabled="true"
                   >
                     Rescue
                   </span>
