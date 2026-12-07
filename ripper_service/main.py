@@ -40,7 +40,7 @@ from ripper_service.disc_label import read_volume_info, GENERIC_VOLUME_LABELS
 from ripper_service.disc_id import compute_dvd_id
 from ripper_service.drive_registry import sync_physical_drives
 from ripper_service.job_rollback import rollback_excess_jobs, rollback_job
-from ripper_service.job_starter import start_eligible_rip_jobs
+from ripper_service.job_starter import _restore_disc_status, start_eligible_rip_jobs
 from ripper_service.log_writer import write_log_event
 from ripper_service.discord_notifier import ensure_discord_avatar, notify_discord
 from ripper_service.pending_actions import process_pending_actions
@@ -89,14 +89,14 @@ _SERVICE_COMMAND_KEY = "service_command"
 _GENERIC_DISC_FINGERPRINTS = GENERIC_VOLUME_LABELS
 
 
-def _cancel_queued_jobs_for_disc(session, disc) -> None:
+def _cancel_queued_jobs_for_disc(session, disc, datastore_root=None) -> None:
     """Cancel any queued (not-yet-started) rip jobs for a disc being ejected.
 
     Rule 2: when a disc is ejected, its queued job must be cancelled so it
     cannot start against whatever disc is next inserted.  Disc status is
-    restored from the last completed job when one exists — a service restart
-    re-queues errored discs still in the drive, so cancelling that retry job
-    on eject must not permanently hide the prior failure.
+    restored via the shared _restore_disc_status helper so the logic stays
+    in one place (same helper used by _fail_job, Rule 1 in job_starter, and
+    the safety net).
     """
     queued_jobs = session.scalars(
         select(RipJob).where(
@@ -113,23 +113,7 @@ def _cancel_queued_jobs_for_disc(session, disc) -> None:
             job.id, disc.id, disc.disc_fingerprint,
         )
     if queued_jobs and disc.status == DiscStatus.queued:
-        # If a prior completed job exists, restore its outcome rather than
-        # marking the disc cancelled — the queued job may be a retry that
-        # was never started (e.g. queued by service-restart re-detection).
-        last_done = session.scalars(
-            select(RipJob)
-            .where(
-                RipJob.disc_id == disc.id,
-                RipJob.status.in_([JobStatus.done, JobStatus.error]),
-            )
-            .order_by(RipJob.created_at.desc())
-            .limit(1)
-        ).first()
-        if last_done is not None:
-            disc.status = DiscStatus.ripped if last_done.outcome in ("clean", "dirty") else DiscStatus.error
-        else:
-            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
-            disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
+        _restore_disc_status(session, disc, datastore_root)
 
 
 def _find_existing_disc(session, disc_fingerprint):
@@ -651,7 +635,7 @@ def run(cfg: dict) -> None:
                             ).first()
                             if removed_disc is not None:
                                 removed_disc.drive_id = None
-                                _cancel_queued_jobs_for_disc(session, removed_disc)
+                                _cancel_queued_jobs_for_disc(session, removed_disc, cfg["storage"]["datastore_root"])
                                 session.commit()
                                 logger.info(
                                     "Dissociated disc #%s (%s) from Drive %s on removal",
