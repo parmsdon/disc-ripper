@@ -158,7 +158,7 @@ export default function Rescue() {
   const anyBusy = runActive || actionPending;
 
   return (
-    <div>
+    <div style={{ overflowX: "hidden" }}>
       {/* Standard tab header — same component and style as DRIVE HEALTH, LOG, etc. */}
       <div className="panel">
         <h2>Rescue</h2>
@@ -300,15 +300,18 @@ export default function Rescue() {
             fontSize: 12,
             padding: "10px 12px",
             borderRadius: 6,
+            width: "100%",
+            boxSizing: "border-box",
             height: "calc(100vh - 320px)",
             minHeight: 400,
             overflowY: "auto",
+            overflowX: "hidden",
             whiteSpace: "pre-wrap",
-            wordBreak: "break-all",
+            overflowWrap: "anywhere",
           }}
         >
           {logText || (
-            <span style={{ color: "rgba(245, 215, 110, 0.45)" }}>No output yet.</span>
+            <span style={{ color: "#f5d76e" }}>No output yet.</span>
           )}
         </div>
       )}
