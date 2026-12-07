@@ -6,6 +6,14 @@ Always commit and push at the end of every task, and report the commit hash. A c
 
 After adding a migration, apply it on dev (`alembic upgrade head`) before testing, and say so in your report.
 
+## Database safety
+
+**Never terminate connections or run hand-written DDL/DML against `discripper_dev` or `discripper` (prod).** This means:
+- Do not call `pg_terminate_backend` or any other administrative command that kills connections on those databases.
+- Do not run `ALTER TABLE`, `CREATE TABLE`, `DROP TABLE`, `UPDATE`, `DELETE`, or any other DDL/DML directly against `discripper_dev` or `discripper`. All schema changes go through Alembic; all data fixes use a one-off script shown to the user first.
+- If a migration is blocked (e.g. by a lock-holding connection), **stop and report it to the user** — do not try to clear the blocker yourself.
+- Do not try alternative authentication methods (`peer`, `ident`, password variations) after a connection is refused. Report the refusal and stop.
+
 ## DVD pipeline protection
 
 **DVD pipeline is the reference implementation** (`docs/RIP_WORKFLOW_SPEC.md`). CD work must use CD-specific code paths. Any change to shared code (`job_starter`, `job_rollback`, `main.py` detection, `encode_queue`, `discs`/`drives` API, `DriveStatus`/`DataEditing` shared components, `disc_status_text`, `models`) must be listed in the plan and approved before it is made. Run **all three** regression suites (DVD + CD + UI) before every commit and report the result with the commit hash.
