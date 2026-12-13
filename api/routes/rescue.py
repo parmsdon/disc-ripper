@@ -111,6 +111,8 @@ def rescue_status():
     free_gb_str = _setting("ripper_rescue_free_gb")
     free_gb = float(free_gb_str) if free_gb_str else None
     img_exists = bool(_setting("ripper_rescue_img"))
+    img_bytes_str = _setting("ripper_rescue_img_bytes")
+    rescue_img_bytes = int(img_bytes_str) if img_bytes_str else None
 
     # --- Eligibility checks in priority order (no early returns) ---
     eligible = False
@@ -202,6 +204,7 @@ def rescue_status():
                 "mapfile_bad_bytes": run.mapfile_bad_bytes,
                 "mapfile_untried_bytes": run.mapfile_untried_bytes,
                 "mapfile_phase": run.mapfile_phase,
+                "mapfile_status_char": run.mapfile_status_char,
                 "mapfile_updated_at": run.mapfile_updated_at.isoformat() if run.mapfile_updated_at else None,
                 "mapfile_rescued_at": run.mapfile_rescued_at.isoformat() if run.mapfile_rescued_at else None,
             }
@@ -274,6 +277,7 @@ def rescue_status():
         "disc": disc_data,
         "current_run": current_run,
         "img_exists": img_exists,
+        "rescue_img_bytes": rescue_img_bytes,
         "rescue_dir": rescue_dir,
         "rescue_dir_free_gb": free_gb,
         "active_rescue_count": _active_rescue_count(session, env),
@@ -350,7 +354,7 @@ def rescue_start():
 
     body = request.get_json(silent=True) or {}
     action = body.get("action")
-    valid_actions = ("ddrescue", "make_iso_and_replace", "clear_files")
+    valid_actions = ("ddrescue", "retry_bad_sectors", "make_iso_and_replace", "clear_files")
     if action not in valid_actions:
         return jsonify({"error": f"action must be one of {valid_actions}"}), 400
 

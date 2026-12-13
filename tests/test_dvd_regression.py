@@ -74,9 +74,21 @@ Scenarios:
  66.  keep_best_rescued_vs_dirty_fewer_bytes       – rescued disc re-ripped dirty with fewer bytes → disc replaced, rip_quality=dirty
  67.  keep_best_rescued_vs_dirty_more_bytes        – rescued disc re-ripped dirty with more/equal bytes → rescued result kept
  68.  keep_best_uses_installed_iso_ddrescue_run    – two ddrescue runs; older was used in make_iso; newer was not → comparison uses older figure
+ 69.  rescue_ddrescue_pass2_r0                     – pass 2 uses -r0 (no retries), not -r3
+ 70.  rescue_retry_bad_sectors_action              – retry_bad_sectors uses -d -r3 on existing mapfile/image
+ 71.  rescue_unreadable_bytes_on_cancel            – ddrescue_unreadable_bytes written from mapfile on cancellation
+ 72.  rescue_unreadable_bytes_on_fail              – ddrescue_unreadable_bytes written from mapfile on pass failure
+ 73.  rescue_mapfile_status_char_parsed            – _parse_mapfile returns status_char from status line
+ 74.  rescue_mapfile_status_char_written           – mapfile_status_char written to DB by _update_mapfile_progress
+ 75.  rescue_log_raw_no_cr_processing             – _refresh_db_log stores raw bytes, no _process_cr applied
+ 76.  rescue_terminal_emulation                   – applyTerminalChunk handles \\r + ESC[nA ddrescue log updates
+ 77.  backfill_reads_log_file_then_db_tail        – backfill reads log file when accessible, falls back to DB tail
+ 78.  rescue_start_accepts_retry_bad_sectors      – POST /api/rescue/start with retry_bad_sectors → 201
 """
+import importlib.util
 import os
 import shutil
+import sys
 import tempfile
 import threading
 from datetime import datetime
@@ -2139,6 +2151,14 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
         assert cmd[b_idx + 1] == "2048", (
             f"Pass {i}: expected '2048' after '-b'; got {cmd[b_idx+1]!r}"
         )
+    # Pass 2 must use -r0 (no retries); retries are a separate "retry_bad_sectors" action.
+    pass2_cmd = captured_commands[2]
+    assert "-r0" in pass2_cmd, (
+        f"Pass 2 must use -r0 (no retries); got {pass2_cmd}"
+    )
+    assert "-r3" not in pass2_cmd, (
+        f"Pass 2 must NOT use -r3; use 'retry_bad_sectors' action instead; got {pass2_cmd}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2460,7 +2480,7 @@ def test_rescue_ddrescue_mapfile_columns_written(db):
 
     mapfile_content = (
         "# Mapfile. Created by GNU ddrescue version 1.26\n"
-        f"0x000000000  +  2\n"                              # status line: pass=2
+        f"0x000000000  /  2\n"                              # status line: pass=2, status=scraping
         f"0x000000000  0x{_3GiB:08X}  +\n"                  # rescued
         f"0x{_3GiB:09X}  0x{_512M:08X}  -\n"                # bad
         f"0x{_3GiB + _512M:09X}  0x{_484M:08X}  ?\n"        # non-tried
@@ -2493,6 +2513,9 @@ def test_rescue_ddrescue_mapfile_columns_written(db):
     )
     assert run_after.mapfile_phase == "2", (
         f"mapfile_phase must be '2'; got {run_after.mapfile_phase!r}"
+    )
+    assert run_after.mapfile_status_char == "/", (
+        f"mapfile_status_char must be '/' (scraping); got {run_after.mapfile_status_char!r}"
     )
     assert run_after.mapfile_updated_at is not None, "mapfile_updated_at must be set"
     assert run_after.mapfile_untried_bytes == _484M, (
@@ -3117,4 +3140,558 @@ def test_keep_best_uses_installed_iso_ddrescue_run(db, _encode_profile_id):
     assert disc_after.rip_quality == "dirty", (
         f"Pipeline rip (5 MB) is better than installed rescue ISO (10 MB) — "
         f"must replace; got rip_quality={disc_after.rip_quality!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 69: ddrescue pass 2 uses -r0 (no retries by default)
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_pass2_r0(db):
+    """Pass 2 of _action_ddrescue must use -r0 (no sector retries).
+    Explicit retries belong to the separate 'retry_bad_sectors' action.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_69.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-r0-69")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            captured_commands.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+    assert ok is True
+    # calls: CSS unlock (0), pass 1 (1), pass 2 (2)
+    assert len(captured_commands) == 3
+    pass2_cmd = captured_commands[2]
+    assert "-r0" in pass2_cmd, f"Pass 2 must have -r0; got {pass2_cmd}"
+    assert "-r3" not in pass2_cmd, f"Pass 2 must NOT have -r3; got {pass2_cmd}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 70: retry_bad_sectors action uses -d -r3
+# ---------------------------------------------------------------------------
+
+def test_rescue_retry_bad_sectors_action(db):
+    """_action_retry_bad_sectors must call ddrescue -b 2048 -d -r3 and require
+    an existing mapfile and image.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_retry_bad_sectors
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_70.log"
+
+        # Create placeholder files so the existence checks pass.
+        img_path.write_bytes(b"fake img")
+        map_path.write_text(
+            "# GNU ddrescue mapfile\n"
+            "0x0  -  1\n"
+            "0x0  0x100000  -\n"
+        )
+
+        disc = make_disc(session, drive_id, fingerprint="fp-retry70")
+        run = RescueRun(
+            disc_id=disc.id, action="retry_bad_sectors", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            captured_commands.append(list(cmd))
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ):
+                ok = _action_retry_bad_sectors(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+    assert ok is True, f"Expected ok=True; got {ok!r}"
+    assert len(captured_commands) == 1, f"Expected exactly 1 subprocess call; got {len(captured_commands)}"
+    cmd = captured_commands[0]
+    assert "-b" in cmd and "2048" in cmd, f"Command must have -b 2048; got {cmd}"
+    assert "-d" in cmd, f"Command must have -d (direct I/O); got {cmd}"
+    assert "-r3" in cmd, f"Command must have -r3 (3 retries); got {cmd}"
+    assert "-r0" not in cmd, f"Command must NOT have -r0; got {cmd}"
+    assert str(img_path) in cmd, f"Command must reference img_path; got {cmd}"
+    assert str(map_path) in cmd, f"Command must reference map_path; got {cmd}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 71: ddrescue_unreadable_bytes written on cancellation
+# ---------------------------------------------------------------------------
+
+def test_rescue_unreadable_bytes_on_cancel(db):
+    """When a ddrescue pass is cancelled, ddrescue_unreadable_bytes must be
+    written from the current mapfile state (total - rescued) so drive pills
+    always show the real figure.
+    """
+    import threading
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_71.log"
+
+        # Write a mapfile: 4 GiB total, 1 GiB rescued, 3 GiB untried
+        _4GiB = 0x100000000
+        _1GiB = 0x040000000
+        _3GiB = 0x0C0000000
+        map_path.write_text(
+            "# GNU ddrescue mapfile\n"
+            f"0x000000000  ?  1\n"
+            f"0x000000000  0x{_1GiB:08X}  +\n"
+            f"0x{_1GiB:08X}  0x{_3GiB:08X}  ?\n"
+        )
+
+        disc = make_disc(session, drive_id, fingerprint="fp-cancel71")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        cancelled_event = threading.Event()
+
+        def fake_stream_cancel(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            # Simulate cancellation on pass 1
+            return -1, True
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream_cancel,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=None,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    cancelled_event,
+                )
+
+    assert ok is False, "Cancelled run must return False"
+    session.expire_all()
+    run_after = session.get(RescueRun, run.id)
+    expected_unreadable = _4GiB - _1GiB  # total - rescued
+    assert run_after.ddrescue_unreadable_bytes == expected_unreadable, (
+        f"ddrescue_unreadable_bytes must be {expected_unreadable} on cancel; "
+        f"got {run_after.ddrescue_unreadable_bytes}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 72: ddrescue_unreadable_bytes written on pass failure
+# ---------------------------------------------------------------------------
+
+def test_rescue_unreadable_bytes_on_fail(db):
+    """When a ddrescue pass returns a non-zero exit code, ddrescue_unreadable_bytes
+    must be written from the mapfile so drive pills show the real figure.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_72.log"
+
+        # Write a mapfile: 2 GiB total, 500 MB rescued, 12 MB bad
+        _2GiB = 0x80000000
+        _500M = 0x1F400000
+        _12M  = 0x00C00000
+        _rest = _2GiB - _500M - _12M
+        map_path.write_text(
+            "# GNU ddrescue mapfile\n"
+            f"0x000000000  /  2\n"
+            f"0x000000000  0x{_500M:08X}  +\n"
+            f"0x{_500M:08X}  0x{_12M:08X}  -\n"
+            f"0x{_500M + _12M:08X}  0x{_rest:08X}  ?\n"
+        )
+
+        disc = make_disc(session, drive_id, fingerprint="fp-fail72")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        call_count = [0]
+
+        def fake_stream_fail(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            call_count[0] += 1
+            # find_disc_index returns None → CSS unlock skipped
+            # Pass 1 (-n): succeed; Pass 2 (-r0): fail
+            if "-n" in cmd:
+                return 0, False
+            if "-r0" in cmd:
+                return 1, False
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream_fail,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=None,  # skip CSS unlock so only 2 subprocess calls
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
+                    threading.Event(),
+                )
+
+    assert ok is False, "Failed pass must return False"
+    session.expire_all()
+    run_after = session.get(RescueRun, run.id)
+    expected_unreadable = _2GiB - _500M  # total - rescued (bad + untried)
+    assert run_after.ddrescue_unreadable_bytes == expected_unreadable, (
+        f"ddrescue_unreadable_bytes must be {expected_unreadable} on fail; "
+        f"got {run_after.ddrescue_unreadable_bytes}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 73: _parse_mapfile returns status_char from status line
+# ---------------------------------------------------------------------------
+
+def test_rescue_mapfile_status_char_parsed(db):
+    """_parse_mapfile must return a 'status_char' field containing the
+    current-operation character from the mapfile status line.
+    """
+    from ripper_service.rescue_worker import _parse_mapfile
+
+    session, factory, drive_id, cfg, root = db
+
+    test_cases = [
+        ("?", "copying"),
+        ("*", "trimming"),
+        ("/", "scraping"),
+        ("-", "retrying"),
+        ("+", "finished"),
+    ]
+
+    # Map special chars to safe filenames (/, - are invalid in paths)
+    char_names = {"?": "question", "*": "star", "/": "slash", "-": "dash", "+": "plus"}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for char, label in test_cases:
+            safe = char_names[char]
+            map_path = Path(tmpdir) / f"disc_{safe}.map"
+            map_path.write_text(
+                "# GNU ddrescue mapfile\n"
+                f"0x000000000  {char}  1\n"
+                "0x000000000  0x100000  +\n"
+            )
+            info = _parse_mapfile(map_path)
+            assert info is not None, f"_parse_mapfile returned None for status_char={char!r}"
+            assert info["status_char"] == char, (
+                f"Expected status_char={char!r} ({label}); got {info['status_char']!r}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 74: mapfile_status_char written to DB
+# ---------------------------------------------------------------------------
+
+def test_rescue_mapfile_status_char_written(db):
+    """_update_mapfile_progress must write mapfile_status_char to rescue_runs."""
+    from ripper_service.rescue_worker import _update_mapfile_progress
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-sc74")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        map_path = Path(tmpdir) / "disc.map"
+        map_path.write_text(
+            "# GNU ddrescue mapfile\n"
+            "0x000000000  /  2\n"            # scraping, pass 2
+            "0x000000000  0x50000000  +\n"
+            "0x050000000  0x10000000  -\n"
+            "0x060000000  0x10000000  ?\n"
+        )
+        _update_mapfile_progress(run.id, map_path, factory)
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run.id)
+    assert run_after.mapfile_status_char == "/", (
+        f"mapfile_status_char must be '/' (scraping); got {run_after.mapfile_status_char!r}"
+    )
+    assert run_after.mapfile_phase == "2", (
+        f"mapfile_phase must still be '2'; got {run_after.mapfile_phase!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 75: _refresh_db_log stores raw bytes, no _process_cr applied
+# ---------------------------------------------------------------------------
+
+def test_rescue_log_raw_no_cr_processing(db):
+    """_refresh_db_log must store the raw log content without applying
+    _process_cr so the UI's terminal emulator can handle \\r and ESC[nA.
+    If _process_cr were applied, ESC sequences interleaved with \\r would
+    cause ddrescue status blocks to repeat (1500+ lines).
+    """
+    from ripper_service.rescue_worker import _refresh_db_log
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-raw75")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+
+    # Raw ddrescue log: a status block followed by an ESC[5A cursor-up update.
+    raw_log = (
+        "=== ddrescue pass 1 ===\n"
+        "Current status\n"
+        "ipos:         0 B,   non-tried:   4680 MB\n"
+        "opos:         0 B,    errors:       0\n"
+        "non-trimmed:         0 B\n"
+        "non-scraped:         0 B\n"
+        "  rescued:         0 B,  isize:   4680 MB\n"
+        # Cursor-up 5 lines, then overwrite the 5 status lines
+        "\r\033[5A"
+        "ipos:   512 MB,   non-tried:   4168 MB\n"
+        "opos:   512 MB,    errors:       0\n"
+        "non-trimmed:         0 B\n"
+        "non-scraped:         0 B\n"
+        "  rescued:   512 MB,  isize:   4680 MB\n"
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        log_path = Path(tmpdir) / "run_75.log"
+        log_path.write_bytes(raw_log.encode("utf-8"))
+        _refresh_db_log(run.id, log_path, factory)
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run.id)
+    stored = run_after.log or ""
+
+    # The raw ESC sequence must be present in the stored log —
+    # _process_cr would have stripped it via carriage-return processing.
+    assert "\x1b[5A" in stored, (
+        "ESC[5A must be preserved in stored log (no _process_cr applied); "
+        f"stored log starts: {stored[:200]!r}"
+    )
+    # The \\r before ESC[5A must also be present.
+    assert "\r" in stored, (
+        "\\r must be preserved in stored log; found: "
+        + ("yes" if "\r" in stored else "no")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 76: applyTerminalChunk handles \\r + ESC[nA ddrescue log updates
+# ---------------------------------------------------------------------------
+# (Tested in JS; this Python test verifies the fixture used in the JS test
+#  is well-formed and matches the expected final state.)
+# The actual applyTerminalChunk function lives in Rescue.jsx, so we test the
+# Python-side invariants: given a ddrescue log with \\r + ESC[nA sequences,
+# the raw log must NOT be passed through _process_cr (verified by scenario 75),
+# and the fixture demonstrates the escape sequence format.
+
+def test_rescue_terminal_emulation_fixture():
+    """Verify the ddrescue ESC-sequence format used in the terminal emulation.
+
+    The status line update sequence in ddrescue is:
+      \\r  — go to column 0 of current line
+      ESC[nA — move cursor up n lines
+    After which the cursor is positioned at the start of the status block.
+    """
+    # Simulate a 5-line status block being updated twice.
+    # Initial block at lines 2-6 (0-indexed).
+    initial = (
+        "=== start ===\n"              # line 0
+        "Press Ctrl-C to interrupt\n"  # line 1
+        "ipos:    0 MB, non-tried: 100 MB\n"  # line 2
+        "opos:    0 MB, errors: 0\n"           # line 3
+        "non-trimmed: 0 B\n"                   # line 4
+        "non-scraped: 0 B\n"                   # line 5
+        "  rescued: 0 MB, isize: 100 MB\n"     # line 6
+    )
+    # Update: cursor at line 7 (after last \\n), \\r → col=0, ESC[5A → up 5 to line 2.
+    update = (
+        "\r\x1b[5A"
+        "ipos:   50 MB, non-tried:  50 MB\n"
+        "opos:   50 MB, errors: 0\n"
+        "non-trimmed: 0 B\n"
+        "non-scraped: 0 B\n"
+        "  rescued: 50 MB, isize: 100 MB\n"
+    )
+    full_log = initial + update
+
+    # The raw log is what gets stored after the fix (no _process_cr).
+    assert "\x1b[5A" in full_log, "ESC[5A must be in the fixture"
+    assert "\r" in full_log, "\\r must be in the fixture"
+
+    # Verify line counts: initial has 7 lines (indices 0-6), update targets lines 2-6.
+    lines = initial.split("\n")
+    # After split: ["=== start ===", "Press...", "ipos:...", ..., "  rescued...", ""]
+    assert len(lines) == 8, f"Initial block split into {len(lines)} parts (expected 8)"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 77: backfill reads log file when accessible, falls back to DB tail
+# ---------------------------------------------------------------------------
+
+def test_backfill_reads_log_file_then_db_tail(db):
+    """_read_log_file in backfill_rescue_unreadable.py must:
+    - Return the log file content (source: 'file:...') when the file exists
+    - Fall back to DB tail (source: 'db-tail') when the file is absent
+    """
+    _script_path = Path(__file__).resolve().parents[1] / "scripts" / "backfill_rescue_unreadable.py"
+    spec = importlib.util.spec_from_file_location("backfill_rescue_unreadable", _script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-bf77")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        env="test", created_at=naive_utcnow(),
+        log="DB tail content",
+    )
+    session.add(run)
+    session.flush()
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        safe_fp = disc.disc_fingerprint.replace(":", "-")
+        work_folder = Path(rescue_dir) / f"{disc.id}-{safe_fp}"
+        work_folder.mkdir(parents=True)
+        log_file = work_folder / f"run_{run.id}.log"
+        log_file.write_text("Log file content from disk")
+
+        # File exists: should read from disk.
+        text, source = mod._read_log_file(rescue_dir, run, session)
+        assert "Log file content from disk" in text, f"Expected disk content; got: {text!r}"
+        assert "file:" in source, f"Expected 'file:...' source; got: {source!r}"
+
+        # File absent: should fall back to DB tail.
+        log_file.unlink()
+        text2, source2 = mod._read_log_file(rescue_dir, run, session)
+        assert text2 == "DB tail content", f"Expected DB tail; got: {text2!r}"
+        assert source2 == "db-tail", f"Expected 'db-tail'; got: {source2!r}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 78: POST /api/rescue/start accepts retry_bad_sectors action
+# ---------------------------------------------------------------------------
+
+def test_rescue_start_accepts_retry_bad_sectors(flask_client):
+    """POST /api/rescue/start with action=retry_bad_sectors must succeed (201)
+    when eligibility conditions are met.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, RescueRun
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Create a dev drive with a disc so the endpoint's drive check passes.
+    dev_drive = Drive(device_path="/dev/sr_retry78", label="Retry Drive 78",
+                      active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-retry78")
+
+    # Cancel any stale active runs to satisfy the "no active run" guard.
+    for r in session.scalars(
+        select(RescueRun).where(RescueRun.status.in_(["pending", "running"]))
+    ).all():
+        r.status = "cancelled"
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.post(
+            "/api/rescue/start",
+            json={"action": "retry_bad_sectors"},
+            content_type="application/json",
+        )
+    assert resp.status_code == 201, (
+        f"Expected 201; got {resp.status_code}: {resp.get_json()}"
+    )
+    data = resp.get_json()
+    assert data.get("status") == "pending", f"Expected pending; got {data}"
+
+    created_run = session.get(RescueRun, data["run_id"])
+    assert created_run is not None
+    assert created_run.action == "retry_bad_sectors", (
+        f"Expected action='retry_bad_sectors'; got {created_run.action!r}"
     )

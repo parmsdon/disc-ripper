@@ -7,19 +7,27 @@ const LOG_POLL_MS = 1500;
 
 const ACTION_LABELS = {
   ddrescue: "Run ddrescue",
+  retry_bad_sectors: "Retry Bad Sectors",
   make_iso_and_replace: "Make ISO & Replace",
   clear_files: "Clear Rescue Files",
 };
 
 const STATUS_RUNNING = new Set(["pending", "running"]);
 
-// Phase number → human label
-const PHASE_NAMES = {
-  "1": "Pass 1 — Copying",
-  "2": "Pass 2 — Retrying",
-  "3": "Pass 3 — Retrying",
+// Status character → current operation label
+const STATUS_CHAR_LABELS = {
+  "?": "Copying",
+  "*": "Trimming",
+  "/": "Scraping",
+  "-": "Retrying",
+  "+": "Finished",
 };
-function phaseName(p) { return p ? (PHASE_NAMES[p] || `Pass ${p}`) : null; }
+function phaseName(phase, statusChar) {
+  const opLabel = STATUS_CHAR_LABELS[statusChar];
+  if (phase && opLabel) return `Pass ${phase} — ${opLabel}`;
+  if (phase) return `Pass ${phase}`;
+  return null;
+}
 
 // ddrescue step names for make_iso_and_replace
 const ISO_STEPS = ["Decrypting via MakeMKV", "Fingerprint check", "Copying to datastore", "Encode jobs queued"];
@@ -72,11 +80,19 @@ function applyTerminalChunk(state, text) {
       i++;
       if (i < text.length && text[i] === "[") {
         i++;
+        // Read parameter bytes (digits and semicolons; semicolons separate params)
         let numStr = "";
-        while (i < text.length && text[i] >= "0" && text[i] <= "9") numStr += text[i++];
-        const n = numStr ? parseInt(numStr, 10) : 1;
+        while (i < text.length && (text[i] >= "0" && text[i] <= "9" || text[i] === ";")) {
+          numStr += text[i++];
+        }
         const cmd = i < text.length ? text[i++] : "";
-        if (cmd === "A") cursorLine = Math.max(0, cursorLine - n);
+        if (cmd === "A") {
+          const n = numStr ? parseInt(numStr, 10) : 1;
+          cursorLine = Math.max(0, cursorLine - n);
+        }
+        // All other CSI sequences (color, erase, etc.) are silently consumed.
+      } else if (i < text.length) {
+        i++; // consume the byte after a bare ESC
       }
       continue;
     }
@@ -130,28 +146,33 @@ function DrivePills({ driveHistory, untriedDrives }) {
   );
 }
 
-// ── Item 13: Disc sector map ─────────────────────────────────────────────────
+// ── Disc sector map ──────────────────────────────────────────────────────────
 
 function DiscMap({ rescued, bad, untried, total }) {
   if (!total) return null;
-  const pRescued = (rescued / total) * 100;
-  const pBad     = (bad / total) * 100;
-  const pUntried = (untried / total) * 100;
-  // Render proportionally but give each non-zero area a minimum hairline so
-  // 0.01% bad doesn't vanish entirely.  The rescued bar shrinks to compensate.
-  const MIN_PX = 2; // px minimum for bad / untried when non-zero
+  const pR = rescued / total;
+  const pB = bad / total;
+  const pU = untried / total;
+
+  // Give tiny non-zero segments a minimum visible fraction (0.4% of bar width)
+  // and reduce rescued proportionally so the bar always adds up to 100%.
+  const MIN_FRAC = 0.004;
+  const effB = bad > 0 ? Math.max(pB, MIN_FRAC) : 0;
+  const effU = untried > 0 ? Math.max(pU, MIN_FRAC) : 0;
+  const effR = Math.max(0, 1 - effB - effU);
+
   return (
     <div
-      title={`Rescued ${pRescued.toFixed(2)}% · Bad ${pBad.toFixed(3)}% · Untried ${pUntried.toFixed(2)}%`}
+      title={`Rescued ${(pR * 100).toFixed(2)}% · Bad ${(pB * 100).toFixed(3)}% · Untried ${(pU * 100).toFixed(2)}%`}
       style={{
         height: 8, borderRadius: 4, overflow: "hidden",
         background: "var(--border)", display: "flex",
         marginTop: 6, marginBottom: 2,
       }}
     >
-      <div style={{ width: `${pRescued}%`, minWidth: rescued > 0 ? undefined : 0, background: "#4a9", flexShrink: 1, flexGrow: 0 }} />
-      {bad > 0     && <div style={{ width: `${pBad}%`,     minWidth: MIN_PX, background: "#c44", flexShrink: 0 }} />}
-      {untried > 0 && <div style={{ width: `${pUntried}%`, minWidth: MIN_PX, background: "var(--border-strong, #888)", flexShrink: 0 }} />}
+      {rescued > 0 && <div style={{ flex: effR, background: "#4a9", flexShrink: 0 }} />}
+      {bad > 0     && <div style={{ flex: effB, background: "#c44", flexShrink: 0 }} />}
+      {untried > 0 && <div style={{ flex: effU, background: "var(--border-strong, #888)", flexShrink: 0 }} />}
     </div>
   );
 }
@@ -165,6 +186,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     mapfile_bad_bytes: bad,
     mapfile_untried_bytes: untried,
     mapfile_phase: phase,
+    mapfile_status_char: statusChar,
     mapfile_updated_at: updatedAt,
     mapfile_rescued_at: rescuedAt,
     output_bytes, ddrescue_unreadable_bytes,
@@ -242,11 +264,13 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 6 }}>
           {isFailed
             ? <span style={{ fontWeight: 600, color: "#c33" }}>Run {status}</span>
-            : phaseName(phase) && <span style={{ fontWeight: 600 }}>{phaseName(phase)}</span>
+            : phaseName(phase, statusChar) && <span style={{ fontWeight: 600 }}>{phaseName(phase, statusChar)}</span>
           }
           {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
-          {readRate != null && readRate > 0 && isActive && (
-            <span className="catalogue-dim">{fmtBytesShort(readRate)}/s</span>
+          {readRate != null && isActive && (
+            <span className="catalogue-dim">
+              {readRate > 0 ? `${fmtBytesShort(readRate)}/s` : "0 B/s"}
+            </span>
           )}
           {staleColor && isActive && (
             <span style={{ color: staleColor, fontWeight: staleRed ? 700 : 400 }}>
@@ -282,10 +306,10 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
           />
         )}
 
-        {/* Progress bar */}
+        {/* Progress bar — always green for rescued %; disc map above shows bad/untried */}
         {hasMap && (
           <div style={{ height: 6, background: "var(--border)", borderRadius: 3, overflow: "hidden", marginBottom: 4 }}>
-            <div style={{ height: "100%", width: `${rescuedPct}%`, background: bad > 0 ? "#c44" : "#4a9", borderRadius: 3, transition: "width 0.5s" }} />
+            <div style={{ height: "100%", width: `${rescuedPct}%`, background: "#4a9", borderRadius: 3, transition: "width 0.5s" }} />
           </div>
         )}
 
@@ -344,6 +368,37 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
 
 // ── Main component ───────────────────────────────────────────────────────────
 
+// ── In-page confirmation dialog ───────────────────────────────────────────────
+
+function ConfirmDialog({ title, message, confirmLabel = "Confirm", onConfirm, onCancel, destructive = false }) {
+  return (
+    <div style={{
+      position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 1000,
+      display: "flex", alignItems: "center", justifyContent: "center",
+    }}>
+      <div style={{
+        background: "var(--bg, #1a1a1a)", border: "1px solid var(--border)", borderRadius: 8,
+        padding: "20px 24px", maxWidth: 440, width: "90%", boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
+      }}>
+        <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 10 }}>{title}</div>
+        <div style={{ fontSize: 13, color: "var(--text-muted, #aaa)", marginBottom: 20, lineHeight: 1.5 }}>
+          {message}
+        </div>
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+          <button onClick={onCancel} style={{ padding: "6px 16px", cursor: "pointer" }}>Cancel</button>
+          <button
+            onClick={onConfirm}
+            className={destructive ? "ripping-pause" : "ripping-toggle"}
+            style={{ padding: "6px 16px" }}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function Rescue() {
   const navigate = useNavigate();
   const [status, setStatus] = useState(null);
@@ -353,6 +408,7 @@ export default function Rescue() {
   const [actionPending, setActionPending] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const logRef = useRef(null);
   const logOffsetRef = useRef(0);
   const activeRunIdRef = useRef(null);
@@ -377,14 +433,19 @@ export default function Rescue() {
           if (runId !== null) setOutputOpen(true);
         }
         // Compute read rate from rescued_bytes change between consecutive polls.
+        // Show 0 when rescued_bytes is not increasing (stalled); clear when run ends.
         const run = d.current_run;
         if (run && STATUS_RUNNING.has(run.status) && run.mapfile_rescued_bytes != null) {
           const now = Date.now();
           const prev = prevMapfileRef.current;
-          if (prev != null && run.mapfile_rescued_bytes > prev.rescued_bytes) {
+          if (prev != null) {
             const dt = (now - prev.ts) / 1000;
             if (dt > 0.5) {
-              setReadRate((run.mapfile_rescued_bytes - prev.rescued_bytes) / dt);
+              if (run.mapfile_rescued_bytes > prev.rescued_bytes) {
+                setReadRate((run.mapfile_rescued_bytes - prev.rescued_bytes) / dt);
+              } else {
+                setReadRate(0);
+              }
             }
           }
           prevMapfileRef.current = { rescued_bytes: run.mapfile_rescued_bytes, ts: now };
@@ -475,7 +536,11 @@ export default function Rescue() {
   }
 
   function handleClearFiles() {
-    if (!window.confirm("Delete all rescue files for this disc?")) return;
+    setClearConfirmOpen(true);
+  }
+
+  function handleClearConfirmed() {
+    setClearConfirmOpen(false);
     setActionPending(true);
     api.clearRescueFiles()
       .then(() => fetchStatus())
@@ -486,7 +551,7 @@ export default function Rescue() {
   if (!status) return <div className="catalogue-dim">Loading rescue status…</div>;
 
   const {
-    enabled, disc, current_run, img_exists, rescue_dir,
+    enabled, disc, current_run, img_exists, rescue_img_bytes, rescue_dir,
     rescue_dir_free_gb: free_gb,
     existing_rip_unreadable_bytes, existing_rip_method,
     drive_history, untried_drives,
@@ -539,6 +604,14 @@ export default function Rescue() {
             {ACTION_LABELS.ddrescue}
           </button>
           <button
+            onClick={() => handleStart("retry_bad_sectors")}
+            disabled={anyBusy || !img_exists}
+            title={!img_exists ? "Run ddrescue first to create the image and mapfile" : undefined}
+            className="ripping-toggle"
+          >
+            {ACTION_LABELS.retry_bad_sectors}
+          </button>
+          <button
             onClick={() => handleStart("make_iso_and_replace")}
             disabled={anyBusy || !img_exists}
             title={!img_exists ? "Run ddrescue first to create the image" : undefined}
@@ -550,6 +623,23 @@ export default function Rescue() {
             {ACTION_LABELS.clear_files}
           </button>
         </div>
+      )}
+
+      {/* In-page confirmation for Clear Rescue Files */}
+      {clearConfirmOpen && (
+        <ConfirmDialog
+          title="Clear Rescue Files"
+          message={
+            `Delete the rescue image${rescue_img_bytes != null ? ` (${fmtBytes(rescue_img_bytes)})` : ""}` +
+            ` and mapfile` +
+            (disc?.temp_name ? ` for ${disc.temp_name}` : "") +
+            `? Rescue progress for this disc will be lost.`
+          }
+          confirmLabel="Delete"
+          destructive
+          onConfirm={handleClearConfirmed}
+          onCancel={() => setClearConfirmOpen(false)}
+        />
       )}
 
       {/* Warnings */}

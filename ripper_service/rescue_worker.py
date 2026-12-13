@@ -70,6 +70,7 @@ def _update_rescue_settings(session, cfg: dict) -> None:
         free_value = ""
 
     img_value = ""
+    img_bytes_value = ""
     if dir_value:
         drive = session.scalars(
             sa_select(Drive)
@@ -95,11 +96,16 @@ def _update_rescue_settings(session, cfg: dict) -> None:
                 img_path = Path(dir_value) / f"{disc.id}-{safe_fp}" / f"{disc.id}.img"
                 if img_path.exists():
                     img_value = str(img_path)
+                    try:
+                        img_bytes_value = str(img_path.stat().st_size)
+                    except OSError:
+                        img_bytes_value = ""
 
     for key, value in [
         ("ripper_rescue_dir", dir_value),
         ("ripper_rescue_free_gb", free_value),
         ("ripper_rescue_img", img_value),
+        ("ripper_rescue_img_bytes", img_bytes_value),
     ]:
         setting = session.get(Setting, key)
         if setting:
@@ -246,6 +252,9 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
     Status values: '+' = rescued, '-' = bad, '?' = non-tried (untried),
     '/' = non-trimmed, '*' = non-scraped.  All non-'+'/'-' statuses count
     as untried for the "bytes still to try" display.
+
+    The mapfile status line format is: <pos> <status_char> <pass_num>
+    where status_char is one of: ? * / - + (current operation).
     """
     try:
         with open(map_path, "r", errors="replace") as f:
@@ -258,6 +267,7 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
     bad_bytes = 0
     untried_bytes = 0
     phase = None
+    status_char = None
     status_line_seen = False
 
     for line in lines:
@@ -273,6 +283,9 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
                 phase = str(int(parts[2]))
             except (ValueError, IndexError):
                 pass
+            # parts[1] is the current operation status character
+            if len(parts[1]) == 1 and parts[1] in "?*/-+":
+                status_char = parts[1]
             continue
         try:
             size = int(parts[1], 16)
@@ -296,6 +309,7 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
         "bad_bytes": bad_bytes,
         "untried_bytes": untried_bytes,
         "phase": phase,
+        "status_char": status_char,
     }
 
 
@@ -315,6 +329,7 @@ def _update_mapfile_progress(run_id: int, map_path: Path, session_factory) -> No
             run.mapfile_bad_bytes = info["bad_bytes"]
             run.mapfile_untried_bytes = info["untried_bytes"]
             run.mapfile_phase = info["phase"]
+            run.mapfile_status_char = info["status_char"]
             run.mapfile_updated_at = now
             # Track when rescued bytes last increased for stall detection.
             if info["rescued_bytes"] > prev_rescued or run.mapfile_rescued_at is None:
@@ -329,9 +344,10 @@ def _update_mapfile_progress(run_id: int, map_path: Path, session_factory) -> No
 def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
     """Update the DB log tail and total-bytes counter from the current log file.
 
-    Reads the whole file so log_total_bytes is accurate — ddrescue output is
-    mostly repeated \r-overwritten progress lines, so the actual disk size stays
-    manageable (a few hundred KB even for multi-hour runs).
+    Stores raw bytes (no CR/ANSI processing) so the UI's terminal emulator
+    can apply ESC[nA cursor-up and \\r overwrite correctly.  ddrescue output
+    is mostly repeated \\r + ESC-cursor-up status blocks, so the raw file stays
+    under a few hundred KB even for multi-hour runs.
     """
     if not log_path.exists():
         return
@@ -339,9 +355,9 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
     try:
         with open(log_path, "rb") as f:
             raw = f.read()
-        all_clean = _process_cr(raw.decode("utf-8", errors="replace"))
-        total_chars = len(all_clean)
-        tail = all_clean[-LOG_TAIL_BYTES:] if total_chars > LOG_TAIL_BYTES else all_clean
+        text = raw.decode("utf-8", errors="replace")
+        total_chars = len(text)
+        tail = text[-LOG_TAIL_BYTES:] if total_chars > LOG_TAIL_BYTES else text
         run = session.get(RescueRun, run_id)
         if run:
             run.log = tail
@@ -621,6 +637,15 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                             iso_path_result = img_path.relative_to(Path(rescue_dir))
                         except ValueError:
                             iso_path_result = img_path
+
+                elif action == "retry_bad_sectors":
+                    img_path = work_folder / f"{disc.id}.img"
+                    map_path = work_folder / f"{disc.id}.map"
+                    ok = _action_retry_bad_sectors(
+                        run_id, device_path, img_path, map_path,
+                        log_file, session_factory, cancelled,
+                    )
+                    final_status = "done" if ok else "failed"
 
                 elif action == "make_iso_and_replace":
                     img_path = work_folder / f"{disc.id}.img"
@@ -1042,16 +1067,18 @@ def _action_ddrescue(
     session_factory,
     cancelled: threading.Event,
 ) -> bool:
-    """CSS unlock + two-pass ddrescue (fast + scrape).  Mapfile always preserved.
+    """CSS unlock + two-pass ddrescue (fast copy + scrape, no retries).
+
+    Pass 1: -n (no scrape/trim), fast copy of readable sectors.
+    Pass 2: -d -r0 (direct I/O scrape, zero retries on bad sectors).
+    Use the separate "retry_bad_sectors" action for explicit retries (-r3).
 
     CSS unlock: makemkvcon -r info disc:N authenticates the drive so ddrescue
-    can read CSS-scrambled sectors without getting "Invalid field in CDB" errors.
-
-    -b 2048 is required for optical media: without it direct I/O raises
-    "Unaligned read error" because the kernel defaults to 512-byte sectors.
+    can read CSS-scrambled sectors without "Invalid field in CDB" errors.
+    -b 2048 is required for optical media (kernel default is 512-byte sectors).
     --mapfile-interval=10 keeps the mapfile fresh for the progress panel.
-    A non-zero exit code from either pass is treated as a hard failure;
-    ddrescuelog -t summary is logged after each pass for visibility.
+    ddrescue_unreadable_bytes is written on success, failure, AND cancellation
+    so drive pills always show the real figure.
     """
     # CSS unlock via MakeMKV drive info scan.
     disc_idx = None
@@ -1067,13 +1094,14 @@ def _action_ddrescue(
             run_id, css_cmd, log_file, session_factory, cancelled,
         )
         if was_cancelled:
+            _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
             return False
         if css_rc != 0:
             _write_log_line(log_file, f"Warning: CSS unlock exited with rc={css_rc} (continuing)")
     else:
         _write_log_line(log_file, "Warning: CSS unlock skipped (drive index not found)")
 
-    _write_log_line(log_file, f"\n=== ddrescue pass 1 (fast) {device_path} -> {img_path} ===")
+    _write_log_line(log_file, f"\n=== ddrescue pass 1 (fast copy) {device_path} -> {img_path} ===")
     cmd1 = [
         "ddrescue", "-b", "2048", "-n", "--mapfile-interval=10",
         str(device_path), str(img_path), str(map_path),
@@ -1083,15 +1111,17 @@ def _action_ddrescue(
         output_bytes_path=img_path, map_path=map_path,
     )
     if was_cancelled:
+        _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
     _run_ddrescuelog_summary(map_path, log_file)
     if rc1 != 0:
         _write_log_line(log_file, f"\nERROR: ddrescue pass 1 failed (rc={rc1})")
+        _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
 
-    _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r3) {device_path} -> {img_path} ===")
+    _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r0) {device_path} -> {img_path} ===")
     cmd2 = [
-        "ddrescue", "-b", "2048", "-d", "-r3", "--mapfile-interval=10",
+        "ddrescue", "-b", "2048", "-d", "-r0", "--mapfile-interval=10",
         str(device_path), str(img_path), str(map_path),
     ]
     rc2, was_cancelled2 = _stream_subprocess(
@@ -1099,29 +1129,59 @@ def _action_ddrescue(
         output_bytes_path=img_path, map_path=map_path,
     )
     if was_cancelled2:
+        _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
     _run_ddrescuelog_summary(map_path, log_file)
     if rc2 != 0:
         _write_log_line(log_file, f"\nERROR: ddrescue pass 2 failed (rc={rc2})")
+        _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
 
     _write_log_line(log_file, f"ddrescue completed successfully (pass 1 rc={rc1}, pass 2 rc={rc2})")
+    _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+    return True
 
-    # Write unreadable bytes from final mapfile.
-    mapfile_info = _parse_mapfile(map_path)
-    if mapfile_info:
-        unreadable = mapfile_info["total_bytes"] - mapfile_info["rescued_bytes"]
-        sess = session_factory()
-        try:
-            rr = sess.get(RescueRun, run_id)
-            if rr:
-                rr.ddrescue_unreadable_bytes = unreadable
-                sess.commit()
-        except Exception:
-            logger.warning("Failed to write ddrescue_unreadable_bytes for run %s", run_id, exc_info=True)
-        finally:
-            sess.close()
 
+def _action_retry_bad_sectors(
+    run_id: int,
+    device_path: str,
+    img_path: Path,
+    map_path: Path,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+) -> bool:
+    """Single-pass ddrescue retry on bad sectors using the existing mapfile.
+
+    Runs: ddrescue -b 2048 -d -r3 --mapfile-interval=10 <device> <img> <map>
+    Requires the mapfile from a prior ddrescue run to already exist.
+    ddrescue_unreadable_bytes is updated on completion, failure, and cancellation.
+    """
+    if not map_path.exists():
+        _write_log_line(log_file, "ERROR: no mapfile found — run ddrescue first to create one")
+        return False
+    if not img_path.exists():
+        _write_log_line(log_file, "ERROR: no image file found — run ddrescue first to create one")
+        return False
+
+    _write_log_line(log_file, f"\n=== ddrescue retry bad sectors (-d -r3) {device_path} -> {img_path} ===")
+    cmd = [
+        "ddrescue", "-b", "2048", "-d", "-r3", "--mapfile-interval=10",
+        str(device_path), str(img_path), str(map_path),
+    ]
+    rc, was_cancelled = _stream_subprocess(
+        run_id, cmd, log_file, session_factory, cancelled,
+        output_bytes_path=img_path, map_path=map_path,
+    )
+    _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+    if was_cancelled:
+        return False
+    _run_ddrescuelog_summary(map_path, log_file)
+    if rc != 0:
+        _write_log_line(log_file, f"\nERROR: retry failed (rc={rc})")
+        return False
+
+    _write_log_line(log_file, "ddrescue retry completed successfully")
     return True
 
 

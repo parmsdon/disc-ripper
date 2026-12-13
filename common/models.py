@@ -448,6 +448,8 @@ class RescueRun(Base):
     mapfile_untried_bytes  = Column(BigInteger, nullable=True)
     # pass number as string ("1", "2", …)
     mapfile_phase          = Column(String(20), nullable=True)
+    # current status character from mapfile status line (?, *, /, -, +)
+    mapfile_status_char    = Column(String(2), nullable=True)
     mapfile_updated_at     = Column(DateTime, nullable=True)
     # Last time rescued_bytes increased — used for stall detection.
     mapfile_rescued_at     = Column(DateTime, nullable=True)
