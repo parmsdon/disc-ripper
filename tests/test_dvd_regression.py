@@ -1601,7 +1601,8 @@ def test_rescue_log_api_db_only_file_missing(flask_client):
         f"DB log must be returned; got: {data['text']!r}"
     )
     assert data["done"] is True
-    assert data["offset"] > 0, "offset must advance past the returned content"
+    assert data["reset"] is True, "API must always return reset=True"
+    assert data["offset"] == 0, "API always returns offset=0 (full-replace model)"
 
 
 # ---------------------------------------------------------------------------
@@ -1636,20 +1637,20 @@ def test_rescue_log_api_db_only_no_rescue_dir(flask_client):
     session.flush()
 
     with app.test_client() as c:
-        # First fetch returns full content.
+        # Both requests return full log with reset=True regardless of offset.
         r1 = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=0")
         assert r1.status_code == 200, r1.data
         d1 = r1.get_json()
         assert "FATAL" in d1["text"]
         assert d1["done"] is True
-        full_offset = d1["offset"]
-        assert full_offset == len(log_content.encode())
+        assert d1["reset"] is True, "API always returns reset=True"
+        assert d1["offset"] == 0, "API always returns offset=0"
 
-        # Second fetch at full offset returns empty text.
-        r2 = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset={full_offset}")
+        # Second request with arbitrary offset still returns full log.
+        r2 = c.get(f"/api/rescue/log?run_id={rescue_run.id}&offset=99999")
         d2 = r2.get_json()
-        assert d2["text"] == ""
-        assert d2["offset"] == full_offset
+        assert "FATAL" in d2["text"]
+        assert d2["reset"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -2890,20 +2891,14 @@ def test_rescue_eligible_despite_queued_rerip(flask_client):
 # ---------------------------------------------------------------------------
 
 def test_rescue_log_reset_recovery(flask_client):
-    """When the DB log window has scrolled past the client's stored offset,
-    the API must return reset=True with the full current window so the client
-    can replace its content rather than freezing.
+    """The API always returns reset=True with the full rendered log regardless
+    of the offset parameter.  This replaced the old incremental window model
+    which required clients to track offsets and handle window-scroll resets.
 
-    The test simulates this by writing a run with log_total_bytes > LOG_TAIL_BYTES:
-      - run.log = last 50_000 chars of a 90_000-char stream
-      - run.log_total_bytes = 90_000
-      - client requests offset=10_000 (inside the first window, now gone)
-      → reset=True, text = full current window, offset = 90_000
-    Then with offset=90_000 (at the end of the window):
-      → reset=False, text = "", offset = 90_000  (nothing new)
+    Both a fresh request (offset=0) and a stale request (offset=99999) must
+    return reset=True with the full log text.
     """
     client, session, factory, drive_id, cfg_orig, root = flask_client
-    app = client.application
 
     disc = make_disc(session, drive_id, fingerprint="fp-log64")
     run = RescueRun(
@@ -2913,32 +2908,23 @@ def test_rescue_log_reset_recovery(flask_client):
     session.add(run)
     session.flush()
 
-    LOG_TAIL = 50_000
-    TOTAL    = 90_000
-    # Craft a window that is exactly LOG_TAIL chars: 'A' * LOG_TAIL
-    window_text = "A" * LOG_TAIL
-    run.log = window_text
-    run.log_total_bytes = TOTAL
+    log_text = "=== ddrescue pass 1 ===\n     ipos: 1024 MB, non-tried: 3656 MB\n"
+    run.log = log_text
     session.commit()
 
-    # 1. Client at offset=10_000 → inside first window (chars 0–50_000),
-    #    but that window is gone; current window covers chars 40_000–90_000.
-    #    window_start = 90_000 - 50_000 = 40_000 > 10_000 → reset.
-    resp = client.get(f"/api/rescue/log?run_id={run.id}&offset=10000")
+    # Fresh request (offset=0) → reset=True, full log.
+    resp = client.get(f"/api/rescue/log?run_id={run.id}&offset=0")
     assert resp.status_code == 200
     d = resp.get_json()
     assert d["reset"] is True, f"Expected reset=True; got {d}"
-    assert d["text"] == window_text, "reset response must contain the full current window"
-    assert d["offset"] == TOTAL, f"offset must be {TOTAL}; got {d['offset']}"
-    assert d["total_bytes"] == TOTAL
+    assert "1024 MB" in d["text"], f"Full log must be returned; got {d['text']!r}"
 
-    # 2. Client now at offset=TOTAL → no new content, no reset.
-    resp2 = client.get(f"/api/rescue/log?run_id={run.id}&offset={TOTAL}")
+    # Stale client (offset=99999) → still reset=True, still full log.
+    resp2 = client.get(f"/api/rescue/log?run_id={run.id}&offset=99999")
     assert resp2.status_code == 200
     d2 = resp2.get_json()
-    assert d2["reset"] is False, f"Expected reset=False for up-to-date client; got {d2}"
-    assert d2["text"] == "", f"Expected empty text; got {d2['text']!r}"
-    assert d2["offset"] == TOTAL
+    assert d2["reset"] is True, f"Stale offset must still return reset=True; got {d2}"
+    assert "1024 MB" in d2["text"], f"Full log must be returned for stale offset; got {d2['text']!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -3423,19 +3409,18 @@ def test_rescue_mapfile_status_char_parsed(db):
 
     session, factory, drive_id, cfg, root = db
 
+    # Known chars, plus an unexpected one (should still be stored verbatim).
     test_cases = [
-        ("?", "copying"),
-        ("*", "trimming"),
-        ("/", "scraping"),
-        ("-", "retrying"),
-        ("+", "finished"),
+        ("?", "question"),
+        ("*", "star"),
+        ("/", "slash"),
+        ("-", "dash"),
+        ("+", "plus"),
+        ("T", "T"),  # unknown char from hypothetical future ddrescue version
     ]
 
-    # Map special chars to safe filenames (/, - are invalid in paths)
-    char_names = {"?": "question", "*": "star", "/": "slash", "-": "dash", "+": "plus"}
     with tempfile.TemporaryDirectory() as tmpdir:
-        for char, label in test_cases:
-            safe = char_names[char]
+        for char, safe in test_cases:
             map_path = Path(tmpdir) / f"disc_{safe}.map"
             map_path.write_text(
                 "# GNU ddrescue mapfile\n"
@@ -3445,7 +3430,7 @@ def test_rescue_mapfile_status_char_parsed(db):
             info = _parse_mapfile(map_path)
             assert info is not None, f"_parse_mapfile returned None for status_char={char!r}"
             assert info["status_char"] == char, (
-                f"Expected status_char={char!r} ({label}); got {info['status_char']!r}"
+                f"Expected status_char={char!r}; got {info['status_char']!r}"
             )
 
 
@@ -3489,20 +3474,20 @@ def test_rescue_mapfile_status_char_written(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 75: _refresh_db_log stores raw bytes, no _process_cr applied
+# Scenario 75: _refresh_db_log applies VT100 rendering before storing
 # ---------------------------------------------------------------------------
 
-def test_rescue_log_raw_no_cr_processing(db):
-    """_refresh_db_log must store the raw log content without applying
-    _process_cr so the UI's terminal emulator can handle \\r and ESC[nA.
-    If _process_cr were applied, ESC sequences interleaved with \\r would
-    cause ddrescue status blocks to repeat (1500+ lines).
+def test_rescue_log_vt100_applied(db):
+    """_refresh_db_log must apply _apply_vt100 so the stored log is clean
+    rendered text with no ESC sequences.  ddrescue uses ESC[A×6 to overwrite
+    its 6-line status block; without rendering the UI would accumulate hundreds
+    of repeated copies (one per ddrescue update interval).
     """
     from ripper_service.rescue_worker import _refresh_db_log
 
     session, factory, drive_id, cfg, root = db
 
-    disc = make_disc(session, drive_id, fingerprint="fp-raw75")
+    disc = make_disc(session, drive_id, fingerprint="fp-vt75")
     run = RescueRun(
         disc_id=disc.id, action="ddrescue", status="running",
         env="test", created_at=naive_utcnow(),
@@ -3510,22 +3495,23 @@ def test_rescue_log_raw_no_cr_processing(db):
     session.add(run)
     session.flush()
 
-    # Raw ddrescue log: a status block followed by an ESC[5A cursor-up update.
+    # ddrescue-style log: 2-line header, 6-line status block updated twice.
     raw_log = (
         "=== ddrescue pass 1 ===\n"
-        "Current status\n"
-        "ipos:         0 B,   non-tried:   4680 MB\n"
-        "opos:         0 B,    errors:       0\n"
-        "non-trimmed:         0 B\n"
-        "non-scraped:         0 B\n"
-        "  rescued:         0 B,  isize:   4680 MB\n"
-        # Cursor-up 5 lines, then overwrite the 5 status lines
-        "\r\033[5A"
-        "ipos:   512 MB,   non-tried:   4168 MB\n"
-        "opos:   512 MB,    errors:       0\n"
-        "non-trimmed:         0 B\n"
-        "non-scraped:         0 B\n"
-        "  rescued:   512 MB,  isize:   4680 MB\n"
+        "GNU ddrescue ready\n"
+        "     ipos:         0 B,   non-tried:   4680 MB,   current rate:       0 B/s\n"
+        "     opos:         0 B,   non-scraped:      0 B,   average rate:       0 B/s\n"
+        " non-tried:   4680 MB,  bad-sector:        0 B,     error rate:       0 B/s\n"
+        "   rescued:         0 B,   bad areas:          0,       run time:          0s\n"
+        " pct rescued:    0.00%, read errors:          0, remaining time:      1h 18m\n"
+        "                                time since last successful read:          0s\n"
+        "\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A"
+        "     ipos:   512 MB,   non-tried:   4168 MB,   current rate:  10240 kB/s\n"
+        "     opos:   512 MB,   non-scraped:      0 B,   average rate:   8192 kB/s\n"
+        " non-tried:   4168 MB,  bad-sector:        0 B,     error rate:       0 B/s\n"
+        "   rescued:   512 MB,   bad areas:          0,       run time:         52s\n"
+        " pct rescued:   10.94%, read errors:          0, remaining time:      7m 00s\n"
+        "                                time since last successful read:          0s\n"
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -3537,67 +3523,73 @@ def test_rescue_log_raw_no_cr_processing(db):
     run_after = session.get(RescueRun, run.id)
     stored = run_after.log or ""
 
-    # The raw ESC sequence must be present in the stored log —
-    # _process_cr would have stripped it via carriage-return processing.
-    assert "\x1b[5A" in stored, (
-        "ESC[5A must be preserved in stored log (no _process_cr applied); "
+    # ESC sequences must be GONE — VT100 was applied server-side.
+    assert "\x1b" not in stored, (
+        "ESC bytes must not appear in stored log after VT100 rendering; "
         f"stored log starts: {stored[:200]!r}"
     )
-    # The \\r before ESC[5A must also be present.
-    assert "\r" in stored, (
-        "\\r must be preserved in stored log; found: "
-        + ("yes" if "\r" in stored else "no")
+    # The status block must show the UPDATED values (512 MB, not 0 B).
+    assert "512 MB" in stored, (
+        f"Rendered log must contain the latest status values; got:\n{stored}"
+    )
+    # The header lines are preserved; only the status block is collapsed to one copy.
+    line_count = len(stored.splitlines())
+    assert line_count <= 10, (
+        f"Rendered log must have at most 10 lines (header + one status block); "
+        f"got {line_count} lines:\n{stored}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Scenario 76: applyTerminalChunk handles \\r + ESC[nA ddrescue log updates
+# Scenario 76: _apply_vt100 collapses ESC[nA cursor-up status blocks
 # ---------------------------------------------------------------------------
-# (Tested in JS; this Python test verifies the fixture used in the JS test
-#  is well-formed and matches the expected final state.)
-# The actual applyTerminalChunk function lives in Rescue.jsx, so we test the
-# Python-side invariants: given a ddrescue log with \\r + ESC[nA sequences,
-# the raw log must NOT be passed through _process_cr (verified by scenario 75),
-# and the fixture demonstrates the escape sequence format.
 
-def test_rescue_terminal_emulation_fixture():
-    """Verify the ddrescue ESC-sequence format used in the terminal emulation.
+def test_rescue_apply_vt100_collapses_status_blocks():
+    """_apply_vt100 must apply ESC[nA cursor-up and \\r overwrite, producing
+    a single rendered status block rather than accumulated repeated copies.
 
-    The status line update sequence in ddrescue is:
-      \\r  — go to column 0 of current line
-      ESC[nA — move cursor up n lines
-    After which the cursor is positioned at the start of the status block.
+    This is the core fix for the 'output pane grows to 500+ lines' bug:
+    ddrescue emits ESC[A×6 to overwrite its 6-line status block in place;
+    without server-side rendering, the UI accumulated one new copy per update.
     """
-    # Simulate a 5-line status block being updated twice.
-    # Initial block at lines 2-6 (0-indexed).
-    initial = (
-        "=== start ===\n"              # line 0
-        "Press Ctrl-C to interrupt\n"  # line 1
-        "ipos:    0 MB, non-tried: 100 MB\n"  # line 2
-        "opos:    0 MB, errors: 0\n"           # line 3
-        "non-trimmed: 0 B\n"                   # line 4
-        "non-scraped: 0 B\n"                   # line 5
-        "  rescued: 0 MB, isize: 100 MB\n"     # line 6
-    )
-    # Update: cursor at line 7 (after last \\n), \\r → col=0, ESC[5A → up 5 to line 2.
-    update = (
-        "\r\x1b[5A"
-        "ipos:   50 MB, non-tried:  50 MB\n"
-        "opos:   50 MB, errors: 0\n"
-        "non-trimmed: 0 B\n"
-        "non-scraped: 0 B\n"
-        "  rescued: 50 MB, isize: 100 MB\n"
-    )
-    full_log = initial + update
+    from ripper_service.rescue_worker import _apply_vt100
 
-    # The raw log is what gets stored after the fix (no _process_cr).
-    assert "\x1b[5A" in full_log, "ESC[5A must be in the fixture"
-    assert "\r" in full_log, "\\r must be in the fixture"
+    # Realistic ddrescue format: 6-line status block updated 3 times via ESC[A×6.
+    header = "=== ddrescue pass 1 (fast copy) /dev/sr0 -> disc.img ===\n"
+    def status_block(rescued_mb, non_tried_mb, pct, rate, run_time):
+        return (
+            f"     ipos:   {rescued_mb:>4} MB, non-trimmed:        0 B,   current rate: {rate:>6} kB/s\n"
+            f"     opos:   {rescued_mb:>4} MB, non-scraped:        0 B,   average rate: {rate:>6} kB/s\n"
+            f" non-tried: {non_tried_mb:>5} MB,  bad-sector:        0 B,     error rate:       0 B/s\n"
+            f"   rescued:   {rescued_mb:>4} MB,   bad areas:          0,       run time: {run_time}\n"
+            f" pct rescued:  {pct:>5}%, read errors:          0, remaining time:        n/a\n"
+            f"                                time since last successful read:          0s\n"
+        )
+    ESC_UP6 = "\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A"
 
-    # Verify line counts: initial has 7 lines (indices 0-6), update targets lines 2-6.
-    lines = initial.split("\n")
-    # After split: ["=== start ===", "Press...", "ipos:...", ..., "  rescued...", ""]
-    assert len(lines) == 8, f"Initial block split into {len(lines)} parts (expected 8)"
+    raw = (
+        header
+        + status_block(0,    4680, " 0.00",      0, "    0s")
+        + ESC_UP6
+        + status_block(512,  4168, "10.94",  10240, "   52s")
+        + ESC_UP6
+        + status_block(1024, 3656, "21.88",  10240, " 1m 44s")
+    )
+
+    rendered = _apply_vt100(raw)
+    lines = rendered.splitlines()
+
+    # Header line is preserved; status block collapsed to its final state only.
+    assert lines[0].startswith("=== ddrescue"), f"First line must be header; got: {lines[0]!r}"
+    assert len(lines) <= 8, (
+        f"Rendered output must have at most 8 lines (1 header + 6 status + 1 empty); "
+        f"got {len(lines)}:\n{rendered}"
+    )
+    # Only the LATEST values must appear (1024 MB, not 0 or 512).
+    assert "1024" in rendered, f"Rendered output must show latest rescued value (1024 MB):\n{rendered}"
+    assert "21.88" in rendered, f"Rendered output must show latest pct (21.88%):\n{rendered}"
+    # No ESC sequences in output.
+    assert "\x1b" not in rendered, f"Rendered output must not contain ESC sequences"
 
 
 # ---------------------------------------------------------------------------
@@ -3695,3 +3687,121 @@ def test_rescue_start_accepts_retry_bad_sectors(flask_client):
     assert created_run.action == "retry_bad_sectors", (
         f"Expected action='retry_bad_sectors'; got {created_run.action!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 79: drive_history includes the currently running drive's pill
+# ---------------------------------------------------------------------------
+
+def test_rescue_drive_history_includes_running_drive(flask_client):
+    """GET /api/rescue/status must include the drive that is currently running
+    a ddrescue job in drive_history with run_status='running' and is_running=True.
+    Previously only completed/failed/cancelled runs were included, leaving the
+    active drive with no pill.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, RescueRun
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    dev_drive = Drive(device_path="/dev/sr_hist79", label="Drive 79",
+                      active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-hist79", quality="dirty")
+
+    # Ensure ripping is stopped and ripper has rescue_dir configured.
+    from common.models import Setting
+    s = session.scalar(select(Setting).where(Setting.key == "ripping_enabled"))
+    if s:
+        s.value = "false"
+    else:
+        session.add(Setting(key="ripping_enabled", value="false"))
+    for key, val in [("ripper_rescue_dir", "/tmp/rescue_test79"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    # Create a running ddrescue run on Drive 79.
+    running_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        drive_label="Drive 79", env="dev", created_at=naive_utcnow(),
+    )
+    session.add(running_run)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    drive_history = data.get("drive_history", [])
+    running_entries = [h for h in drive_history if h.get("is_running")]
+    assert running_entries, (
+        f"drive_history must include the running drive; got: {drive_history}"
+    )
+    entry = running_entries[0]
+    assert entry["drive_label"] == "Drive 79", f"Wrong drive label: {entry}"
+    assert entry["run_status"] == "running", f"run_status must be 'running'; got {entry}"
+    assert entry["is_current_drive"] is True, f"is_current_drive must be True; got {entry}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 80: rescue_log endpoint always returns rendered log with reset=True
+# ---------------------------------------------------------------------------
+
+def test_rescue_log_always_reset(flask_client):
+    """GET /api/rescue/log must always return reset=True with the full
+    rendered log, regardless of the offset parameter.  The server renders
+    ESC sequences on-the-fly for backward compatibility with old rippers.
+    """
+    from api.app import create_app as _mk_app
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    disc = make_disc(session, drive_id, fingerprint="fp-log80")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    # Store a log that still has raw ESC sequences (legacy ripper format).
+    raw_with_esc = (
+        "=== ddrescue pass 1 ===\n"
+        "     ipos:   512 MB, non-tried: 4168 MB\n"
+        "\x1b[A"
+        "     ipos:  1024 MB, non-tried: 3656 MB\n"
+    )
+    run.log = raw_with_esc
+    session.add(run)
+    session.flush()
+
+    with app.test_client() as c:
+        # offset=99999 would be out of range if using old window logic; now ignored.
+        resp = c.get(f"/api/rescue/log?run_id={run.id}&offset=99999")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert data["reset"] is True, f"reset must always be True; got {data}"
+    assert "\x1b" not in data["text"], (
+        f"API must render ESC sequences before serving; got: {data['text']!r}"
+    )
+    # Latest value (1024 MB) must appear in rendered output.
+    assert "1024" in data["text"], f"Rendered text must contain latest value: {data['text']!r}"

@@ -10,8 +10,8 @@ poll loop.  It handles:
 
 Log handling:
 - Full raw stdout+stderr written to <rescue_dir>/<disc_id>-<fp>/run_<id>.log
-- DB column rescue_runs.log holds the last LOG_TAIL_BYTES of CR-processed output
-- UI uses GET /api/rescue/log?run_id=N&offset=M to fetch incrementally from file
+- DB column rescue_runs.log holds the VT100-rendered tail (ESC[nA and \\r applied)
+- UI fetches GET /api/rescue/log?run_id=N; server always returns the full rendered log
 """
 
 import logging
@@ -224,6 +224,65 @@ def _process_cr(text: str) -> str:
     return '\n'.join(result)
 
 
+def _apply_vt100(text: str) -> str:
+    """Apply ESC[nA cursor-up and \\r terminal emulation; return rendered text.
+
+    Processes the last raw chunk of a ddrescue log file and returns clean
+    plain-text suitable for direct display.  ddrescue uses ESC[A×6 to
+    overwrite the previous 6-line status block in place; this collapses
+    those updates so the UI sees a single current status block rather than
+    hundreds of repeated copies.
+    """
+    lines: list[str] = []
+    cursor_line = 0
+    cursor_col = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '\r':
+            cursor_col = 0
+            i += 1
+            continue
+        if ch == '\n':
+            cursor_line += 1
+            cursor_col = 0
+            if cursor_line >= len(lines):
+                lines.append('')
+            i += 1
+            continue
+        if ch == '\x1b':
+            i += 1
+            if i < len(text) and text[i] == '[':
+                i += 1
+                num_str = ''
+                while i < len(text) and (text[i].isdigit() or text[i] == ';'):
+                    num_str += text[i]
+                    i += 1
+                cmd = text[i] if i < len(text) else ''
+                if i < len(text):
+                    i += 1
+                if cmd == 'A':
+                    n = int(num_str) if num_str else 1
+                    cursor_line = max(0, cursor_line - n)
+                # All other CSI sequences (colour, erase, etc.) are silently consumed.
+            elif i < len(text):
+                i += 1  # consume the byte after a bare ESC
+            continue
+        while len(lines) <= cursor_line:
+            lines.append('')
+        line = lines[cursor_line]
+        if cursor_col >= len(line):
+            lines[cursor_line] = line + ' ' * (cursor_col - len(line)) + ch
+        else:
+            lines[cursor_line] = line[:cursor_col] + ch + line[cursor_col + 1:]
+        cursor_col += 1
+        i += 1
+    # Drop trailing blank lines (arise from final \\n in the log).
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return '\n'.join(lines)
+
+
 def _update_output_bytes(run_id: int, path: Path, session_factory) -> None:
     """Write current file size of path to rescue_runs.output_bytes."""
     try:
@@ -283,8 +342,9 @@ def _parse_mapfile(map_path: Path) -> "dict | None":
                 phase = str(int(parts[2]))
             except (ValueError, IndexError):
                 pass
-            # parts[1] is the current operation status character
-            if len(parts[1]) == 1 and parts[1] in "?*/-+":
+            # parts[1] is the current operation status character — accept any
+            # single char so unexpected ddrescue versions still populate the field.
+            if len(parts[1]) == 1:
                 status_char = parts[1]
             continue
         try:
@@ -342,12 +402,13 @@ def _update_mapfile_progress(run_id: int, map_path: Path, session_factory) -> No
 
 
 def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
-    """Update the DB log tail and total-bytes counter from the current log file.
+    """Update the DB log from the current log file.
 
-    Stores raw bytes (no CR/ANSI processing) so the UI's terminal emulator
-    can apply ESC[nA cursor-up and \\r overwrite correctly.  ddrescue output
-    is mostly repeated \\r + ESC-cursor-up status blocks, so the raw file stays
-    under a few hundred KB even for multi-hour runs.
+    Applies _apply_vt100 to the last LOG_TAIL_BYTES of the raw log so the
+    DB stores clean rendered text.  ddrescue uses ESC[A×6 to overwrite its
+    6-line status block in place; rendering server-side collapses those
+    updates to a single current state rather than thousands of repeated lines.
+    log_total_bytes keeps the original raw-file size for diagnostics.
     """
     if not log_path.exists():
         return
@@ -355,12 +416,13 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
     try:
         with open(log_path, "rb") as f:
             raw = f.read()
-        text = raw.decode("utf-8", errors="replace")
-        total_chars = len(text)
-        tail = text[-LOG_TAIL_BYTES:] if total_chars > LOG_TAIL_BYTES else text
+        raw_text = raw.decode("utf-8", errors="replace")
+        total_chars = len(raw_text)
+        tail = raw_text[-LOG_TAIL_BYTES:] if total_chars > LOG_TAIL_BYTES else raw_text
+        rendered = _apply_vt100(tail)
         run = session.get(RescueRun, run_id)
         if run:
-            run.log = tail
+            run.log = rendered
             run.log_total_bytes = total_chars
             session.commit()
     except Exception:

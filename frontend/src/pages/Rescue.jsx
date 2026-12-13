@@ -60,56 +60,7 @@ function fmtDuration(ms) {
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
-// Apply a chunk of raw terminal output to state.
-// Handles \r, \n, ESC[nA cursor-up, strips other ANSI.
-function applyTerminalChunk(state, text) {
-  const lines = state.lines.slice();
-  let { cursorLine, cursorCol } = state;
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\r") { cursorCol = 0; i++; continue; }
-    if (ch === "\n") {
-      cursorLine++;
-      cursorCol = 0;
-      if (cursorLine >= lines.length) lines.push("");
-      i++;
-      continue;
-    }
-    if (ch === "\x1b") {
-      i++;
-      if (i < text.length && text[i] === "[") {
-        i++;
-        // Read parameter bytes (digits and semicolons; semicolons separate params)
-        let numStr = "";
-        while (i < text.length && (text[i] >= "0" && text[i] <= "9" || text[i] === ";")) {
-          numStr += text[i++];
-        }
-        const cmd = i < text.length ? text[i++] : "";
-        if (cmd === "A") {
-          const n = numStr ? parseInt(numStr, 10) : 1;
-          cursorLine = Math.max(0, cursorLine - n);
-        }
-        // All other CSI sequences (color, erase, etc.) are silently consumed.
-      } else if (i < text.length) {
-        i++; // consume the byte after a bare ESC
-      }
-      continue;
-    }
-    while (lines.length <= cursorLine) lines.push("");
-    const line = lines[cursorLine];
-    if (cursorCol >= line.length) {
-      lines[cursorLine] = line + " ".repeat(cursorCol - line.length) + ch;
-    } else {
-      lines[cursorLine] = line.substring(0, cursorCol) + ch + line.substring(cursorCol + 1);
-    }
-    cursorCol++;
-    i++;
-  }
-  return { lines, cursorLine, cursorCol };
-}
-
-// ── Item 4: Drive pills ──────────────────────────────────────────────────────
+// ── Drive pills ──────────────────────────────────────────────────────────────
 
 function DrivePills({ driveHistory, untriedDrives }) {
   if (!driveHistory?.length && !untriedDrives?.length) return null;
@@ -118,13 +69,15 @@ function DrivePills({ driveHistory, untriedDrives }) {
       {(driveHistory || []).map((h) => {
         const bad = h.unreadable_bytes;
         // null means no figure was recorded — never show as "clean"
-        const badStr = h.run_status === "failed"
-          ? "failed"
-          : bad == null
-            ? "unknown"
-            : bad === 0
-              ? "clean"
-              : `${fmtBytesShort(bad)} bad`;
+        const badStr = h.is_running
+          ? "running"
+          : h.run_status === "failed"
+            ? "failed"
+            : bad == null
+              ? "unknown"
+              : bad === 0
+                ? "clean"
+                : `${fmtBytesShort(bad)} bad`;
         const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""} · ${badStr}`;
         return (
           <span
@@ -410,11 +363,11 @@ export default function Rescue() {
   const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const logRef = useRef(null);
-  const logOffsetRef = useRef(0);
+  const logOffsetRef = useRef(0); // 0 = not fetched yet; 1 = fetched (stops polling when done)
   const activeRunIdRef = useRef(null);
-  const termStateRef = useRef({ lines: [], cursorLine: 0, cursorCol: 0 });
-  // Track previous mapfile sample for read-rate computation
-  const prevMapfileRef = useRef(null); // { rescued_bytes, ts }
+  const lastLogTextRef = useRef(""); // dedup: skip setLogLines when text unchanged
+  // Track previous mapfile sample for read-rate computation (mapfile_updated_at based)
+  const prevMapfileRef = useRef(null); // { rescued_bytes, updated_at_ms }
 
   const fetchStatus = useCallback(() => {
     api.getRescueStatus()
@@ -425,30 +378,38 @@ export default function Rescue() {
         if (runId !== activeRunIdRef.current) {
           activeRunIdRef.current = runId;
           logOffsetRef.current = 0;
-          termStateRef.current = { lines: [], cursorLine: 0, cursorCol: 0 };
+          lastLogTextRef.current = "";
           setLogLines([]);
           setUserScrolledUp(false);
           prevMapfileRef.current = null;
           setReadRate(null);
           if (runId !== null) setOutputOpen(true);
         }
-        // Compute read rate from rescued_bytes change between consecutive polls.
-        // Show 0 when rescued_bytes is not increasing (stalled); clear when run ends.
+        // Compute read rate from mapfile_updated_at changes.
+        // The mapfile updates every ~10 s; compute bytes/sec between successive
+        // mapfile writes rather than between successive status polls (which mostly
+        // show no change and would always report 0).
         const run = d.current_run;
         if (run && STATUS_RUNNING.has(run.status) && run.mapfile_rescued_bytes != null) {
-          const now = Date.now();
+          const updatedAtMs = run.mapfile_updated_at
+            ? new Date(run.mapfile_updated_at).getTime()
+            : null;
           const prev = prevMapfileRef.current;
-          if (prev != null) {
-            const dt = (now - prev.ts) / 1000;
-            if (dt > 0.5) {
-              if (run.mapfile_rescued_bytes > prev.rescued_bytes) {
-                setReadRate((run.mapfile_rescued_bytes - prev.rescued_bytes) / dt);
-              } else {
-                setReadRate(0);
-              }
+          if (prev && updatedAtMs && updatedAtMs !== prev.updated_at_ms) {
+            const dtMs = updatedAtMs - prev.updated_at_ms;
+            const dBytes = run.mapfile_rescued_bytes - prev.rescued_bytes;
+            if (dtMs > 0 && dBytes > 0) {
+              setReadRate(dBytes / (dtMs / 1000));
+            } else if (dtMs > 0) {
+              setReadRate(0);
             }
           }
-          prevMapfileRef.current = { rescued_bytes: run.mapfile_rescued_bytes, ts: now };
+          if (!prev || updatedAtMs !== prev.updated_at_ms) {
+            prevMapfileRef.current = {
+              rescued_bytes: run.mapfile_rescued_bytes,
+              updated_at_ms: updatedAtMs,
+            };
+          }
         } else if (!run || !STATUS_RUNNING.has(run?.status)) {
           setReadRate(null);
         }
@@ -468,7 +429,7 @@ export default function Rescue() {
     }
   }, [status?.enabled, navigate]);
 
-  // Incremental log polling with terminal emulation and reset detection.
+  // Log polling — server returns the full VT100-rendered log on every request.
   useEffect(() => {
     let id = null;
     function pollLog() {
@@ -476,19 +437,14 @@ export default function Rescue() {
       if (!run) return;
       const isActive = STATUS_RUNNING.has(run.status);
       if (!isActive && logOffsetRef.current > 0) return;
-      api.getRescueLog(run.id, logOffsetRef.current)
+      api.getRescueLog(run.id, 0)
         .then((d) => {
-          if (d.reset) {
-            // Window scrolled past stored offset — replace content with current window.
-            const freshState = applyTerminalChunk({ lines: [], cursorLine: 0, cursorCol: 0 }, d.text);
-            termStateRef.current = freshState;
-            setLogLines(freshState.lines.slice());
-            logOffsetRef.current = d.offset;
-          } else if (d.text) {
-            termStateRef.current = applyTerminalChunk(termStateRef.current, d.text);
-            setLogLines(termStateRef.current.lines.slice());
-            logOffsetRef.current = d.offset;
+          const newText = (d.text || "").trimEnd();
+          if (newText !== lastLogTextRef.current) {
+            lastLogTextRef.current = newText;
+            setLogLines(newText ? newText.split("\n") : []);
           }
+          logOffsetRef.current = 1; // mark as fetched
         })
         .catch(() => {});
     }
@@ -515,8 +471,8 @@ export default function Rescue() {
     setActionPending(true);
     api.startRescueRun(action)
       .then(() => {
-        termStateRef.current = { lines: [], cursorLine: 0, cursorCol: 0 };
         logOffsetRef.current = 0;
+        lastLogTextRef.current = "";
         setLogLines([]);
         setUserScrolledUp(false);
         setOutputOpen(true);
@@ -695,9 +651,9 @@ export default function Rescue() {
             <div
               ref={logRef}
               onScroll={handleLogScroll}
-              style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 340px)", minHeight: 300, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+              style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 390px)", minHeight: 220, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
             >
-              {logLines.length > 0 ? logLines.join("\n") : <span style={{ color: "#888" }}>No output yet.</span>}
+              {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
             </div>
           )}
         </div>

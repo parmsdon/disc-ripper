@@ -500,7 +500,38 @@ Delete: `test_rescue_endpoints_return_403_in_prod`
 
 ---
 
-## 15. Out of Scope
+## 15. Phase Label
+
+The progress panel derives a human-readable phase label from the mapfile status line character
+(`mapfile_status_char`), parsed from the first non-comment line of the ddrescue mapfile.
+The pass number (`mapfile_phase`) comes from the third field of that same line.
+
+| Char | Label | When it appears |
+|------|-------|-----------------|
+| `?` | Copying | Initial fast copy (pass 1, `-n`) reading non-tried sectors |
+| `*` | Trimming | Refining bad-sector boundaries (trimming phase) |
+| `/` | Scraping | Direct-I/O scrape of non-scraped sectors (pass 2, `-d`) |
+| `-` | Retrying | Bad-sector retry passes (`-r3`) |
+| `+` | Finished | All sectors in this pass are resolved |
+
+Unknown characters are stored and displayed as "Pass N" (no suffix) rather than dropping the phase entirely.
+
+---
+
+## 16. Keep-Best for Rescue
+
+When comparing a new pipeline rip against a rescue ISO, the comparison uses the
+`ddrescue_unreadable_bytes` from the ddrescue run that actually produced the installed
+ISO (via `make_iso_and_replace`), not the most-recent ddrescue run.  This prevents a
+later ddrescue attempt that produced a lower unreadable figure (but was never installed)
+from blocking a pipeline rip that is actually better than the installed rescue ISO.
+
+The `disc.raw_path` is used to identify the installed ISO; the rescue run whose
+`ddrescue_unreadable_bytes` is used is the one whose `iso_path` matches `raw_path`.
+
+---
+
+## 17. Out of Scope
 
 - Rescue of CDs — cdparanoia re-rip handles imperfect CD tracks.
 - Blu-ray support.

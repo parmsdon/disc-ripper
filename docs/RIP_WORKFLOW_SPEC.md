@@ -524,40 +524,7 @@ grouped by the failing drive.
 
 ## Rescue tab
 
-The Rescue tab is available when ripping is stopped and exactly one disc is in a drive
-with a dirty, failed, or rescued rip quality.
-
-### ddrescue actions
-
-| Action | Command | Description |
-|---|---|---|
-| **Run ddrescue** | `ddrescue -b 2048 -n --mapfile-interval=10 <dev> <img> <map>` (pass 1)<br>`ddrescue -b 2048 -d -r0 --mapfile-interval=10 <dev> <img> <map>` (pass 2) | CSS unlock via MakeMKV, then fast copy (pass 1) followed by scrape with no retries (pass 2). Creates or resumes from the mapfile. |
-| **Retry Bad Sectors** | `ddrescue -b 2048 -d -r3 --mapfile-interval=10 <dev> <img> <map>` | Single pass retrying bad sectors up to 3 times each. Requires an existing mapfile from a prior ddrescue run. |
-| **Make ISO & Replace** | Decrypts via MakeMKV, verifies fingerprint, copies to datastore, queues encodes. | Requires a completed ddrescue image. |
-| **Clear Rescue Files** | Deletes the per-disc work folder. | Shows an in-page confirmation dialog with the image size and disc name. |
-
-`ddrescue_unreadable_bytes` (total − rescued bytes from the final mapfile) is recorded
-on run completion, failure, **and cancellation** so drive pills always show the real figure.
-
-### Phase label
-
-The phase label is derived from the mapfile status line character:
-
-| Char | Label |
-|---|---|
-| `?` | Copying |
-| `*` | Trimming |
-| `/` | Scraping |
-| `-` | Retrying |
-| `+` | Finished |
-
-### Keep-best for rescue
-
-When comparing a new pipeline rip against a rescue ISO, the comparison uses the
-ddrescue run that actually produced the installed ISO (via `make_iso_and_replace`),
-not the most-recent ddrescue run.  This prevents a later ddrescue attempt with a
-lower unreadable figure (that was never installed) from blocking a pipeline rip
-that is better than the installed rescue ISO.
+See [`docs/RESCUE_SPEC.md`](RESCUE_SPEC.md) for the full rescue-tab specification.
 
 ---
 

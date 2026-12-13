@@ -247,7 +247,7 @@ def rescue_status():
             .where(
                 RescueRun.disc_id == disc.id,
                 RescueRun.action == "ddrescue",
-                RescueRun.status.in_(["done", "failed", "cancelled"]),
+                RescueRun.status.in_(["done", "failed", "cancelled", "running", "pending"]),
                 RescueRun.drive_label.isnot(None),
             )
             .order_by(RescueRun.created_at.asc())
@@ -263,6 +263,7 @@ def rescue_status():
                 "unreadable_bytes": r.ddrescue_unreadable_bytes,
                 "run_status": r.status,
                 "is_current_drive": label == current_label,
+                "is_running": r.status in ("running", "pending"),
             })
 
     untried_drives = [
@@ -290,56 +291,39 @@ def rescue_status():
 
 @rescue_bp.route("/log", methods=["GET"])
 def rescue_log():
-    """Serve run log content from the DB run.log tail.
+    """Serve the full rendered run log from the DB.
 
-    The ripper keeps run.log current via _refresh_db_log. The API never
-    reads log files directly — the files live on the ripper machine.
+    The ripper applies VT100 terminal emulation (_apply_vt100) before
+    storing in run.log, collapsing ddrescue's cursor-up status updates into
+    a single current state.  The API always returns the full rendered log
+    with reset=True so the client replaces its display on each poll.
+    Legacy raw logs (ESC bytes present from old rippers) are rendered
+    on-the-fly for backward compatibility.
     """
+    from ripper_service.rescue_worker import _apply_vt100
 
     Session = current_app.config["DB_SESSION"]
     session = Session()
 
     run_id_str = request.args.get("run_id")
-    offset_str = request.args.get("offset", "0")
     try:
         run_id = int(run_id_str)
-        offset = int(offset_str)
     except (TypeError, ValueError):
-        return jsonify({"error": "run_id and offset must be integers"}), 400
+        return jsonify({"error": "run_id must be an integer"}), 400
 
     run = session.get(RescueRun, run_id)
     if run is None:
         return jsonify({"error": f"rescue run {run_id} not found"}), 404
 
     done = run.status not in ("pending", "running")
-    window = run.log or ""
-    window_bytes = window.encode("utf-8")
-    window_len = len(window_bytes)
-    total_bytes = run.log_total_bytes or window_len
-
-    # window covers [window_start, total_bytes) of the full processed stream
-    window_start = max(0, total_bytes - window_len)
-
-    if offset < window_start:
-        # Client's offset is before the current window — the window has scrolled
-        # past what it has seen.  Return the full window and signal a reset.
-        return jsonify({
-            "text": window,
-            "offset": total_bytes,
-            "total_bytes": total_bytes,
-            "reset": True,
-            "done": done,
-        })
-
-    # Normal incremental fetch within the current window.
-    serve_start = offset - window_start
-    serve_start = max(0, min(serve_start, window_len))
-    chunk = window_bytes[serve_start:]
+    raw = run.log or ""
+    # Render on-the-fly if the stored log still contains raw ESC sequences
+    # (produced by an older ripper that did not apply _apply_vt100 on write).
+    text = _apply_vt100(raw) if '\x1b' in raw else raw
     return jsonify({
-        "text": chunk.decode("utf-8", errors="replace"),
-        "offset": window_start + serve_start + len(chunk),
-        "total_bytes": total_bytes,
-        "reset": False,
+        "text": text,
+        "offset": 0,
+        "reset": True,
         "done": done,
     })
 
