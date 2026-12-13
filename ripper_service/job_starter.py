@@ -1089,8 +1089,25 @@ def _should_replace_rescued(session, disc, dirty: bool, new_unreadable_bytes) ->
         return True
     if not dirty:
         return True  # clean beats rescued
-    # Dirty: replace only if strictly fewer bytes lost than the rescue
+    # Dirty: replace only if strictly fewer bytes lost than the rescue ISO.
     if new_unreadable_bytes is None:
+        return False
+    # The installed rescue ISO was produced by the most recent done
+    # make_iso_and_replace run.  The ddrescue run that fed it is the most
+    # recent ddrescue run created *before* that make_iso run started — not
+    # simply the most recent ddrescue run overall, which may be a later
+    # attempt that was never turned into an ISO.
+    make_iso_run = session.scalars(
+        select(RescueRun)
+        .where(
+            RescueRun.disc_id == disc.id,
+            RescueRun.action == "make_iso_and_replace",
+            RescueRun.status == "done",
+        )
+        .order_by(RescueRun.created_at.desc())
+        .limit(1)
+    ).first()
+    if make_iso_run is None:
         return False
     rescue_run = session.scalars(
         select(RescueRun)
@@ -1098,6 +1115,7 @@ def _should_replace_rescued(session, disc, dirty: bool, new_unreadable_bytes) ->
             RescueRun.disc_id == disc.id,
             RescueRun.action == "ddrescue",
             RescueRun.ddrescue_unreadable_bytes.isnot(None),
+            RescueRun.created_at < make_iso_run.created_at,
         )
         .order_by(RescueRun.created_at.desc())
         .limit(1)

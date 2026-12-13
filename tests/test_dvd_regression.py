@@ -1,7 +1,7 @@
 """
 DVD pipeline regression suite.
 
-Covers 67 scenarios that protect the DVD rip → build → encode pipeline.
+Covers 68 scenarios that protect the DVD rip → build → encode pipeline.
 All tests run against the dev Postgres DB inside a rolled-back transaction
 so no data persists after the test run.
 
@@ -73,6 +73,7 @@ Scenarios:
  65.  keep_best_rescued_vs_clean                   – rescued disc re-ripped clean → disc replaced, rip_quality=clean
  66.  keep_best_rescued_vs_dirty_fewer_bytes       – rescued disc re-ripped dirty with fewer bytes → disc replaced, rip_quality=dirty
  67.  keep_best_rescued_vs_dirty_more_bytes        – rescued disc re-ripped dirty with more/equal bytes → rescued result kept
+ 68.  keep_best_uses_installed_iso_ddrescue_run    – two ddrescue runs; older was used in make_iso; newer was not → comparison uses older figure
 """
 import os
 import shutil
@@ -2922,7 +2923,10 @@ def test_rescue_log_reset_recovery(flask_client):
 # ---------------------------------------------------------------------------
 
 def _make_rescued_disc(session, drive_id, root, rescue_unreadable_bytes, fingerprint):
-    """Create a disc with rip_quality='rescued', a matching ISO dir, and a rescue run."""
+    """Create a disc with rip_quality='rescued', a matching ISO dir, and the two
+    rescue runs that the keep-best query expects: a ddrescue run followed by a
+    done make_iso_and_replace run."""
+    from datetime import timedelta
     disc = make_disc(
         session, drive_id,
         status=DiscStatus.ripped, quality="rescued",
@@ -2934,12 +2938,22 @@ def _make_rescued_disc(session, drive_id, root, rescue_unreadable_bytes, fingerp
     iso_dir.mkdir(parents=True, exist_ok=True)
     (iso_dir / "TEST_DISC.iso").write_bytes(b"\x00" * 2048)
 
-    rescue_run = RescueRun(
+    t0 = naive_utcnow()
+    ddr_run = RescueRun(
         disc_id=disc.id, action="ddrescue", status="done",
-        env="test", created_at=naive_utcnow(),
+        env="test", created_at=t0,
         ddrescue_unreadable_bytes=rescue_unreadable_bytes,
     )
-    session.add(rescue_run)
+    session.add(ddr_run)
+    session.flush()
+
+    # make_iso_and_replace must be recorded so the keep-best query can anchor
+    # to the right ddrescue run.
+    make_run = RescueRun(
+        disc_id=disc.id, action="make_iso_and_replace", status="done",
+        env="test", created_at=t0 + timedelta(minutes=1),
+    )
+    session.add(make_run)
     session.flush()
     return disc, iso_dir
 
@@ -3021,4 +3035,86 @@ def test_keep_best_rescued_vs_dirty_more_bytes(db, _encode_profile_id):
     )
     assert disc_after.status == DiscStatus.ripped, (
         f"disc.status must stay ripped; got {disc_after.status!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 68: keep-best anchors on the ddrescue run used by make_iso,
+#              not the most-recent ddrescue run
+# ---------------------------------------------------------------------------
+
+def test_keep_best_uses_installed_iso_ddrescue_run(db, _encode_profile_id):
+    """Two ddrescue runs exist. The older one (10 MB bad) fed make_iso_and_replace,
+    producing the installed rescue ISO.  The newer one (4 MB bad) was a later
+    ddrescue attempt that was never turned into an ISO.
+
+    A pipeline rip with 5 MB bad should REPLACE the rescue (5 < 10 MB),
+    not be blocked by the newer ddrescue figure (5 > 4 MB).
+
+    Without the fix the query picked the most-recent ddrescue run (4 MB)
+    and incorrectly blocked the pipeline rip.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    t0 = naive_utcnow()
+
+    disc, iso_dir = _make_rescued_disc(session, drive_id, root, 0, "fp-kb68")
+    # Override: the helper sets ddrescue_unreadable_bytes on the rescue_run it creates.
+    # We need two ddrescue runs and one make_iso run.  Blow away what _make_rescued_disc
+    # created and build the history by hand.
+    for r in session.scalars(select(RescueRun).where(RescueRun.disc_id == disc.id)).all():
+        session.delete(r)
+    session.flush()
+
+    from datetime import timedelta
+
+    # ddrescue run #1: completed first, 10 MB bad → fed into make_iso
+    t1 = t0
+    run_ddr1 = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        env="test", created_at=t1,
+        ddrescue_unreadable_bytes=10 * 1024 * 1024,
+    )
+    session.add(run_ddr1)
+    session.flush()
+
+    # make_iso_and_replace: done, started after ddrescue #1
+    t2 = t1 + timedelta(minutes=5)
+    run_make = RescueRun(
+        disc_id=disc.id, action="make_iso_and_replace", status="done",
+        env="test", created_at=t2,
+    )
+    session.add(run_make)
+    session.flush()
+
+    # ddrescue run #2: later attempt, 4 MB bad, never used in make_iso
+    t3 = t2 + timedelta(minutes=10)
+    run_ddr2 = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        env="test", created_at=t3,
+        ddrescue_unreadable_bytes=4 * 1024 * 1024,
+    )
+    session.add(run_ddr2)
+    session.commit()
+
+    # Pipeline rip: 5 MB bad — worse than ddrescue #2 (4 MB) but better than
+    # the installed ISO from ddrescue #1 (10 MB).  Should REPLACE.
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # Inject a dvdbackup log: 5 MB = 5*1024*1024/2048 = 2560 blocks
+    job.log = "padding 2560 blocks\n"
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir, cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "dirty", (
+        f"Pipeline rip (5 MB) is better than installed rescue ISO (10 MB) — "
+        f"must replace; got rip_quality={disc_after.rip_quality!r}"
     )
