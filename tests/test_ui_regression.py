@@ -684,6 +684,13 @@ def test_rescue_current_drive_pill_before_any_run(ui_page, ui_server):
     assert "DRIVE 1 · UNTRIED" in body_text, (
         f"Expected 'DRIVE 1 · UNTRIED' pill; body: {body_text[:500]!r}"
     )
+    # Drive 1 must appear before Drive 2 (sorted by drive number).
+    idx1 = body_text.index("DRIVE 1 · UNTRIED")
+    idx2 = body_text.index("DRIVE 2 · CURRENT")
+    assert idx1 < idx2, (
+        f"Drive 1 must appear before Drive 2 (sorted by number); "
+        f"Drive 1 at {idx1}, Drive 2 at {idx2}"
+    )
 
 
 def test_rescue_progress_panel_partial_not_full(ui_page, ui_server):

@@ -62,51 +62,63 @@ function fmtDuration(ms) {
 
 // ── Drive pills ──────────────────────────────────────────────────────────────
 
+// Extract trailing drive number for sort (e.g. "Drive 2" → 2, "Drive 10" → 10).
+function _driveNum(label) {
+  const m = (label || "").match(/(\d+)\s*$/);
+  return m ? parseInt(m[1], 10) : Infinity;
+}
+
 function DrivePills({ driveHistory, untriedDrives, currentDriveLabel }) {
   const historyLabels = new Set((driveHistory || []).map((h) => h.drive_label));
   // Show a "current" pill only when the current drive has no history entry yet.
   const showCurrentPill = currentDriveLabel && !historyLabels.has(currentDriveLabel);
   if (!driveHistory?.length && !untriedDrives?.length && !showCurrentPill) return null;
+
+  // Build a flat list of all pills, sort by drive number.
+  const pills = [];
+  if (showCurrentPill) {
+    pills.push({ key: `cur-${currentDriveLabel}`, sortKey: _driveNum(currentDriveLabel), render: () => (
+      <span
+        className="status-pill ripping"
+        style={{ fontWeight: 700, outline: "2px solid currentColor", outlineOffset: 1 }}
+        title="Current drive"
+      >
+        {currentDriveLabel} · current
+      </span>
+    )});
+  }
+  for (const h of driveHistory || []) {
+    const bad = h.unreadable_bytes;
+    const badStr = h.is_running
+      ? "running"
+      : h.run_status === "failed"
+        ? "failed"
+        : bad == null
+          ? "unknown"
+          : bad === 0
+            ? "clean"
+            : `${fmtBytesShort(bad)} bad`;
+    const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""} · ${badStr}`;
+    pills.push({ key: h.drive_label, sortKey: _driveNum(h.drive_label), render: () => (
+      <span
+        className={`status-pill ${h.is_current_drive ? "ripping" : "done"}`}
+        style={h.is_current_drive ? { fontWeight: 700, outline: "2px solid currentColor", outlineOffset: 1 } : {}}
+        title={h.is_current_drive ? "Current drive" : undefined}
+      >
+        {label}
+      </span>
+    )});
+  }
+  for (const lbl of untriedDrives || []) {
+    pills.push({ key: `un-${lbl}`, sortKey: _driveNum(lbl), render: () => (
+      <span className="status-pill idle" style={{ opacity: 0.45 }}>{lbl} · untried</span>
+    )});
+  }
+  pills.sort((a, b) => a.sortKey - b.sortKey);
+
   return (
-    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
-      {showCurrentPill && (
-        <span
-          className="status-pill ripping"
-          style={{ fontWeight: 700, outline: "2px solid currentColor", outlineOffset: 1 }}
-          title="Current drive"
-        >
-          {currentDriveLabel} · current
-        </span>
-      )}
-      {(driveHistory || []).map((h) => {
-        const bad = h.unreadable_bytes;
-        // null means no figure was recorded — never show as "clean"
-        const badStr = h.is_running
-          ? "running"
-          : h.run_status === "failed"
-            ? "failed"
-            : bad == null
-              ? "unknown"
-              : bad === 0
-                ? "clean"
-                : `${fmtBytesShort(bad)} bad`;
-        const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""} · ${badStr}`;
-        return (
-          <span
-            key={h.drive_label}
-            className={`status-pill ${h.is_current_drive ? "ripping" : "done"}`}
-            style={h.is_current_drive ? { fontWeight: 700, outline: "2px solid currentColor", outlineOffset: 1 } : {}}
-            title={h.is_current_drive ? "Current drive" : undefined}
-          >
-            {label}
-          </span>
-        );
-      })}
-      {(untriedDrives || []).map((label) => (
-        <span key={label} className="status-pill idle" style={{ opacity: 0.45 }}>
-          {label} · untried
-        </span>
-      ))}
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14, marginLeft: 16, paddingTop: 3 }}>
+      {pills.map((p) => <React.Fragment key={p.key}>{p.render()}</React.Fragment>)}
     </div>
   );
 }
@@ -529,7 +541,7 @@ export default function Rescue() {
   const anyBusy = runActive || actionPending;
 
   return (
-    <div style={{ overflowX: "hidden" }}>
+    <div>
       <div className="panel"><h2>Rescue</h2></div>
 
       {error && (
@@ -567,7 +579,7 @@ export default function Rescue() {
 
       {/* Action buttons */}
       {enabled && (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16, marginLeft: 16 }}>
           <button onClick={() => handleStart("ddrescue")} disabled={anyBusy} className="ripping-toggle">
             {ACTION_LABELS.ddrescue}
           </button>
