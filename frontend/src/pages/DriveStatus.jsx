@@ -618,10 +618,10 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
             }}
             disabled={!drive.media_present}
             title={drive.media_present
-              ? (drive.region_known ? "Re-read drive region" : "Read drive region")
+              ? (drive.region_known ? "Reread drive region" : "Read drive region")
               : "Insert a disc to read the drive region"}
           >
-            {drive.region_known ? "Re-read region" : "Read region"}
+            {drive.region_known ? "Reread Region" : "Read region"}
           </button>
         )}
       </div>

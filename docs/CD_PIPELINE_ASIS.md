@@ -381,7 +381,7 @@ generator calls `fetch_cover()` to download it from CAA. The URL is:
 ### Drive card UI elements (CDs)
 
 - **Region badge**: always visible; "REGION: N" / "?" / "ALL".
-- **Re-read region button**: visible only when ripping is stopped and no rip in progress.
+- **Reread Region button**: visible only when ripping is stopped and no rip in progress.
 - **Disc label**: `#{id} · {temp_name}` (tooltip shows volume_label + fingerprint).
 - **Status pill**: Reading / Ripping / Not ripped / Failed / Dirty / Clean.
 - **Method pill**: `cdparanoia` for all CD states except `queued`.

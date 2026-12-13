@@ -242,7 +242,7 @@ A small read-region button appears next to the badge **only when ripping is stop
 also hidden on any drive that still shows a rip in progress (e.g. in the brief window between
 the user pressing Stop Ripping and the ripper killing the job).
 
-- Label is **"Read region"** when the drive region is unknown, **"Re-read region"** when
+- Label is **"Read region"** when the drive region is unknown, **"Reread Region"** when
   a region is already known.
 - Disabled with tooltip "Insert a disc to read the drive region" when the drive is empty,
   because reading the drive region requires a disc to be present.

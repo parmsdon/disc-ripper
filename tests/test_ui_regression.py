@@ -119,10 +119,10 @@ def test_drive_1_idle(ui_page):
     badge_text = region_badge.inner_text().strip()
     assert "REGION:" in badge_text
     assert "?" not in badge_text, "Region should be known for Drive 1"
-    # Re-read region button visible (ripping disabled) but disabled (no disc)
+    # Reread Region button visible (ripping disabled) but disabled (no disc)
     re_read = row.locator(".region-read-btn")
     assert re_read.count() == 1
-    assert re_read.is_disabled(), "Re-read region should be disabled when no disc present"
+    assert re_read.is_disabled(), "Reread Region should be disabled when no disc present"
 
 
 def test_drive_2_queued(ui_page):
