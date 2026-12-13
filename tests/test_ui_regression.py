@@ -630,6 +630,95 @@ def test_rescue_tab_visible_in_all_envs(ui_page, ui_server):
     )
 
 
+def test_rescue_progress_panel_partial_not_full(ui_page, ui_server):
+    """With 15% untried, the ProgressPanel must show ~85% rescued (not 100%)
+    and display 'Still to try:'.
+
+    Uses Playwright route interception to inject a running ddrescue status
+    without requiring DB seeding.  The key assertion is that the rendered
+    text shows '85.0%' and not '100.0%', and that the untried label appears —
+    proving DiscMap and progress bar are scaled correctly.
+    """
+    import json
+
+    total   = 4_906_332_160  # ~4.57 GB disc
+    rescued =  4_170_382_336  # 85.0% (floor to 85.0)
+    bad     =             0
+    untried = total - rescued - bad   # 735_949_824 (15%)
+
+    mock_status = {
+        "eligible": True,
+        "eligibility_reason": None,
+        "enabled": True,
+        "rescue_dir": "/projects/dvd_rescue_work/test",
+        "rescue_dir_free_gb": 50.0,
+        "img_exists": False,
+        "rescue_img_bytes": None,
+        "active_rescue_count": 1,
+        "drive_history": [],
+        "untried_drives": [],
+        "existing_rip_unreadable_bytes": None,
+        "existing_rip_method": None,
+        "disc": {
+            "id": 9999,
+            "temp_name": "Test Movie",
+            "disc_fingerprint": "ui-test-fp",
+            "rip_quality": "dirty",
+            "needs_rerip": False,
+            "raw_path": None,
+            "album_title": None,
+            "album_artist": None,
+        },
+        "current_run": {
+            "id": 9999,
+            "action": "ddrescue",
+            "status": "running",
+            "started_at": "2026-12-05T10:00:00",
+            "completed_at": None,
+            "iso_path": None,
+            "fingerprint_mismatch": None,
+            "output_bytes": rescued,
+            "log": "",
+            "cancel_requested": False,
+            "ddrescue_unreadable_bytes": None,
+            "mapfile_total_bytes":   total,
+            "mapfile_rescued_bytes": rescued,
+            "mapfile_bad_bytes":     bad,
+            "mapfile_untried_bytes": untried,
+            "mapfile_phase": "1",
+            "mapfile_status_char": "?",
+            "mapfile_updated_at": "2026-12-05T11:50:00",
+            "mapfile_rescued_at":  "2026-12-05T11:50:00",
+        },
+    }
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle)
+    _goto(ui_page, "/rescue")
+
+    body_text = ui_page.locator("body").inner_text()
+
+    # Must show rescued % that is NOT 100.
+    assert "85.0%" in body_text, (
+        f"Expected '85.0%' in rescue panel (not 100.0% with 15% untried); "
+        f"body contains: {body_text[:500]!r}"
+    )
+    assert "100.0%" not in body_text, (
+        f"Progress must NOT show 100.0% when untried bytes remain; body: {body_text[:500]!r}"
+    )
+
+    # Untried section must be labelled.
+    assert "Still to try:" in body_text, (
+        f"Expected 'Still to try:' label when untried > 0; body: {body_text[:500]!r}"
+    )
+
+
 def test_discord_board_header_format():
     """Header line uses HH:MM:SS and stays within _MAX_LINE chars for every state."""
     import re
