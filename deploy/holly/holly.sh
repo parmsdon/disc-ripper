@@ -47,11 +47,7 @@ source "$ENV_FILE"
 SAMBA_CONTAINER="discripper-samba-${ENV}"
 PLEX_CONTAINER="discripper-plex-${ENV}"
 
-if [[ "$ENV" == "prod" ]]; then
-    RESTART_POLICY="unless-stopped"
-else
-    RESTART_POLICY="no"
-fi
+RESTART_POLICY="unless-stopped"
 
 validate_paths() {
     if [[ ! -d "$LIBRARY_PATH" ]]; then
