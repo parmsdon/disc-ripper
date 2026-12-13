@@ -16,6 +16,7 @@ Log handling:
 
 import logging
 import os
+import re
 import select
 import shutil
 import threading
@@ -690,7 +691,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                     img_path = work_folder / f"{disc.id}.img"
                     map_path = work_folder / f"{disc.id}.map"
                     ok = _action_ddrescue(
-                        run_id, device_path, img_path, map_path,
+                        run_id, device_path, img_path, map_path, work_folder,
                         log_file, session_factory, cancelled,
                     )
                     final_status = "done" if ok else "failed"
@@ -1120,11 +1121,73 @@ def _run_ddrescuelog_summary(map_path: Path, log_file) -> None:
         _write_log_line(log_file, f"(ddrescuelog -t failed: {exc})")
 
 
+def _run_css_unlock_summary(
+    disc_idx: int,
+    run_id: int,
+    work_folder: Path,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+) -> bool:
+    """Run MakeMKV CSS unlock (capture output); write one summary line to log_file.
+
+    Full robot output goes to a side file in work_folder so the display pane
+    never shows verbose SINFO/TINFO lines.  Returns True unless cancelled.
+    """
+    import subprocess as _sp
+
+    cmd = ["makemkvcon", "-r", "info", f"disc:{disc_idx}"]
+    _write_log_line(log_file, f"=== CSS unlock: {' '.join(cmd)} ===")
+
+    if cancelled.is_set():
+        return False
+
+    try:
+        result = _sp.run(cmd, capture_output=True, text=True, timeout=120)
+    except _sp.TimeoutExpired:
+        _write_log_line(log_file, "CSS unlock: timed out (continuing)")
+        _refresh_db_log(run_id, Path(log_file.name), session_factory)
+        return True
+    except Exception as exc:
+        _write_log_line(log_file, f"CSS unlock: error — {exc} (continuing)")
+        _refresh_db_log(run_id, Path(log_file.name), session_factory)
+        return True
+
+    # Write full robot output to a side file; keep main log clean.
+    side_log = work_folder / f"run_{run_id}_css_unlock.log"
+    try:
+        side_log.write_text(result.stdout or "", errors="replace")
+    except Exception:
+        pass
+
+    # Extract disc title from TINFO:0,27,0,"<title>" (MakeMKV robot protocol).
+    title = ""
+    for line in (result.stdout or "").splitlines():
+        m = re.match(r'^TINFO:0,27,0,"(.*)"', line)
+        if m:
+            title = m.group(1)
+            break
+
+    if result.returncode != 0:
+        _write_log_line(
+            log_file,
+            f"Warning: CSS unlock exited rc={result.returncode} (continuing)",
+        )
+    elif title:
+        _write_log_line(log_file, f"Drive unlocked: {title}")
+    else:
+        _write_log_line(log_file, "Drive unlocked")
+
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
+    return True
+
+
 def _action_ddrescue(
     run_id: int,
     device_path: str,
     img_path: Path,
     map_path: Path,
+    work_folder: Path,
     log_file,
     session_factory,
     cancelled: threading.Event,
@@ -1142,7 +1205,8 @@ def _action_ddrescue(
     ddrescue_unreadable_bytes is written on success, failure, AND cancellation
     so drive pills always show the real figure.
     """
-    # CSS unlock via MakeMKV drive info scan.
+    # CSS unlock via MakeMKV drive info scan (output captured; only a summary
+    # line goes to the display log — full robot output in a side file).
     disc_idx = None
     try:
         disc_idx = find_disc_index(device_path)
@@ -1150,16 +1214,12 @@ def _action_ddrescue(
         _write_log_line(log_file, f"Warning: could not get MakeMKV disc index for CSS unlock: {exc}")
 
     if disc_idx is not None:
-        css_cmd = ["makemkvcon", "-r", "info", f"disc:{disc_idx}"]
-        _write_log_line(log_file, f"=== CSS unlock: {' '.join(css_cmd)} ===")
-        css_rc, was_cancelled = _stream_subprocess(
-            run_id, css_cmd, log_file, session_factory, cancelled,
+        ok_css = _run_css_unlock_summary(
+            disc_idx, run_id, work_folder, log_file, session_factory, cancelled,
         )
-        if was_cancelled:
+        if not ok_css:
             _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
             return False
-        if css_rc != 0:
-            _write_log_line(log_file, f"Warning: CSS unlock exited with rc={css_rc} (continuing)")
     else:
         _write_log_line(log_file, "Warning: CSS unlock skipped (drive index not found)")
 

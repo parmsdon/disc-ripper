@@ -283,13 +283,6 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
           />
         )}
 
-        {/* Progress bar — always green for rescued %; disc map above shows bad/untried */}
-        {hasMap && (
-          <div style={{ height: 6, background: "var(--border)", borderRadius: 3, overflow: "hidden", marginBottom: 4 }}>
-            <div style={{ height: "100%", width: `${rescuedPct}%`, background: "#4a9", borderRadius: 3, transition: "width 0.5s" }} />
-          </div>
-        )}
-
         {/* Comparison + final summary */}
         {comparisonEl && <div style={{ marginTop: 4 }}>{comparisonEl}</div>}
         {isDone && ddrescue_unreadable_bytes != null && (
@@ -409,31 +402,26 @@ export default function Rescue() {
           setReadRate(null);
           if (runId !== null) setOutputOpen(true);
         }
-        // Compute read rate from mapfile_updated_at changes.
-        // The mapfile updates every ~10 s; compute bytes/sec between successive
-        // mapfile writes rather than between successive status polls (which mostly
-        // show no change and would always report 0).
+        // Compute read rate from observed changes in rescued_bytes.
+        // mapfile_updated_at changes every ~2 s (each DB poll) even when
+        // ddrescue hasn't written the mapfile yet, so using it as a timer
+        // gives a ~5× overestimate. Instead we track the client-side timestamp
+        // of when rescued_bytes last changed, and divide the byte delta by that
+        // real elapsed interval (~10 s when ddrescue is running normally).
         const run = d.current_run;
         if (run && STATUS_RUNNING.has(run.status) && run.mapfile_rescued_bytes != null) {
-          const updatedAtMs = run.mapfile_updated_at
-            ? new Date(run.mapfile_updated_at).getTime()
-            : null;
+          const bytes = run.mapfile_rescued_bytes;
           const prev = prevMapfileRef.current;
-          if (prev && updatedAtMs && updatedAtMs !== prev.updated_at_ms) {
-            const dtMs = updatedAtMs - prev.updated_at_ms;
-            const dBytes = run.mapfile_rescued_bytes - prev.rescued_bytes;
-            if (dtMs > 0 && dBytes > 0) {
-              setReadRate(dBytes / (dtMs / 1000));
-            } else if (dtMs > 0) {
-              setReadRate(0);
-            }
+          if (!prev) {
+            prevMapfileRef.current = { rescued_bytes: bytes, observed_at_ms: Date.now() };
+          } else if (bytes !== prev.rescued_bytes) {
+            const dtMs = Date.now() - prev.observed_at_ms;
+            const dBytes = bytes - prev.rescued_bytes;
+            if (dtMs > 0 && dBytes > 0) setReadRate(dBytes / (dtMs / 1000));
+            else if (dtMs > 0) setReadRate(0);
+            prevMapfileRef.current = { rescued_bytes: bytes, observed_at_ms: Date.now() };
           }
-          if (!prev || updatedAtMs !== prev.updated_at_ms) {
-            prevMapfileRef.current = {
-              rescued_bytes: run.mapfile_rescued_bytes,
-              updated_at_ms: updatedAtMs,
-            };
-          }
+          // If bytes unchanged, keep the old observed_at_ms so dtMs accumulates correctly.
         } else if (!run || !STATUS_RUNNING.has(run?.status)) {
           setReadRate(null);
         }

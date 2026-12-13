@@ -23,7 +23,7 @@ storage:
   # Must exist before starting a rescue action; the app does not create it.
   # Set this ONLY on rimmer. The API/DB machine (ripperdev) does not need it —
   # the ripper reports its rescue_dir status to the DB each poll.
-  rescue_dir: "/projects/dvd_rescue_work/dev"
+  rescue_dir: "/projects/dvd_rescue/dev"
 
 # Drive mappings - only relevant on the ripper/drive machine, not the app/db machine.
 # Each drive is assigned to exactly one environment (dev or prod).

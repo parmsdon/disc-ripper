@@ -2001,27 +2001,26 @@ def test_rescue_ddrescue_output_bytes_updated(db):
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
             ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
                 "ripper_service.rescue_worker.find_disc_index",
                 return_value=0,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
                 )
 
         assert ok is True
-        # 3 calls: CSS unlock (no output_bytes_path) + 2 ddrescue passes (with img_path).
-        assert len(observed_calls) == 3, (
-            f"Expected 3 _stream_subprocess calls (CSS + 2 passes); got {len(observed_calls)}"
-        )
-        # CSS unlock has no output_bytes_path
-        assert observed_calls[0][0] is None, (
-            f"CSS unlock must not have output_bytes_path; got {observed_calls[0][0]!r}"
+        # 2 calls: ddrescue pass 1 + pass 2 (CSS unlock is now _run_css_unlock_summary)
+        assert len(observed_calls) == 2, (
+            f"Expected 2 _stream_subprocess calls (2 passes); got {len(observed_calls)}"
         )
         # Both passes must pass img_path as output_bytes_path
-        for i, (obp, _) in enumerate(observed_calls[1:], 1):
+        for i, (obp, _) in enumerate(observed_calls, 1):
             assert obp == img_path, (
                 f"Pass {i} output_bytes_path must be img_path; got {obp!r}"
             )
@@ -2123,28 +2122,26 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
             ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker.find_disc_index",
                 return_value=0,
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
                 )
 
     assert ok is True
-    # 3 calls: CSS unlock + pass 1 + pass 2
-    assert len(captured_commands) == 3, (
-        f"Expected 3 subprocess calls (CSS unlock + 2 passes); got {len(captured_commands)}: {captured_commands}"
-    )
-    # CSS unlock is first
-    css_cmd = captured_commands[0]
-    assert css_cmd == ["makemkvcon", "-r", "info", "disc:0"], (
-        f"CSS unlock command must be ['makemkvcon', '-r', 'info', 'disc:0']; got {css_cmd}"
+    # 2 calls: pass 1 + pass 2 (CSS unlock is now _run_css_unlock_summary)
+    assert len(captured_commands) == 2, (
+        f"Expected 2 subprocess calls (2 passes); got {len(captured_commands)}: {captured_commands}"
     )
     # Both ddrescue passes must have -b 2048
-    for i, cmd in enumerate(captured_commands[1:], 1):
+    for i, cmd in enumerate(captured_commands, 1):
         assert "-b" in cmd and "2048" in cmd, (
             f"Pass {i} command must contain '-b 2048'; got: {cmd}"
         )
@@ -2153,7 +2150,7 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
             f"Pass {i}: expected '2048' after '-b'; got {cmd[b_idx+1]!r}"
         )
     # Pass 2 must use -r0 (no retries); retries are a separate "retry_bad_sectors" action.
-    pass2_cmd = captured_commands[2]
+    pass2_cmd = captured_commands[1]
     assert "-r0" in pass2_cmd, (
         f"Pass 2 must use -r0 (no retries); got {pass2_cmd}"
     )
@@ -2197,13 +2194,16 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
             call_num[0] += 1
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
-            # call 1 = CSS unlock (rc=0), call 2 = pass 1 (rc=0), call 3 = pass 2 (rc=1)
-            return (0 if call_num[0] < 3 else 1), False
+            # call 1 = pass 1 (rc=0), call 2 = pass 2 (rc=1); CSS unlock is _run_css_unlock_summary
+            return (0 if call_num[0] < 2 else 1), False
 
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
             ), unittest.mock.patch(
@@ -2211,8 +2211,8 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
                 return_value=0,
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
                 )
 
         assert ok is False, (
@@ -2393,9 +2393,8 @@ def test_rescue_disabled_multiple_drives_with_discs(flask_client):
 # ---------------------------------------------------------------------------
 
 def test_rescue_ddrescue_css_unlock_command(db):
-    """_action_ddrescue must call 'makemkvcon -r info disc:N' before the two
-    ddrescue passes, where N is the MakeMKV index returned by find_disc_index.
-    The CSS unlock command must be the first subprocess call.
+    """_action_ddrescue calls _run_css_unlock_summary (not _stream_subprocess) for
+    the CSS unlock step, then runs the two ddrescue passes via _stream_subprocess.
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_ddrescue
@@ -2417,6 +2416,7 @@ def test_rescue_ddrescue_css_unlock_command(db):
         session.flush()
 
         captured_commands = []
+        css_unlock_calls = []
 
         def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
             captured_commands.append(list(cmd))
@@ -2424,10 +2424,17 @@ def test_rescue_ddrescue_css_unlock_command(db):
                 output_bytes_path.write_bytes(b"z" * 256)
             return 0, False
 
+        def fake_css_unlock(disc_idx, rid, wf, lf, sf, cancelled):
+            css_unlock_calls.append(disc_idx)
+            return True
+
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                side_effect=fake_css_unlock,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
             ), unittest.mock.patch(
@@ -2435,21 +2442,21 @@ def test_rescue_ddrescue_css_unlock_command(db):
                 return_value=2,
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
                 )
 
     assert ok is True, f"Expected ok=True; got {ok!r}"
-    assert len(captured_commands) == 3, (
-        f"Expected 3 subprocess calls; got {len(captured_commands)}: {captured_commands}"
+    # CSS unlock called with the MakeMKV disc index.
+    assert css_unlock_calls == [2], (
+        f"_run_css_unlock_summary must be called with disc_idx=2; got {css_unlock_calls}"
     )
-    # First call is the CSS unlock.
-    css_cmd = captured_commands[0]
-    assert css_cmd == ["makemkvcon", "-r", "info", "disc:2"], (
-        f"CSS unlock command must be ['makemkvcon', '-r', 'info', 'disc:2']; got {css_cmd}"
+    # Exactly 2 _stream_subprocess calls: ddrescue pass 1 + pass 2.
+    assert len(captured_commands) == 2, (
+        f"Expected 2 _stream_subprocess calls (passes 1+2); got {len(captured_commands)}: {captured_commands}"
     )
     # Both passes have --mapfile-interval=10.
-    for i, cmd in enumerate(captured_commands[1:], 1):
+    for i, cmd in enumerate(captured_commands, 1):
         assert "--mapfile-interval=10" in cmd, (
             f"Pass {i} must include --mapfile-interval=10; got {cmd}"
         )
@@ -3169,20 +3176,23 @@ def test_rescue_ddrescue_pass2_r0(db):
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
             ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
                 "ripper_service.rescue_worker._run_ddrescuelog_summary"
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker.find_disc_index",
                 return_value=0,
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
                 )
 
     assert ok is True
-    # calls: CSS unlock (0), pass 1 (1), pass 2 (2)
-    assert len(captured_commands) == 3
-    pass2_cmd = captured_commands[2]
+    # calls: pass 1 (0), pass 2 (1); CSS unlock is now _run_css_unlock_summary
+    assert len(captured_commands) == 2
+    pass2_cmd = captured_commands[1]
     assert "-r0" in pass2_cmd, f"Pass 2 must have -r0; got {pass2_cmd}"
     assert "-r3" not in pass2_cmd, f"Pass 2 must NOT have -r3; got {pass2_cmd}"
 
@@ -3306,8 +3316,8 @@ def test_rescue_unreadable_bytes_on_cancel(db):
                 return_value=None,
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    cancelled_event,
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, cancelled_event,
                 )
 
     assert ok is False, "Cancelled run must return False"
@@ -3383,8 +3393,8 @@ def test_rescue_unreadable_bytes_on_fail(db):
                 return_value=None,  # skip CSS unlock so only 2 subprocess calls
             ):
                 ok = _action_ddrescue(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
                 )
 
     assert ok is False, "Failed pass must return False"

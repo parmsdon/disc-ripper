@@ -24,7 +24,7 @@ storage:
   # ddrescue work folder on the RIPPER machine (not used on app/DB machine).
   # dev and prod must use separate directories since they share rimmer.
   # Must exist before starting a rescue action; the app does not create it.
-  rescue_dir: "/projects/dvd_rescue_work/prod"
+  rescue_dir: "/projects/dvd_rescue/prd"
 
 # Drive mappings - only relevant on the ripper machine (rimmer).
 # On the app/DB machine (ripper), leave this as an empty list.

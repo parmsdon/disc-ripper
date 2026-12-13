@@ -78,8 +78,8 @@ While any active rescue run exists (status pending/running):
 (`storage.rescue_dir`). Recommended values:
 
 ```
-dev:  /projects/dvd_rescue_work/dev
-prod: /projects/dvd_rescue_work/prod
+dev:  /projects/dvd_rescue/dev
+prod: /projects/dvd_rescue/prd
 ```
 
 The ripper reports its configured rescue_dir (and whether it exists) via the
@@ -105,9 +105,9 @@ not inspect its own config for rescue_dir. Free space is reported via
 Moving rescue storage to a new disk is then a config change plus moving the folder. The
 API assembles the display path as `<rescue_dir>/<relative_path>`.
 
-**Existing files:** disc 2197's image and mapfile at `/projects/dvd_rescue_work/`
+**Existing files:** disc 2197's image and mapfile at `/projects/dvd_rescue/`
 must be moved into the new per-env layout
-(`/projects/dvd_rescue_work/dev/2197-<safe_fp>/`) rather than deleted. This is a
+(`/projects/dvd_rescue/dev/2197-<safe_fp>/`) rather than deleted. This is a
 one-time manual step listed in the implementation plan.
 
 ---
