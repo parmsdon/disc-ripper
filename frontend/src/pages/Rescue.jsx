@@ -6,8 +6,8 @@ const POLL_MS = 1500;
 const LOG_POLL_MS = 1500;
 
 const ACTION_LABELS = {
-  ddrescue: "1. Run ddrescue",
-  make_iso_and_replace: "2. Make ISO & Replace",
+  ddrescue: "Run ddrescue",
+  make_iso_and_replace: "Make ISO & Replace",
   clear_files: "Clear Rescue Files",
 };
 
@@ -101,7 +101,14 @@ function DrivePills({ driveHistory, untriedDrives }) {
     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
       {(driveHistory || []).map((h) => {
         const bad = h.unreadable_bytes;
-        const badStr = bad > 0 ? `${fmtBytesShort(bad)} bad` : "clean";
+        // null means no figure was recorded — never show as "clean"
+        const badStr = h.run_status === "failed"
+          ? "failed"
+          : bad == null
+            ? "unknown"
+            : bad === 0
+              ? "clean"
+              : `${fmtBytesShort(bad)} bad`;
         const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""} · ${badStr}`;
         return (
           <span
@@ -130,18 +137,21 @@ function DiscMap({ rescued, bad, untried, total }) {
   const pRescued = (rescued / total) * 100;
   const pBad     = (bad / total) * 100;
   const pUntried = (untried / total) * 100;
+  // Render proportionally but give each non-zero area a minimum hairline so
+  // 0.01% bad doesn't vanish entirely.  The rescued bar shrinks to compensate.
+  const MIN_PX = 2; // px minimum for bad / untried when non-zero
   return (
     <div
-      title={`Rescued ${(pRescued).toFixed(1)}% · Bad ${(pBad).toFixed(2)}% · Untried ${(pUntried).toFixed(1)}%`}
+      title={`Rescued ${pRescued.toFixed(2)}% · Bad ${pBad.toFixed(3)}% · Untried ${pUntried.toFixed(2)}%`}
       style={{
         height: 8, borderRadius: 4, overflow: "hidden",
         background: "var(--border)", display: "flex",
         marginTop: 6, marginBottom: 2,
       }}
     >
-      <div style={{ width: `${pRescued}%`, background: "#4a9", flexShrink: 0 }} />
-      <div style={{ width: `${pBad}%`,     background: "#c44", flexShrink: 0 }} />
-      {/* untried is implicit remainder */}
+      <div style={{ width: `${pRescued}%`, minWidth: rescued > 0 ? undefined : 0, background: "#4a9", flexShrink: 1, flexGrow: 0 }} />
+      {bad > 0     && <div style={{ width: `${pBad}%`,     minWidth: MIN_PX, background: "#c44", flexShrink: 0 }} />}
+      {untried > 0 && <div style={{ width: `${pUntried}%`, minWidth: MIN_PX, background: "var(--border-strong, #888)", flexShrink: 0 }} />}
     </div>
   );
 }
@@ -170,11 +180,14 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
 
   const isActive = STATUS_RUNNING.has(status);
   const isDone = status === "done";
+  const isFailed = status === "failed" || status === "interrupted" || status === "cancelled";
 
   // ── ddrescue progress ──
   if (action === "ddrescue") {
     const hasMap = total != null && total > 0;
-    const rescuedPct  = hasMap ? (rescued / total) * 100 : null;
+    // Floor rescued % to avoid 100.0% while untried or bad sectors remain.
+    const rescuedRaw  = hasMap ? (rescued / total) * 100 : null;
+    const rescuedPct  = rescuedRaw != null ? Math.floor(rescuedRaw * 10) / 10 : null;
     const badPct      = hasMap ? (bad / total) * 100 : null;
     const untriedLeft = hasMap ? (untried ?? (total - (rescued ?? 0) - (bad ?? 0))) : null;
 
@@ -204,15 +217,21 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
           comparisonEl = <span style={{ color: "#c33" }}>Worse than existing rip by {fmtBytesShort(-diff)}</span>;
         }
       }
-    } else if (hasMap && isActive && existingUnreadable != null && bad != null) {
-      if (existingUnreadable === 0) {
-        comparisonEl = <span className="catalogue-dim">Previous rip was clean</span>;
+    } else if (hasMap && (isActive || isFailed) && existingUnreadable != null) {
+      // Current unreadable = untried + bad (sectors we know are bad plus those not yet read).
+      const currentUnreadable = (untriedLeft ?? 0) + (bad ?? 0);
+      if (existingUnreadable == null) {
+        comparisonEl = <span className="catalogue-dim">No previous rip to compare</span>;
+      } else if (existingUnreadable === 0) {
+        comparisonEl = <span className="catalogue-dim">Previous rip was already clean</span>;
       } else {
-        const diff = existingUnreadable - bad;
+        const diff = existingUnreadable - currentUnreadable;
         if (diff > 0) {
-          comparisonEl = <span style={{ color: "#4a9" }}>Already better: {fmtBytesShort(diff)} less bad so far</span>;
+          comparisonEl = <span style={{ color: "#4a9" }}>Already better: {fmtBytesShort(currentUnreadable)} unread vs {fmtBytesShort(existingUnreadable)} in existing rip</span>;
+        } else if (diff === 0) {
+          comparisonEl = <span className="catalogue-dim">Same as existing rip ({fmtBytesShort(existingUnreadable)})</span>;
         } else {
-          comparisonEl = <span className="catalogue-dim">Existing rip had {fmtBytesShort(existingUnreadable)} bad</span>;
+          comparisonEl = <span className="catalogue-dim">Existing rip: {fmtBytesShort(existingUnreadable)} lost</span>;
         }
       }
     }
@@ -221,7 +240,10 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
       <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
         {/* Phase + elapsed + read rate */}
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 6 }}>
-          {phaseName(phase) && <span style={{ fontWeight: 600 }}>{phaseName(phase)}</span>}
+          {isFailed
+            ? <span style={{ fontWeight: 600, color: "#c33" }}>Run {status}</span>
+            : phaseName(phase) && <span style={{ fontWeight: 600 }}>{phaseName(phase)}</span>
+          }
           {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
           {readRate != null && readRate > 0 && isActive && (
             <span className="catalogue-dim">{fmtBytesShort(readRate)}/s</span>

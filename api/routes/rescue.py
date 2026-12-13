@@ -258,6 +258,7 @@ def rescue_status():
                 "drive_label": label,
                 "run_date": r.completed_at.strftime("%d %b") if r.completed_at else None,
                 "unreadable_bytes": r.ddrescue_unreadable_bytes,
+                "run_status": r.status,
                 "is_current_drive": label == current_label,
             })
 

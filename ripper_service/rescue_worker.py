@@ -520,6 +520,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             if run is None:
                 return
             action = run.action
+            run_drive_label = run.drive_label
             disc = _sess.get(Disc, run.disc_id) if run.disc_id else None
             catalog = _sess.get(Catalog, disc.catalog_id) if (disc and disc.catalog_id) else None
             # Touch all column attributes while the session is live so that
@@ -554,9 +555,24 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             if not drives:
                 _fail("No drives configured — check dev.yaml drives section on the ripper machine")
                 return
-            device_path = drives[0].get("device")
+            # Find the drive that holds the eligible disc by matching the label
+            # recorded on the rescue run.  Never fall back to drives[0]: an empty
+            # first drive would cause ddrescue / MakeMKV to target the wrong device.
+            if not run_drive_label:
+                _fail("rescue run has no drive_label — cannot determine which drive to use")
+                return
+            drive_cfg = next(
+                (d for d in drives if d.get("label") == run_drive_label), None
+            )
+            if drive_cfg is None:
+                _fail(
+                    f"Drive '{run_drive_label}' not found in config drives list — "
+                    f"check drives section on the ripper machine"
+                )
+                return
+            device_path = drive_cfg.get("device")
             if not device_path:
-                _fail("drives[0].device not set in config")
+                _fail(f"Drive '{run_drive_label}' has no device path in config")
                 return
 
         # --- Create work folder and log file ---
