@@ -113,15 +113,15 @@ body {
 
 .content {
   flex: 1;
-  padding: 12px 24px;
+  padding: 6px 24px 12px;
 }
 
 .panel {
   background: var(--panel);
   border: 1px solid var(--panel-border);
   border-radius: 6px;
-  padding: 16px;
-  margin-bottom: 16px;
+  padding: 10px 16px;
+  margin-bottom: 12px;
 }
 
 .panel h2 {
@@ -131,6 +131,11 @@ body {
   color: var(--text-dim);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+/* Standalone header panel: h2 is the only child — no bottom margin wasted */
+.panel h2:last-child {
+  margin-bottom: 0;
 }
 
 .panel-heading-row {
@@ -825,8 +830,8 @@ button:disabled {
   background: var(--bg);
   border: 1px solid var(--panel-border);
   border-radius: 6px;
-  padding: 10px 16px;
-  margin-bottom: 16px;
+  padding: 7px 16px;
+  margin-bottom: 12px;
 }
 
 .control-bar-group {
@@ -855,11 +860,11 @@ button:disabled {
   background: var(--panel);
   border: 1px solid var(--panel-border);
   border-radius: 6px;
-  padding: 6px 14px;
+  padding: 4px 14px;
   /* Fixed height: all states (idle, ripping, error, protected, etc.) share
      the same row height so 9 drives fit on a 1920×1080 screen without
      scrolling. overflow hidden clips anything that exceeds the box. */
-  height: 68px;
+  height: 60px;
   overflow: hidden;
 }
 

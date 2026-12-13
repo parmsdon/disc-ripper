@@ -3805,3 +3805,58 @@ def test_rescue_log_always_reset(flask_client):
     )
     # Latest value (1024 MB) must appear in rendered output.
     assert "1024" in data["text"], f"Rendered text must contain latest value: {data['text']!r}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 81: rescue_status includes current_drive_label
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_current_drive_label(flask_client):
+    """GET /api/rescue/status must include current_drive_label set to the
+    label of the drive currently holding the disc, so the UI can show a
+    'current' pill before any rescue run has been created.
+
+    Before any rescue run: drive_history is empty, current_drive_label is set.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    dev_drive = Drive(device_path="/dev/sr_cdl81", label="Drive 81",
+                      active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    make_disc(session, dev_drive.id, fingerprint="fp-cdl81", quality="dirty")
+
+    # Satisfy rescue eligibility prerequisites.
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test81"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    # No runs yet → drive_history is empty.
+    assert data.get("drive_history") == [], (
+        f"drive_history must be empty before any run; got: {data.get('drive_history')}"
+    )
+    # current_drive_label must name the drive holding the disc.
+    assert data.get("current_drive_label") == "Drive 81", (
+        f"current_drive_label must be 'Drive 81'; got: {data.get('current_drive_label')!r}"
+    )

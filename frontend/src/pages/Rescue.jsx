@@ -62,10 +62,22 @@ function fmtDuration(ms) {
 
 // ── Drive pills ──────────────────────────────────────────────────────────────
 
-function DrivePills({ driveHistory, untriedDrives }) {
-  if (!driveHistory?.length && !untriedDrives?.length) return null;
+function DrivePills({ driveHistory, untriedDrives, currentDriveLabel }) {
+  const historyLabels = new Set((driveHistory || []).map((h) => h.drive_label));
+  // Show a "current" pill only when the current drive has no history entry yet.
+  const showCurrentPill = currentDriveLabel && !historyLabels.has(currentDriveLabel);
+  if (!driveHistory?.length && !untriedDrives?.length && !showCurrentPill) return null;
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+      {showCurrentPill && (
+        <span
+          className="status-pill ripping"
+          style={{ fontWeight: 700, outline: "2px solid currentColor", outlineOffset: 1 }}
+          title="Current drive"
+        >
+          {currentDriveLabel} · current
+        </span>
+      )}
       {(driveHistory || []).map((h) => {
         const bad = h.unreadable_bytes;
         // null means no figure was recorded — never show as "clean"
@@ -510,7 +522,7 @@ export default function Rescue() {
     enabled, disc, current_run, img_exists, rescue_img_bytes, rescue_dir,
     rescue_dir_free_gb: free_gb,
     existing_rip_unreadable_bytes, existing_rip_method,
-    drive_history, untried_drives,
+    drive_history, untried_drives, current_drive_label,
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
@@ -550,8 +562,8 @@ export default function Rescue() {
         </div>
       )}
 
-      {/* Item 4: Drive pills */}
-      <DrivePills driveHistory={drive_history} untriedDrives={untried_drives} />
+      {/* Drive pills */}
+      <DrivePills driveHistory={drive_history} untriedDrives={untried_drives} currentDriveLabel={current_drive_label} />
 
       {/* Action buttons */}
       {enabled && (

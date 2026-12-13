@@ -284,6 +284,7 @@ def rescue_status():
         "active_rescue_count": _active_rescue_count(session, env),
         "drive_history": drive_history,
         "untried_drives": untried_drives,
+        "current_drive_label": rescue_drive.label if rescue_drive else None,
         "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
     })

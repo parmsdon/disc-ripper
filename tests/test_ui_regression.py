@@ -630,6 +630,62 @@ def test_rescue_tab_visible_in_all_envs(ui_page, ui_server):
     )
 
 
+def test_rescue_current_drive_pill_before_any_run(ui_page, ui_server):
+    """Before any rescue run, the drive holding the disc must show a
+    highlighted 'current' pill.  Previously this drive was absent entirely
+    from the DrivePills row (only 'untried' drives were listed).
+    Uses Playwright route interception to inject a status with no history.
+    """
+    import json
+
+    mock_status = {
+        "eligible": True,
+        "eligibility_reason": None,
+        "enabled": True,
+        "rescue_dir": "/projects/dvd_rescue_work/test",
+        "rescue_dir_free_gb": 50.0,
+        "img_exists": False,
+        "rescue_img_bytes": None,
+        "active_rescue_count": 0,
+        "drive_history": [],          # no runs yet
+        "untried_drives": ["Drive 1"],
+        "current_drive_label": "Drive 2",
+        "existing_rip_unreadable_bytes": None,
+        "existing_rip_method": None,
+        "disc": {
+            "id": 9998,
+            "temp_name": "Some Movie",
+            "disc_fingerprint": "ui-test-fp2",
+            "rip_quality": "dirty",
+            "needs_rerip": False,
+            "raw_path": None,
+            "album_title": None,
+            "album_artist": None,
+        },
+        "current_run": None,
+    }
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle)
+    _goto(ui_page, "/rescue")
+
+    body_text = ui_page.locator("body").inner_text()
+
+    # Status pills use CSS text-transform:uppercase, so inner_text() is uppercased.
+    assert "DRIVE 2 · CURRENT" in body_text, (
+        f"Expected 'DRIVE 2 · CURRENT' pill before any run; body: {body_text[:500]!r}"
+    )
+    assert "DRIVE 1 · UNTRIED" in body_text, (
+        f"Expected 'DRIVE 1 · UNTRIED' pill; body: {body_text[:500]!r}"
+    )
+
+
 def test_rescue_progress_panel_partial_not_full(ui_page, ui_server):
     """With 15% untried, the ProgressPanel must show ~85% rescued (not 100%)
     and display 'Still to try:'.
@@ -657,6 +713,7 @@ def test_rescue_progress_panel_partial_not_full(ui_page, ui_server):
         "active_rescue_count": 1,
         "drive_history": [],
         "untried_drives": [],
+        "current_drive_label": "Drive 2",
         "existing_rip_unreadable_bytes": None,
         "existing_rip_method": None,
         "disc": {
