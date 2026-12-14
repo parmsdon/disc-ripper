@@ -84,6 +84,9 @@ Scenarios:
  76.  rescue_terminal_emulation                   – applyTerminalChunk handles \\r + ESC[nA ddrescue log updates
  77.  backfill_reads_log_file_then_db_tail        – backfill reads log file when accessible, falls back to DB tail
  78.  rescue_start_accepts_retry_bad_sectors      – POST /api/rescue/start with retry_bad_sectors → 201
+ 83.  rescue_settings_img_in_second_drive         – _update_rescue_settings finds img when disc is in Drive 2
+ 84.  rescue_ddrescue_new_drive_uses_retrim       – new drive: pass 2 includes -M when mapfile exists
+ 85.  rescue_ddrescue_same_drive_no_retrim        – same drive: pass 2 has no -M
 """
 import importlib.util
 import os
@@ -3952,3 +3955,197 @@ def test_rescue_status_rescue_unreadable_bytes(flask_client):
         "rescue_unreadable_bytes must be less than existing_rip_unreadable_bytes "
         "so the UI enables Make ISO & Replace"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 83: _update_rescue_settings finds img when disc is in Drive 2
+# ---------------------------------------------------------------------------
+
+def test_rescue_settings_img_in_second_drive(db):
+    """_update_rescue_settings must report ripper_rescue_img when the
+    eligible disc (and its .img file) is in Drive 2, not Drive 1.
+
+    The old code used .limit(1) on the lowest-id drive, so Drive 1 (empty)
+    blocked discovery of the image in Drive 2.
+    """
+    import tempfile
+    from ripper_service.rescue_worker import _update_rescue_settings
+
+    session, factory, _first_drive_id, cfg, root = db
+
+    # Drive 1 (already seeded by fixture) has no eligible disc — just leave it.
+
+    # Drive 2: a second active drive with an eligible disc.
+    drive2 = Drive(device_path="/dev/sr_test83b", label="Drive 2 (83)", active=True, env="test")
+    session.add(drive2)
+    session.flush()
+
+    disc2 = make_disc(session, drive2.id, fingerprint="fp-83-d2")
+    disc2.status = DiscStatus.ripped
+    session.flush()
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        # Create the expected img file inside the work folder for disc2.
+        safe_fp = "fp-83-d2"
+        work_folder = Path(rescue_dir) / f"{disc2.id}-{safe_fp}"
+        work_folder.mkdir()
+        img_path = work_folder / f"{disc2.id}.img"
+        img_path.write_bytes(b"fake image content")
+
+        test_cfg = dict(cfg)
+        test_cfg["storage"] = dict(cfg.get("storage", {}))
+        test_cfg["storage"]["rescue_dir"] = rescue_dir
+
+        _update_rescue_settings(session, test_cfg)
+
+        img_setting = session.get(Setting, "ripper_rescue_img")
+        assert img_setting is not None, "ripper_rescue_img Setting must exist"
+        assert img_setting.value == str(img_path), (
+            f"ripper_rescue_img must point to Drive 2's image; got {img_setting.value!r}"
+        )
+        img_bytes_setting = session.get(Setting, "ripper_rescue_img_bytes")
+        assert img_bytes_setting is not None
+        assert img_bytes_setting.value == str(len(b"fake image content")), (
+            f"ripper_rescue_img_bytes must equal file size; got {img_bytes_setting.value!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 84: new drive: pass 2 includes -M when mapfile exists
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_new_drive_uses_retrim(db):
+    """When is_new_drive=True and a mapfile already exists, pass 2 of
+    _action_ddrescue must include -M (--retrim) so the fresh drive re-attempts
+    sectors that the previous drive marked as confirmed-bad.
+    """
+    import threading
+    import tempfile
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        # Create a minimal mapfile so _action_ddrescue sees an existing file.
+        map_path.write_text("# ddrescue map\n0x00000000     0x100000000  -\n")
+        log_path = work_folder / "run_84.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-84-new-drive")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            captured_commands.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
+                    is_new_drive=True,
+                )
+
+    assert ok is True, "action must succeed"
+    assert len(captured_commands) == 2, (
+        f"Expected 2 _stream_subprocess calls (passes 1+2); got {len(captured_commands)}"
+    )
+    pass2_cmd = captured_commands[1]
+    assert "-M" in pass2_cmd, (
+        f"Pass 2 must include -M (--retrim) for a new drive when a mapfile exists; got {pass2_cmd}"
+    )
+    assert "-r0" in pass2_cmd, f"Pass 2 must still have -r0; got {pass2_cmd}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 85: same drive: pass 2 has no -M
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_same_drive_no_retrim(db):
+    """When is_new_drive=False, pass 2 of _action_ddrescue must NOT include -M;
+    sectors already marked bad from prior runs on this drive are intentionally
+    skipped — adding -M would endlessly re-scrape them.
+    """
+    import threading
+    import tempfile
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        # Create a mapfile so the "is_new_drive and map_path.exists()" branch
+        # would fire if is_new_drive were mistakenly True.
+        map_path.write_text("# ddrescue map\n0x00000000     0x100000000  -\n")
+        log_path = work_folder / "run_85.log"
+
+        disc = make_disc(session, drive_id, fingerprint="fp-85-same-drive")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            captured_commands.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
+                    is_new_drive=False,
+                )
+
+    assert ok is True, "action must succeed"
+    assert len(captured_commands) == 2, (
+        f"Expected 2 _stream_subprocess calls (passes 1+2); got {len(captured_commands)}"
+    )
+    pass2_cmd = captured_commands[1]
+    assert "-M" not in pass2_cmd, (
+        f"Pass 2 must NOT include -M for the same/known drive; got {pass2_cmd}"
+    )
+    assert "-r0" in pass2_cmd, f"Pass 2 must still have -r0; got {pass2_cmd}"

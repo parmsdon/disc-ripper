@@ -384,7 +384,6 @@ export default function Rescue() {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
   const [logLines, setLogLines] = useState([]);
-  const [outputOpen, setOutputOpen] = useState(false);
   const [actionPending, setActionPending] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
@@ -410,7 +409,6 @@ export default function Rescue() {
           setUserScrolledUp(false);
           prevMapfileRef.current = null;
           setReadRate(null);
-          if (runId !== null) setOutputOpen(true);
         }
         // Compute read rate from observed changes in rescued_bytes.
         // mapfile_updated_at changes every ~2 s (each DB poll) even when
@@ -502,7 +500,6 @@ export default function Rescue() {
         lastLogTextRef.current = "";
         setLogLines([]);
         setUserScrolledUp(false);
-        setOutputOpen(true);
         fetchStatus();
       })
       .catch((e) => setError(e.message))
@@ -555,6 +552,19 @@ export default function Rescue() {
   // Retry Bad Sectors: enabled when image exists and mapfile still has bad/untried bytes.
   const hasBadOrUntried = (run?.mapfile_bad_bytes ?? 0) > 0 || (run?.mapfile_untried_bytes ?? 0) > 0;
 
+  // Tooltip for buttons disabled because the rescue image is absent.
+  // When a completed ddrescue run exists the image should be there but isn't
+  // (moved/deleted); report its expected path rather than "Run ddrescue first".
+  const hasCompletedRun = rescue_unreadable_bytes != null;
+  const expectedImgPath = disc && rescue_dir && disc.disc_fingerprint
+    ? `${rescue_dir}/${disc.id}-${disc.disc_fingerprint.replace(/:/g, "-")}/${disc.id}.img`
+    : null;
+  const imgMissingReason = !img_exists
+    ? (hasCompletedRun && expectedImgPath
+        ? `Image file not found at ${expectedImgPath}`
+        : "Run ddrescue first to create the image")
+    : null;
+
   return (
     <div>
       <div className="panel"><h2>Rescue</h2></div>
@@ -601,7 +611,7 @@ export default function Rescue() {
           <button
             onClick={() => handleStart("retry_bad_sectors")}
             disabled={anyBusy || !img_exists || !hasBadOrUntried}
-            title={!img_exists ? "Run ddrescue first to create the image and mapfile" : !hasBadOrUntried ? "No bad or untried sectors remain" : undefined}
+            title={!img_exists ? imgMissingReason : !hasBadOrUntried ? "No bad or untried sectors remain" : undefined}
             className="ripping-toggle"
           >
             {ACTION_LABELS.retry_bad_sectors}
@@ -611,7 +621,7 @@ export default function Rescue() {
             disabled={anyBusy || !img_exists || !makeIsoQualityOk}
             title={
               !img_exists
-                ? "Run ddrescue first to create the image"
+                ? imgMissingReason
                 : !makeIsoQualityOk
                   ? `Rescue (${fmtBytesShort(rescue_unreadable_bytes)} bad) is not better than existing rip (${fmtBytesShort(existing_rip_unreadable_bytes)} lost) — cannot replace`
                   : undefined
@@ -685,24 +695,13 @@ export default function Rescue() {
             />
           )}
 
-          {/* Collapsible output pane */}
-          <div>
-            <button
-              onClick={() => setOutputOpen((o) => !o)}
-              style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted, #888)", fontSize: 13, padding: "2px 0", marginBottom: outputOpen ? 6 : 0, display: "flex", alignItems: "center", gap: 4 }}
-            >
-              <span>{outputOpen ? "▾" : "▸"}</span>
-              <span>Output {logLines.length > 0 ? `(${logLines.length} lines)` : ""}</span>
-            </button>
-            {outputOpen && (
-              <div
-                ref={logRef}
-                onScroll={handleLogScroll}
-                style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 390px)", minHeight: 220, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
-              >
-                {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
-              </div>
-            )}
+          {/* Output pane — always visible */}
+          <div
+            ref={logRef}
+            onScroll={handleLogScroll}
+            style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 390px)", minHeight: 220, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+          >
+            {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
           </div>
         </div>
       )}

@@ -133,10 +133,23 @@ with no timeout:
 ddrescue -b 2048 -n --mapfile-interval=10 <device> disc.img disc.map
 ```
 
-**Pass 2** (slow scrape, up to 3 retries on bad sectors):
+**Pass 2** (scrape; flags depend on whether this drive has previously run on this disc):
+
+*New drive* (no prior ddrescue / retry-bad-sectors run on this drive for this disc):
 ```
-ddrescue -b 2048 -d -r3 --mapfile-interval=10 <device> disc.img disc.map
+ddrescue -b 2048 -d -r0 -M --mapfile-interval=10 <device> disc.img disc.map
 ```
+
+*Same/known drive* (this drive already contributed to the mapfile):
+```
+ddrescue -b 2048 -d -r0 --mapfile-interval=10 <device> disc.img disc.map
+```
+
+`-M` (`--retrim`) re-marks every sector the previous drive reported as confirmed-bad
+(`-` status) as non-scraped (`/`), so the new drive re-attempts every area the first
+drive could not read.  Without it, ddrescue skips `-` sectors entirely and a fresh drive
+finishes in seconds having read nothing new.  `-M` is only applied when a mapfile already
+exists (prior-run data to re-examine); if no mapfile exists yet it is omitted.
 
 `-b 2048` is required for optical media (avoids "Unaligned read error" with direct I/O).  
 `--mapfile-interval=10` keeps the mapfile fresh for the progress panel (§7) without

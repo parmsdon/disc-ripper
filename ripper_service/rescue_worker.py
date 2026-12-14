@@ -73,13 +73,15 @@ def _update_rescue_settings(session, cfg: dict) -> None:
     img_value = ""
     img_bytes_value = ""
     if dir_value:
-        drive = session.scalars(
+        # Check ALL active drives, not just the first one: the eligible disc may
+        # be in Drive 2, Drive 3, etc.  The first drive whose disc has a matching
+        # .img file wins; ties are broken by ascending drive id.
+        all_drives = session.scalars(
             sa_select(Drive)
             .where(Drive.env == env, Drive.active.is_(True))
             .order_by(Drive.id)
-            .limit(1)
-        ).first()
-        if drive:
+        ).all()
+        for drive in all_drives:
             disc = session.scalars(
                 sa_select(Disc)
                 .where(
@@ -87,6 +89,7 @@ def _update_rescue_settings(session, cfg: dict) -> None:
                     Disc.status.in_([
                         DiscStatus.queued, DiscStatus.ripping,
                         DiscStatus.ripped, DiscStatus.error,
+                        DiscStatus.cancelled,
                     ])
                 )
                 .order_by(Disc.created_at.desc())
@@ -101,6 +104,7 @@ def _update_rescue_settings(session, cfg: dict) -> None:
                         img_bytes_value = str(img_path.stat().st_size)
                     except OSError:
                         img_bytes_value = ""
+                    break  # found the image; stop scanning drives
 
     for key, value in [
         ("ripper_rescue_dir", dir_value),
@@ -619,6 +623,21 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                      disc.ripped_at, disc.raw_path)
             if catalog:
                 _ = catalog.title, catalog.year
+            # Determine whether this is the first time this drive has worked on
+            # this disc's mapfile.  Used by _action_ddrescue to decide whether
+            # to add -M (--retrim) to pass 2.
+            is_new_drive = True
+            if action == "ddrescue" and disc and run_drive_label:
+                prior_runs = _sess.scalars(
+                    sa_select(RescueRun)
+                    .where(
+                        RescueRun.disc_id == disc.id,
+                        RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
+                        RescueRun.id != run_id,
+                    )
+                ).all()
+                prior_drive_labels = {r.drive_label for r in prior_runs if r.drive_label}
+                is_new_drive = run_drive_label not in prior_drive_labels
         finally:
             _sess.close()  # detaches disc/catalog; loaded column values remain usable
 
@@ -700,6 +719,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                     ok = _action_ddrescue(
                         run_id, device_path, img_path, map_path, work_folder,
                         log_file, session_factory, cancelled,
+                        is_new_drive=is_new_drive,
                     )
                     final_status = "done" if ok else "failed"
                     if ok and img_path.exists():
@@ -1167,21 +1187,30 @@ def _run_css_unlock_summary(
     except Exception:
         pass
 
-    # Extract disc title from TINFO:0,27,0,"<title>" (MakeMKV robot protocol).
-    title = ""
+    # Extract disc name from MakeMKV robot output.
+    # CINFO:2,0,"<name>" is the disc title; CINFO:28,0,"<name>" is the volume
+    # label (fallback).  TINFO:0,27,0 is the output *filename* (e.g. B1_t00.mkv)
+    # and must NOT be used here.
+    disc_name = ""
+    vol_label = ""
     for line in (result.stdout or "").splitlines():
-        m = re.match(r'^TINFO:0,27,0,"(.*)"', line)
-        if m:
-            title = m.group(1)
-            break
+        if not disc_name:
+            m = re.match(r'^CINFO:2,0,"(.*)"', line)
+            if m:
+                disc_name = m.group(1)
+        if not vol_label:
+            m = re.match(r'^CINFO:28,0,"(.*)"', line)
+            if m:
+                vol_label = m.group(1)
+    display_name = disc_name or vol_label
 
     if result.returncode != 0:
         _write_log_line(
             log_file,
             f"Warning: CSS unlock exited rc={result.returncode} (continuing)",
         )
-    elif title:
-        _write_log_line(log_file, f"Drive unlocked: {title}")
+    elif display_name:
+        _write_log_line(log_file, f"Drive unlocked: {display_name}")
     else:
         _write_log_line(log_file, "Drive unlocked")
 
@@ -1198,11 +1227,16 @@ def _action_ddrescue(
     log_file,
     session_factory,
     cancelled: threading.Event,
+    is_new_drive: bool = False,
 ) -> bool:
     """CSS unlock + two-pass ddrescue (fast copy + scrape, no retries).
 
     Pass 1: -n (no scrape/trim), fast copy of readable sectors.
     Pass 2: -d -r0 (direct I/O scrape, zero retries on bad sectors).
+      If is_new_drive is True AND a mapfile already exists from a prior run,
+      -M (--retrim) is added so the new drive re-attempts every sector that the
+      previous drive marked as bad.  Without -M, ddrescue skips '-' sectors and
+      a new drive finishes in seconds having read nothing new.
     Use the separate "retry_bad_sectors" action for explicit retries (-r3).
 
     CSS unlock: makemkvcon -r info disc:N authenticates the drive so ddrescue
@@ -1248,9 +1282,18 @@ def _action_ddrescue(
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
 
-    _write_log_line(log_file, f"\n=== ddrescue pass 2 (scrape -d -r0) {device_path} -> {img_path} ===")
+    # -M (--retrim) re-marks all '-' (confirmed-bad) sectors as non-scraped so
+    # the new drive gets a chance to read areas the previous drive gave up on.
+    # Only add it when a mapfile already exists (prior-run data to re-examine).
+    use_retrim = is_new_drive and map_path.exists()
+    if use_retrim:
+        _write_log_line(log_file, "New drive for this disc: re-trying all failed areas (-M --retrim)")
+    pass2_label = "retrim + scrape -d -r0" if use_retrim else "scrape -d -r0"
+    _write_log_line(log_file, f"\n=== ddrescue pass 2 ({pass2_label}) {device_path} -> {img_path} ===")
     cmd2 = [
-        "ddrescue", "-b", "2048", "-d", "-r0", "--mapfile-interval=10",
+        "ddrescue", "-b", "2048", "-d", "-r0",
+        *(["-M"] if use_retrim else []),
+        "--mapfile-interval=10",
         str(device_path), str(img_path), str(map_path),
     ]
     rc2, was_cancelled2 = _stream_subprocess(
