@@ -800,3 +800,101 @@ def test_discord_board_header_format():
         assert len(header) <= _MAX_LINE, (
             f"Header too long ({len(header)} > {_MAX_LINE}): {header!r}"
         )
+
+
+def test_rescue_make_iso_enabled_when_rescue_beats_existing(ui_page, ui_server):
+    """Make ISO & Replace button must be enabled when an image exists and the
+    rescue result (rescue_unreadable_bytes) is better than the existing rip
+    (existing_rip_unreadable_bytes).
+
+    Scenario from disc #2197, Drive 2: 954.4 KB bad, 823.3 KB better than the
+    existing rip — the button was incorrectly disabled because the enable
+    condition only checked img_exists and not the quality comparison.
+    """
+    import json
+
+    # 954.4 KB bad + 823.3 KB improvement = ~1.78 MB existing rip
+    rescue_bad = 977_000     # ~954.4 KB
+    existing = 1_800_000     # ~1.76 MB (823 KB worse than rescue)
+
+    mock_status = {
+        "enabled": True,
+        "reason": None,
+        "rescue_dir": "/projects/dvd_rescue/dev",
+        "rescue_dir_free_gb": 42.0,
+        "img_exists": True,
+        "rescue_img_bytes": 4_700_000_000,
+        "active_rescue_count": 0,
+        "drive_history": [
+            {"drive_label": "Drive 2", "run_date": "14 Dec", "unreadable_bytes": rescue_bad,
+             "run_status": "done", "is_current_drive": True, "is_running": False}
+        ],
+        "untried_drives": [],
+        "current_drive_label": "Drive 2",
+        "existing_rip_unreadable_bytes": existing,
+        "existing_rip_method": "dvdbackup",
+        "rescue_unreadable_bytes": rescue_bad,
+        "disc": {
+            "id": 2197,
+            "temp_name": "Some Film",
+            "disc_fingerprint": "ifo-8c690a14d030a797",
+            "rip_quality": "dirty",
+            "needs_rerip": False,
+            "raw_path": "/dvd_store/raw/2197/SOME_FILM.iso",
+            "album_title": None,
+            "album_artist": None,
+            "status": "ripped",
+            "unreadable_bytes": existing,
+            "rip_method": "dvdbackup",
+            "error_message": None,
+        },
+        "current_run": {
+            "id": 42,
+            "action": "ddrescue",
+            "status": "done",
+            "started_at": "2026-12-14T10:00:00",
+            "completed_at": "2026-12-14T11:00:00",
+            "iso_path": "2197-ifo-8c690a14d030a797/2197.img",
+            "fingerprint_mismatch": False,
+            "output_bytes": 4_700_000_000,
+            "log": "",
+            "cancel_requested": False,
+            "ddrescue_unreadable_bytes": rescue_bad,
+            "mapfile_total_bytes": 4_700_977_000,
+            "mapfile_rescued_bytes": 4_700_000_000,
+            "mapfile_bad_bytes": rescue_bad,
+            "mapfile_untried_bytes": 0,
+            "mapfile_phase": "1",
+            "mapfile_status_char": "+",
+            "mapfile_updated_at": "2026-12-14T11:00:00",
+            "mapfile_rescued_at": "2026-12-14T10:59:00",
+        },
+    }
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle)
+    _goto(ui_page, "/rescue")
+
+    # "Make ISO & Replace" must be an enabled button (not disabled).
+    make_iso_btn = ui_page.locator("button", has_text="Make ISO & Replace")
+    assert make_iso_btn.count() > 0, "Make ISO & Replace button must be present"
+    is_disabled = make_iso_btn.first.get_attribute("disabled")
+    assert is_disabled is None, (
+        f"Make ISO & Replace must be ENABLED when rescue ({rescue_bad} B) beats "
+        f"existing rip ({existing} B); button was disabled"
+    )
+
+    # Phase line must show "Finished" (not "Pass 1 — Finished") for status_char='+'.
+    body_text = ui_page.locator("body").inner_text()
+    assert "Finished" in body_text, (
+        f"Phase line must show 'Finished' when status_char='+'; body: {body_text[:400]!r}"
+    )
+    assert "Pass 1 — Finished" not in body_text, (
+        f"Phase line must NOT show 'Pass 1 — Finished'; body: {body_text[:400]!r}"
+    )

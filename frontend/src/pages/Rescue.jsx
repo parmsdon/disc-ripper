@@ -23,8 +23,16 @@ const STATUS_CHAR_LABELS = {
   "+": "Finished",
 };
 function phaseName(phase, statusChar) {
+  if (statusChar === '+') return 'Finished';
   const opLabel = STATUS_CHAR_LABELS[statusChar];
+  // '/' (scraping) and '-' (retrying) only occur in pass 2 of the standard
+  // 2-pass workflow (-n then -d); the ddrescue mapfile resets the internal
+  // pass counter to 1 each invocation, so infer pass 2 from the status char.
+  if (statusChar === '/' || statusChar === '-') {
+    return opLabel ? `Pass 2 — ${opLabel}` : 'Pass 2';
+  }
   if (phase && opLabel) return `Pass ${phase} — ${opLabel}`;
+  if (opLabel) return opLabel;
   if (phase) return `Pass ${phase}`;
   return null;
 }
@@ -166,6 +174,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     mapfile_status_char: statusChar,
     mapfile_updated_at: updatedAt,
     mapfile_rescued_at: rescuedAt,
+    completed_at: completedAt,
     output_bytes, ddrescue_unreadable_bytes,
     action, status,
   } = run;
@@ -190,8 +199,14 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     const badPct      = hasMap ? (bad / total) * 100 : null;
     const untriedLeft = hasMap ? (untried ?? (total - (rescued ?? 0) - (bad ?? 0))) : null;
 
-    // Elapsed time
-    const elapsedMs = startedAt ? now - new Date(startedAt).getTime() : null;
+    // Elapsed time — freeze at completed_at once the run ends
+    const elapsedMs = startedAt
+      ? (isActive
+          ? now - new Date(startedAt).getTime()
+          : completedAt
+            ? new Date(completedAt).getTime() - new Date(startedAt).getTime()
+            : null)
+      : null;
 
     // Time since rescued bytes last increased
     const staleSecs = rescuedAt ? (now - new Date(rescuedAt).getTime()) / 1000 : null;
@@ -288,7 +303,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
         {isDone && ddrescue_unreadable_bytes != null && (
           <div style={{ marginTop: 4, fontWeight: 600, color: ddrescue_unreadable_bytes > 0 ? "#c33" : "#4a9" }}>
             {ddrescue_unreadable_bytes > 0
-              ? `${fmtBytesShort(ddrescue_unreadable_bytes)} unrecoverable`
+              ? `${fmtBytesShort(ddrescue_unreadable_bytes)} unread so far (try another drive)`
               : "Fully recovered — no bad sectors"}
           </div>
         )}
@@ -311,12 +326,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     return (
       <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
         {pct != null && (
-          <>
-            <div style={{ marginBottom: 4 }}>Decrypting: {pct.toFixed(0)}% ({fmtBytesShort(output_bytes)} / {fmtBytesShort(total)})</div>
-            <div style={{ height: 6, background: "var(--border)", borderRadius: 3, overflow: "hidden", marginBottom: 6 }}>
-              <div style={{ height: "100%", width: `${pct}%`, background: "#4a9", borderRadius: 3, transition: "width 0.5s" }} />
-            </div>
-          </>
+          <div style={{ marginBottom: 6 }}>Decrypting: {pct.toFixed(0)}% ({fmtBytesShort(output_bytes)} / {fmtBytesShort(total)})</div>
         )}
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
           {ISO_STEPS.slice(0, 4).map((step, i) => (
@@ -417,8 +427,13 @@ export default function Rescue() {
           } else if (bytes !== prev.rescued_bytes) {
             const dtMs = Date.now() - prev.observed_at_ms;
             const dBytes = bytes - prev.rescued_bytes;
-            if (dtMs > 0 && dBytes > 0) setReadRate(dBytes / (dtMs / 1000));
-            else if (dtMs > 0) setReadRate(0);
+            // Skip rate on first non-zero jump (prev=0): startup lag causes a
+            // multi-second backlog to land in one poll interval, inflating the rate.
+            if (dtMs > 0 && dBytes > 0 && prev.rescued_bytes > 0) {
+              setReadRate(dBytes / (dtMs / 1000));
+            } else if (dtMs > 0 && prev.rescued_bytes > 0) {
+              setReadRate(0);
+            }
             prevMapfileRef.current = { rescued_bytes: bytes, observed_at_ms: Date.now() };
           }
           // If bytes unchanged, keep the old observed_at_ms so dtMs accumulates correctly.
@@ -523,10 +538,22 @@ export default function Rescue() {
     rescue_dir_free_gb: free_gb,
     existing_rip_unreadable_bytes, existing_rip_method,
     drive_history, untried_drives, current_drive_label,
+    rescue_unreadable_bytes,
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
+
+  // Make ISO & Replace: enabled when image exists AND rescue beats existing rip
+  // (or no existing rip / unknown quality).
+  const noUsableRip = disc && (disc.status === "error" || disc.status === "cancelled");
+  const makeIsoQualityOk = noUsableRip
+    || rescue_unreadable_bytes == null
+    || existing_rip_unreadable_bytes == null
+    || rescue_unreadable_bytes < existing_rip_unreadable_bytes;
+
+  // Retry Bad Sectors: enabled when image exists and mapfile still has bad/untried bytes.
+  const hasBadOrUntried = (run?.mapfile_bad_bytes ?? 0) > 0 || (run?.mapfile_untried_bytes ?? 0) > 0;
 
   return (
     <div>
@@ -573,16 +600,22 @@ export default function Rescue() {
           </button>
           <button
             onClick={() => handleStart("retry_bad_sectors")}
-            disabled={anyBusy || !img_exists}
-            title={!img_exists ? "Run ddrescue first to create the image and mapfile" : undefined}
+            disabled={anyBusy || !img_exists || !hasBadOrUntried}
+            title={!img_exists ? "Run ddrescue first to create the image and mapfile" : !hasBadOrUntried ? "No bad or untried sectors remain" : undefined}
             className="ripping-toggle"
           >
             {ACTION_LABELS.retry_bad_sectors}
           </button>
           <button
             onClick={() => handleStart("make_iso_and_replace")}
-            disabled={anyBusy || !img_exists}
-            title={!img_exists ? "Run ddrescue first to create the image" : undefined}
+            disabled={anyBusy || !img_exists || !makeIsoQualityOk}
+            title={
+              !img_exists
+                ? "Run ddrescue first to create the image"
+                : !makeIsoQualityOk
+                  ? `Rescue (${fmtBytesShort(rescue_unreadable_bytes)} bad) is not better than existing rip (${fmtBytesShort(existing_rip_unreadable_bytes)} lost) — cannot replace`
+                  : undefined
+            }
             className="ripping-toggle"
           >
             {ACTION_LABELS.make_iso_and_replace}
@@ -622,52 +655,55 @@ export default function Rescue() {
         </div>
       )}
 
-      {/* Run status row */}
+      {/* Run section: heading, progress panel, output pane — indented to match disc details */}
       {run && (
-        <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <span>
-            <strong>{ACTION_LABELS[run.action] || run.action}</strong>
-            {" — "}
-            <span className={`status-pill ${runPillClass(run)}`}>{run.status}</span>
-          </span>
-          {runActive && (
-            <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">Cancel</button>
-          )}
-          {run.iso_path && (
-            <span className="catalogue-dim" style={{ fontSize: 12, fontFamily: "monospace" }}>ISO: {run.iso_path}</span>
-          )}
-        </div>
-      )}
+        <div style={{ marginLeft: 16, marginRight: 16 }}>
+          {/* Run status row */}
+          <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span>
+              <strong>{ACTION_LABELS[run.action] || run.action}</strong>
+              {" — "}
+              <span className={`status-pill ${runPillClass(run)}`}>{run.status}</span>
+            </span>
+            {runActive && (
+              <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">Cancel</button>
+            )}
+            {run.iso_path && (
+              <span className="catalogue-dim" style={{ fontSize: 12, fontFamily: "monospace" }}>
+                {run.action === "make_iso_and_replace" ? "ISO" : "Image"}: {run.iso_path}
+              </span>
+            )}
+          </div>
 
-      {/* Item 13: Progress panel */}
-      {run && (run.action === "ddrescue" || run.action === "make_iso_and_replace") && (
-        <ProgressPanel
-          run={run}
-          existingUnreadable={existing_rip_unreadable_bytes}
-          startedAt={run.started_at}
-          readRate={readRate}
-        />
-      )}
+          {/* Progress panel */}
+          {(run.action === "ddrescue" || run.action === "make_iso_and_replace") && (
+            <ProgressPanel
+              run={run}
+              existingUnreadable={existing_rip_unreadable_bytes}
+              startedAt={run.started_at}
+              readRate={readRate}
+            />
+          )}
 
-      {/* Collapsible output pane */}
-      {run && (
-        <div>
-          <button
-            onClick={() => setOutputOpen((o) => !o)}
-            style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted, #888)", fontSize: 13, padding: "2px 0", marginBottom: outputOpen ? 6 : 0, display: "flex", alignItems: "center", gap: 4 }}
-          >
-            <span>{outputOpen ? "▾" : "▸"}</span>
-            <span>Output {logLines.length > 0 ? `(${logLines.length} lines)` : ""}</span>
-          </button>
-          {outputOpen && (
-            <div
-              ref={logRef}
-              onScroll={handleLogScroll}
-              style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 390px)", minHeight: 220, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+          {/* Collapsible output pane */}
+          <div>
+            <button
+              onClick={() => setOutputOpen((o) => !o)}
+              style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted, #888)", fontSize: 13, padding: "2px 0", marginBottom: outputOpen ? 6 : 0, display: "flex", alignItems: "center", gap: 4 }}
             >
-              {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
-            </div>
-          )}
+              <span>{outputOpen ? "▾" : "▸"}</span>
+              <span>Output {logLines.length > 0 ? `(${logLines.length} lines)` : ""}</span>
+            </button>
+            {outputOpen && (
+              <div
+                ref={logRef}
+                onScroll={handleLogScroll}
+                style={{ background: "#0a0a0a", color: "#f5d76e", fontFamily: "monospace", fontSize: 14, padding: "10px 12px", borderRadius: 6, width: "100%", boxSizing: "border-box", height: "calc(100vh - 390px)", minHeight: 220, overflowY: "auto", overflowX: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+              >
+                {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -3870,3 +3870,85 @@ def test_rescue_status_current_drive_label(flask_client):
     assert data.get("current_drive_label") == "Drive 81", (
         f"current_drive_label must be 'Drive 81'; got: {data.get('current_drive_label')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 82: rescue_status includes rescue_unreadable_bytes
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_rescue_unreadable_bytes(flask_client):
+    """GET /api/rescue/status must include rescue_unreadable_bytes equal to the
+    minimum ddrescue_unreadable_bytes across completed ddrescue runs for the disc.
+
+    This field drives the Make ISO & Replace enable condition in the UI: the
+    button is enabled only when rescue_unreadable_bytes < existing_rip_unreadable_bytes
+    (or when no existing rip is known).  Scenario: disc #2197, Drive 2, 954.4 KB bad,
+    823.3 KB better than existing — the button was incorrectly disabled (#2197).
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, JobStatus, RipJob, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test82", label="Drive 82", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-82-rescue-bytes", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    # Existing rip: 2 MB lost
+    rip_job = RipJob(
+        disc_id=disc.id, drive_id=drv.id,
+        status=JobStatus.done, outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=2_097_152,
+        created_at=naive_utcnow(),
+    )
+    session.add(rip_job)
+
+    # Completed ddrescue run: 977 KB bad (better than existing)
+    rescue_run = RescueRun(
+        disc_id=disc.id, drive_label="Drive 82",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=977_000,
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+
+    # Satisfy rescue eligibility prerequisites.
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test82"),
+                     ("ripper_rescue_free_gb", "50"),
+                     ("ripper_rescue_img", f"/tmp/rescue_test82/{disc.id}-fp-82-rescue-bytes/{disc.id}.img"),
+                     ("ripper_rescue_img_bytes", "4000000000")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert "rescue_unreadable_bytes" in data, (
+        "Response must include rescue_unreadable_bytes"
+    )
+    assert data["rescue_unreadable_bytes"] == 977_000, (
+        f"rescue_unreadable_bytes must be 977000 (the ddrescue run's value); "
+        f"got {data['rescue_unreadable_bytes']!r}"
+    )
+    assert data["rescue_unreadable_bytes"] < data["existing_rip_unreadable_bytes"], (
+        "rescue_unreadable_bytes must be less than existing_rip_unreadable_bytes "
+        "so the UI enables Make ISO & Replace"
+    )

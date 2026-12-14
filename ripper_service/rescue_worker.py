@@ -419,7 +419,14 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
             raw = f.read()
         raw_text = raw.decode("utf-8", errors="replace")
         total_chars = len(raw_text)
-        tail = raw_text[-LOG_TAIL_BYTES:] if total_chars > LOG_TAIL_BYTES else raw_text
+        if total_chars > LOG_TAIL_BYTES:
+            tail = raw_text[-LOG_TAIL_BYTES:]
+            # Trim partial first line so the visible window starts at a line boundary.
+            first_nl = tail.find('\n')
+            if first_nl >= 0:
+                tail = tail[first_nl + 1:]
+        else:
+            tail = raw_text
         rendered = _apply_vt100(tail)
         run = session.get(RescueRun, run_id)
         if run:

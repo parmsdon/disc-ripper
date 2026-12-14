@@ -272,6 +272,25 @@ def rescue_status():
         and (rescue_drive is None or d.id != rescue_drive.id)
     ]
 
+    # Best rescue result for this disc: minimum unreadable bytes across all
+    # completed ddrescue/retry runs.  Used by the frontend to decide whether
+    # Make ISO & Replace can be enabled (rescue must beat the existing rip).
+    rescue_unreadable_bytes = None
+    if disc:
+        completed_rescue_runs = session.scalars(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == disc.id,
+                RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
+                RescueRun.status == "done",
+                RescueRun.ddrescue_unreadable_bytes.isnot(None),
+            )
+        ).all()
+        if completed_rescue_runs:
+            rescue_unreadable_bytes = min(
+                r.ddrescue_unreadable_bytes for r in completed_rescue_runs
+            )
+
     return jsonify({
         "enabled": enabled,
         "reason": eligibility_reason,
@@ -287,6 +306,7 @@ def rescue_status():
         "current_drive_label": rescue_drive.label if rescue_drive else None,
         "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
+        "rescue_unreadable_bytes": rescue_unreadable_bytes,
     })
 
 
