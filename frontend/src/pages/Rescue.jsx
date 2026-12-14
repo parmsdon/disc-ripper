@@ -106,7 +106,10 @@ function DrivePills({ driveHistory, untriedDrives, currentDriveLabel }) {
           : bad === 0
             ? "clean"
             : `${fmtBytesShort(bad)} bad`;
-    const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""} · ${badStr}`;
+    const recovStr = (h.recovered_this_run != null && h.recovered_this_run > 0)
+      ? `+${fmtBytesShort(h.recovered_this_run)}`
+      : null;
+    const label = `${h.drive_label}${h.run_date ? ` · ${h.run_date}` : ""}${recovStr ? ` · ${recovStr}` : ""} · ${badStr}`;
     pills.push({ key: h.drive_label, sortKey: _driveNum(h.drive_label), render: () => (
       <span
         className={`status-pill ${h.is_current_drive ? "ripping" : "done"}`}
@@ -176,6 +179,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     mapfile_rescued_at: rescuedAt,
     completed_at: completedAt,
     output_bytes, ddrescue_unreadable_bytes,
+    rescued_bytes_start: rescuedStart,
     action, status,
   } = run;
 
@@ -274,19 +278,26 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
         </div>
 
         {/* Bytes row */}
-        {hasMap && (
-          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
-            <span style={{ color: "#4a9" }}>
-              Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
-            </span>
-            {untriedLeft > 0 && (
-              <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>
-            )}
-            {bad > 0 && (
-              <span style={{ color: "#c33" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>
-            )}
-          </div>
-        )}
+        {hasMap && (() => {
+          const rescuedThisRun = (rescued != null && rescuedStart != null)
+            ? rescued - rescuedStart : null;
+          return (
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
+              <span style={{ color: "#4a9" }}>
+                Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
+              </span>
+              {rescuedThisRun != null && rescuedThisRun > 0 && (
+                <span style={{ color: "#4a9", fontWeight: 600 }}>+{fmtBytesShort(rescuedThisRun)} this run</span>
+              )}
+              {untriedLeft > 0 && (
+                <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>
+              )}
+              {bad > 0 && (
+                <span style={{ color: "#c33" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Disc map */}
         {hasMap && (
@@ -433,8 +444,15 @@ export default function Rescue() {
               setReadRate(0);
             }
             prevMapfileRef.current = { rescued_bytes: bytes, observed_at_ms: Date.now() };
+          } else {
+            // bytes unchanged — if stalled for >20s (2× mapfile-interval) show 0.
+            // Keep observed_at_ms unchanged so dtMs accumulates correctly when
+            // bytes eventually do change.
+            const stalledMs = Date.now() - prev.observed_at_ms;
+            if (stalledMs > 20_000) {
+              setReadRate(0);
+            }
           }
-          // If bytes unchanged, keep the old observed_at_ms so dtMs accumulates correctly.
         } else if (!run || !STATUS_RUNNING.has(run?.status)) {
           setReadRate(null);
         }

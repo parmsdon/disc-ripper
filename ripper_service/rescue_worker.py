@@ -1264,6 +1264,24 @@ def _action_ddrescue(
     else:
         _write_log_line(log_file, "Warning: CSS unlock skipped (drive index not found)")
 
+    # Snapshot rescued bytes from any existing mapfile so the UI can compute
+    # "recovered this run" = mapfile_rescued_bytes - rescued_bytes_start.
+    start_rescued = 0
+    if map_path.exists():
+        _pre = _parse_mapfile(map_path)
+        if _pre is not None:
+            start_rescued = _pre["rescued_bytes"]
+    _sess = session_factory()
+    try:
+        _r = _sess.get(RescueRun, run_id)
+        if _r:
+            _r.rescued_bytes_start = start_rescued
+            _sess.commit()
+    except Exception:
+        pass
+    finally:
+        _sess.close()
+
     _write_log_line(log_file, f"\n=== ddrescue pass 1 (fast copy) {device_path} -> {img_path} ===")
     cmd1 = [
         "ddrescue", "-b", "2048", "-n", "--mapfile-interval=10",

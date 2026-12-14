@@ -454,6 +454,10 @@ class RescueRun(Base):
     # Last time rescued_bytes increased — used for stall detection.
     mapfile_rescued_at     = Column(DateTime, nullable=True)
 
+    # Rescued bytes from the mapfile at the START of this run (before pass 1).
+    # Computed delta = mapfile_rescued_bytes - rescued_bytes_start = "this run's gain".
+    rescued_bytes_start = Column(BigInteger, nullable=True)
+
     disc = relationship("Disc", foreign_keys=[disc_id])
 
 

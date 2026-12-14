@@ -87,6 +87,8 @@ Scenarios:
  83.  rescue_settings_img_in_second_drive         – _update_rescue_settings finds img when disc is in Drive 2
  84.  rescue_ddrescue_new_drive_uses_retrim       – new drive: pass 2 includes -M when mapfile exists
  85.  rescue_ddrescue_same_drive_no_retrim        – same drive: pass 2 has no -M
+ 86.  rescue_ddrescue_writes_rescued_bytes_start  – rescued_bytes_start written from mapfile before pass 1
+ 87.  rescue_status_drive_history_recovered_field – /api/rescue/status drive_history includes recovered_this_run
 """
 import importlib.util
 import os
@@ -4149,3 +4151,145 @@ def test_rescue_ddrescue_same_drive_no_retrim(db):
         f"Pass 2 must NOT include -M for the same/known drive; got {pass2_cmd}"
     )
     assert "-r0" in pass2_cmd, f"Pass 2 must still have -r0; got {pass2_cmd}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 86: rescued_bytes_start written from mapfile before pass 1
+# ---------------------------------------------------------------------------
+
+def test_rescue_ddrescue_writes_rescued_bytes_start(db):
+    """_action_ddrescue must write rescued_bytes_start from the existing mapfile
+    before pass 1 begins, so the UI can compute "recovered this run".
+
+    When no mapfile exists: rescued_bytes_start = 0.
+    When a mapfile exists with 100 MiB already rescued: rescued_bytes_start = 100 MiB.
+    """
+    import threading
+    import tempfile
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_86.log"
+
+        # Write a mapfile that shows 100 MiB already rescued from a prior run.
+        PRIOR_RESCUED = 100 * 1024 * 1024
+        # Minimal ddrescue mapfile: status line + one rescued block
+        map_path.write_text(
+            "# ddrescue mapfile\n"
+            "0x0000000000000000     0x2 +\n"  # status line
+            f"0x0000000000000000  0x{PRIOR_RESCUED:016X}  +\n"  # 100 MiB rescued
+            f"0x{PRIOR_RESCUED:016X}  0x{PRIOR_RESCUED:016X}  -\n"  # 100 MiB bad
+        )
+
+        disc = make_disc(session, drive_id, fingerprint="fp-86-start")
+        run = RescueRun(
+            disc_id=disc.id, action="ddrescue", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
+            ):
+                ok = _action_ddrescue(
+                    run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
+                )
+
+    assert ok is True
+    session.expire(run)
+    assert run.rescued_bytes_start == PRIOR_RESCUED, (
+        f"rescued_bytes_start must equal the mapfile's rescued bytes before pass 1; "
+        f"got {run.rescued_bytes_start!r}, expected {PRIOR_RESCUED}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 87: /api/rescue/status drive_history includes recovered_this_run
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_drive_history_recovered_field(flask_client):
+    """/api/rescue/status must include recovered_this_run in each drive_history
+    entry: mapfile_rescued_bytes minus rescued_bytes_start for the most recent
+    run on that drive.
+    """
+    from api.app import create_app as _mk_app
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test87", label="Drive 87", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-87-recovered")
+    disc.status = DiscStatus.ripped
+
+    rescue_run = RescueRun(
+        disc_id=disc.id, drive_label="Drive 87",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=512_000,
+        mapfile_rescued_bytes=5_000_000,
+        rescued_bytes_start=4_600_000,
+        created_at=naive_utcnow(),
+    )
+    session.add(rescue_run)
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test87"),
+                     ("ripper_rescue_free_gb", "50"),
+                     ("ripper_rescue_img", ""),
+                     ("ripper_rescue_img_bytes", "")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    history = data.get("drive_history", [])
+    drive87_entry = next((h for h in history if h["drive_label"] == "Drive 87"), None)
+    assert drive87_entry is not None, (
+        f"drive_history must include Drive 87; got {[h['drive_label'] for h in history]}"
+    )
+    assert "recovered_this_run" in drive87_entry, (
+        "drive_history entry must include 'recovered_this_run' field"
+    )
+    expected = 5_000_000 - 4_600_000  # 400_000
+    assert drive87_entry["recovered_this_run"] == expected, (
+        f"recovered_this_run must be mapfile_rescued_bytes - rescued_bytes_start = {expected}; "
+        f"got {drive87_entry['recovered_this_run']!r}"
+    )

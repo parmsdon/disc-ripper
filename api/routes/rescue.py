@@ -207,6 +207,7 @@ def rescue_status():
                 "mapfile_status_char": run.mapfile_status_char,
                 "mapfile_updated_at": run.mapfile_updated_at.isoformat() if run.mapfile_updated_at else None,
                 "mapfile_rescued_at": run.mapfile_rescued_at.isoformat() if run.mapfile_rescued_at else None,
+                "rescued_bytes_start": run.rescued_bytes_start,
             }
 
     run_active = current_run is not None and current_run["status"] in ("pending", "running")
@@ -257,10 +258,16 @@ def rescue_status():
             seen_labels[r.drive_label] = r
         current_label = rescue_drive.label if rescue_drive else None
         for label, r in seen_labels.items():
+            recovered = (
+                r.mapfile_rescued_bytes - r.rescued_bytes_start
+                if r.mapfile_rescued_bytes is not None and r.rescued_bytes_start is not None
+                else None
+            )
             drive_history.append({
                 "drive_label": label,
                 "run_date": r.completed_at.strftime("%d %b") if r.completed_at else None,
                 "unreadable_bytes": r.ddrescue_unreadable_bytes,
+                "recovered_this_run": recovered,
                 "run_status": r.status,
                 "is_current_drive": label == current_label,
                 "is_running": r.status in ("running", "pending"),
