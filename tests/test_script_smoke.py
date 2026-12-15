@@ -45,3 +45,20 @@ def test_script_dry_run(_engine, script, extra_args):
         f"stdout: {result.stdout[-1000:]}\n"
         f"stderr: {result.stderr[-1000:]}"
     )
+
+
+def test_fingerprint_disc_help():
+    """fingerprint_disc.py --help must exit 0 (import + argparse smoke test)."""
+    import os
+    result = subprocess.run(
+        [PYTHON, str(SCRIPTS_DIR / "fingerprint_disc.py"), "--help"],
+        env={**os.environ, "DISCRIPPER_ENV": "test"},
+        capture_output=True,
+        text=True,
+        cwd=str(PROJECT_ROOT),
+    )
+    assert result.returncode == 0, (
+        f"fingerprint_disc.py --help exited {result.returncode}\n"
+        f"stderr: {result.stderr[-500:]}"
+    )
+    assert "--device" in result.stdout
