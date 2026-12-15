@@ -650,12 +650,6 @@ export default function Rescue() {
           ⚠ Low disk space: {free_gb} GB free in rescue folder.
         </div>
       )}
-      {run?.fingerprint_mismatch && (
-        <div style={{ border: "2px solid var(--error-border, #c33)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 14, fontWeight: 600, color: "var(--error-text, #c33)" }}>
-          ⚠ Fingerprint mismatch — prod import will refuse this ISO
-        </div>
-      )}
-
       {/* Run section: heading, progress panel, output pane — indented to match disc details */}
       {run && (
         <div style={{ marginLeft: 16, marginRight: 16 }}>

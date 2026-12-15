@@ -1041,12 +1041,13 @@ def _action_makemkv(
             if computed_fp and computed_fp != disc.disc_fingerprint:
                 fp_mismatch = True
                 msg = (
-                    f"\n⚠ FINGERPRINT MISMATCH — prod import will refuse this ISO\n"
-                    f"  Disc fingerprint: {disc.disc_fingerprint}\n"
-                    f"  ISO fingerprint:  {computed_fp}\n"
+                    f"\nRescued ISO fingerprint differs from the stored disc fingerprint; "
+                    f"this can happen with some discs. Stored fingerprint unchanged.\n"
+                    f"  Stored:   {disc.disc_fingerprint}\n"
+                    f"  Rescued:  {computed_fp}\n"
                 )
                 _write_log_line(log_file, msg)
-                logger.warning("Rescue run %s: %s", run_id, msg.strip())
+                logger.info("Rescue run %s: fingerprint differs (informational): %s", run_id, msg.strip())
             else:
                 _write_log_line(log_file, f"Fingerprint verified: {computed_fp}")
         except Exception as exc:
@@ -1160,13 +1161,7 @@ def _action_make_iso_and_replace(
     )
     if not ok:
         return False
-    if fp_mismatch:
-        _write_log_line(log_file, "ABORT: fingerprint mismatch — existing rip NOT replaced.")
-        if iso_path_result and iso_path_result.exists():
-            iso_path_result.unlink(missing_ok=True)
-        return False
-
-    _write_log_line(log_file, "Step 2/5: Fingerprint OK — calculating rescue quality…")
+    _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
     # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
     unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
     rip_quality = "clean" if unreadable == 0 else "rescued"

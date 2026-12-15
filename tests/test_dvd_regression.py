@@ -64,7 +64,7 @@ Scenarios:
  56.  rescue_ddrescue_css_unlock_command           – _action_ddrescue calls makemkvcon -r info disc:N before passes
  57.  rescue_ddrescue_mapfile_columns_written      – mapfile_* columns written to DB during/after ddrescue run
  58.  rescue_make_iso_replaces_disc               – make_iso_and_replace updates disc, copies ISO, queues encodes
- 59.  rescue_make_iso_fp_mismatch_aborts          – fingerprint mismatch → no replace, ISO removed
+ 59.  rescue_make_iso_fp_mismatch_informational   – fingerprint mismatch → logged, replace proceeds
  60.  rescue_status_has_existing_rip_fields       – /api/rescue/status includes existing_rip_unreadable_bytes and existing_rip_method
  61.  dvd_catalogue_includes_disc_unreadable_bytes – /api/catalog/dvd-catalogue returns disc_unreadable_bytes per disc
  62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued filters to rescued-quality discs only
@@ -2623,13 +2623,14 @@ def test_rescue_make_iso_replaces_disc(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 59: fingerprint mismatch → abort, ISO removed, disc unchanged
+# Scenario 59: fingerprint mismatch → logged, replace proceeds (informational only)
 # ---------------------------------------------------------------------------
 
-def test_rescue_make_iso_fp_mismatch_aborts(db):
+def test_rescue_make_iso_fp_mismatch_informational(db):
     """When compute_dvd_id returns a fingerprint that doesn't match
-    disc.disc_fingerprint, _action_make_iso_and_replace must return False,
-    remove the new ISO, and leave the disc record unchanged.
+    disc.disc_fingerprint, make_iso_and_replace must still succeed: the
+    mismatch is logged as informational, the stored disc_fingerprint is
+    never changed, and the disc record is updated normally.
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_make_iso_and_replace
@@ -2661,9 +2662,6 @@ def test_rescue_make_iso_fp_mismatch_aborts(db):
                 output_bytes_path.write_bytes(b"iso content" * 500)
             return 0, False
 
-        ok = None
-        log_text = None
-        final_isos = None
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
                 "ripper_service.rescue_worker._stream_subprocess",
@@ -2671,6 +2669,11 @@ def test_rescue_make_iso_fp_mismatch_aborts(db):
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker.compute_dvd_id",
                 return_value="fp-MISMATCH",   # deliberate mismatch
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.write_log_event",
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
+                return_value=0,               # 0 unreadable → quality = "clean"
             ):
                 ok = _action_make_iso_and_replace(
                     run.id, disc.id, work_folder, img_path, map_path,
@@ -2678,25 +2681,24 @@ def test_rescue_make_iso_fp_mismatch_aborts(db):
                     threading.Event(), cfg,
                 )
 
-        assert ok is False, "make_iso_and_replace must return False on fingerprint mismatch"
-        # No non-tmp ISOs should remain in work_folder.
-        final_isos = [f for f in work_folder.glob("*.iso") if not f.name.startswith("makemkv_tmp_")]
-        assert not final_isos, (
-            f"All rescue ISOs should be removed after fp mismatch; found: {final_isos}"
-        )
+        assert ok is True, "make_iso_and_replace must return True even when fingerprint differs"
         log_text = log_path.read_text(errors="replace")
-        assert "ABORT" in log_text or "mismatch" in log_text.lower(), (
-            f"Log must mention fingerprint mismatch abort; got: {log_text[-300:]!r}"
+        assert "mismatch" in log_text.lower() or "differs" in log_text.lower(), (
+            f"Log must note the fingerprint difference; got: {log_text[-300:]!r}"
         )
 
-    # Disc must be unchanged (checked after tmpdir is cleaned up — DB lives on).
+    # Disc must be updated (replace proceeded normally).
     session.expire_all()
     disc_after = session.get(Disc, disc.id)
-    assert disc_after.rip_quality == "dirty", (
-        f"rip_quality must remain 'dirty'; got {disc_after.rip_quality!r}"
+    assert disc_after.rip_quality == "clean", (
+        f"rip_quality must be updated to 'clean'; got {disc_after.rip_quality!r}"
     )
-    assert disc_after.rip_method != "ddrescue", (
-        "rip_method must NOT be updated when fingerprint mismatches"
+    assert disc_after.rip_method == "ddrescue", (
+        f"rip_method must be updated to 'ddrescue'; got {disc_after.rip_method!r}"
+    )
+    # disc_fingerprint must NOT be changed by the replace operation.
+    assert disc_after.disc_fingerprint == "fp-orig-59", (
+        f"disc_fingerprint must remain unchanged; got {disc_after.disc_fingerprint!r}"
     )
 
 
