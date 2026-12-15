@@ -157,6 +157,8 @@ export default function DvdCatalogue() {
   const [deleteDiscId, setDeleteDiscId] = useState(null);
   const [clearRescueDiscId, setClearRescueDiscId] = useState(null);
   const [clearRescueErr, setClearRescueErr] = useState(null);
+  const [clearingDiscIds, setClearingDiscIds] = useState(new Set());
+  const clearingDiscIdsRef = useRef(new Set());
 
   function fmtRescueBytes(b) {
     if (b == null) return "";
@@ -169,10 +171,44 @@ export default function DvdCatalogue() {
     const discId = clearRescueDiscId;
     setClearRescueDiscId(null);
     setClearRescueErr(null);
+    // Mark clearing immediately so the row updates before the API round-trip.
+    const withId = new Set(clearingDiscIdsRef.current);
+    withId.add(discId);
+    clearingDiscIdsRef.current = withId;
+    setClearingDiscIds(withId);
     api.rescueClearForDisc(discId)
-      .then(() => fetchRows(group1, idStatus, quality, search, sort))
-      .catch((e) => setClearRescueErr(e.message));
+      .catch((e) => {
+        setClearRescueErr(e.message);
+        const without = new Set(clearingDiscIdsRef.current);
+        without.delete(discId);
+        clearingDiscIdsRef.current = without;
+        setClearingDiscIds(without);
+      });
   }
+
+  // Poll the catalogue while any clears are in-flight.
+  useEffect(() => {
+    if (clearingDiscIds.size === 0) return;
+    const id = setInterval(() => {
+      fetchRows(group1, idStatus, quality, search, sort);
+    }, 2000);
+    return () => clearInterval(id);
+  }, [clearingDiscIds.size, fetchRows, group1, idStatus, quality, search, sort]);
+
+  // When rows refresh, remove discs whose rescue_files row is now gone.
+  useEffect(() => {
+    const clearing = clearingDiscIdsRef.current;
+    if (clearing.size === 0) return;
+    const done = [...clearing].filter((id) => {
+      const row = rows.find((r) => r.disc_id === id);
+      return row != null && row.disc_rescue_file == null;
+    });
+    if (done.length === 0) return;
+    const next = new Set(clearing);
+    done.forEach((id) => next.delete(id));
+    clearingDiscIdsRef.current = next;
+    setClearingDiscIds(next);
+  }, [rows]);
 
   async function handleSyncNow() {
     setTriggering(true);
@@ -378,14 +414,23 @@ export default function DvdCatalogue() {
                   <td><QualityBadge row={row} /></td>
                   <td style={{ whiteSpace: "nowrap" }}>
                     {row.disc_id && row.disc_rescue_file && (
-                      <button
-                        className="catalogue-delete-btn"
-                        onClick={() => setClearRescueDiscId(row.disc_id)}
-                        title={`Clear rescue files${fmtRescueBytes(row.disc_rescue_file.total_bytes)}`}
-                        style={{ marginRight: 4 }}
-                      >
-                        ⌫
-                      </button>
+                      clearingDiscIds.has(row.disc_id) ? (
+                        <span
+                          className="catalogue-clearing"
+                          style={{ marginRight: 4, opacity: 0.55, fontSize: 12 }}
+                        >
+                          clearing…
+                        </span>
+                      ) : (
+                        <button
+                          className="catalogue-delete-btn"
+                          onClick={() => setClearRescueDiscId(row.disc_id)}
+                          title={`Clear rescue files${fmtRescueBytes(row.disc_rescue_file.total_bytes)}`}
+                          style={{ marginRight: 4 }}
+                        >
+                          ⌫
+                        </button>
+                      )
                     )}
                     {row.disc_id && (
                       <button

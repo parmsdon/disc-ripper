@@ -898,3 +898,175 @@ def test_rescue_make_iso_enabled_when_rescue_beats_existing(ui_page, ui_server):
     assert "Pass 1 — Finished" not in body_text, (
         f"Phase line must NOT show 'Pass 1 — Finished'; body: {body_text[:400]!r}"
     )
+
+
+def test_catalogue_disc_clearing_state(ui_page, ui_server):
+    """After confirming 'Clear rescue files', the ⌫ button must be replaced
+    with a 'clearing…' indicator on that row immediately — before the backend
+    has finished and before any interval-based refresh fires.
+
+    Uses Playwright route interception so no real ripper worker is needed.
+    The setInterval freeze (delay ≥ 500 ms suppressed) means the auto-refresh
+    never fires; we only verify the synchronous state change that happens right
+    after the POST returns 202.
+    """
+    import json
+
+    disc_id = 7777
+    mock_row = {
+        "row_type": "unmatched_rip",
+        "catalog_id": None,
+        "catalog_title": None,
+        "catalog_collection_number": None,
+        "catalog_edition": None,
+        "catalog_year": None,
+        "catalog_imdb_id": None,
+        "catalog_duplicate_role": None,
+        "disc_id": disc_id,
+        "disc_temp_name": "Rescue Test Film",
+        "disc_volume_label": "RESCUE_TEST",
+        "disc_status": "ripped",
+        "disc_rip_quality": "dirty",
+        "disc_rip_method": "dvdbackup",
+        "disc_rip_reason": None,
+        "disc_ripped_at": "2026-12-01T10:00:00",
+        "disc_imported": False,
+        "disc_unreadable_bytes": 500_000,
+        "disc_rescue_file": {
+            "id": 1,
+            "folder": f"{disc_id}-testfp",
+            "image_bytes": 4_200_000_000,
+            "total_bytes": 4_250_000_000,
+        },
+    }
+
+    def _handle_catalogue(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps([mock_row]),
+        )
+
+    def _handle_sync(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"running": False, "last_run_at": None, "last_result": None}),
+        )
+
+    def _handle_clear(route):
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({"status": "queued"}),
+        )
+
+    ui_page.route("**/api/catalog/dvd-catalogue**", _handle_catalogue)
+    ui_page.route("**/api/sync/status", _handle_sync)
+    ui_page.route("**/api/rescue/disc/*/clear", _handle_clear)
+
+    _goto(ui_page, "/dvd-catalogue")
+    _wait_ready(ui_page)
+
+    # ⌫ button must be visible before clicking.
+    clear_btn = ui_page.locator("button", has_text="⌫")
+    assert clear_btn.count() > 0, "⌫ button must be visible when disc has rescue files"
+
+    # Click ⌫ → ConfirmDialog opens.
+    clear_btn.first.click()
+    ui_page.wait_for_selector("text=Clear rescue files", timeout=3000)
+
+    # Click the confirm button in the dialog.
+    ui_page.locator("button", has_text="Clear").last.click()
+
+    # After POST returns 202, row must show 'clearing…' — no ⌫ button.
+    ui_page.wait_for_selector(".catalogue-clearing", timeout=3000)
+    body_text = ui_page.locator("body").inner_text()
+    assert "clearing…" in body_text, (
+        f"Row must show 'clearing…' after queuing a rescue-file clear; "
+        f"body: {body_text[:500]!r}"
+    )
+    assert clear_btn.count() == 0, (
+        "⌫ button must be gone once disc is in clearing state"
+    )
+
+
+def test_rescue_orphan_clearing_state(ui_page, ui_server):
+    """After confirming 'Clear' on an orphan folder, the button must
+    immediately change to 'Clearing…' (disabled) — before the status poll
+    fires and the row disappears.
+
+    Uses Playwright route interception so no real ripper worker is needed.
+    """
+    import json
+
+    rf_id = 8888
+    mock_status = {
+        "enabled": True,
+        "eligibility_reason": None,
+        "rescue_dir": "/projects/dvd_rescue_work/test",
+        "rescue_dir_free_gb": 50.0,
+        "img_exists": False,
+        "rescue_img_bytes": None,
+        "active_rescue_count": 0,
+        "drive_history": [],
+        "untried_drives": [],
+        "current_drive_label": None,
+        "existing_rip_unreadable_bytes": None,
+        "existing_rip_method": None,
+        "rescue_unreadable_bytes": None,
+        "disc": None,
+        "current_run": None,
+        "orphans": [
+            {"id": rf_id, "folder": "9999-orphanfp", "total_bytes": 3_800_000_000},
+        ],
+    }
+
+    def _handle_status(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    def _handle_clear(route):
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({"status": "queued"}),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle_status)
+    ui_page.route("**/api/rescue/orphan/*/clear", _handle_clear)
+
+    _goto(ui_page, "/rescue")
+    _wait_ready(ui_page)
+
+    # Orphan row + Clear button (exact text "Clear") must be visible before clicking.
+    # Use exact=True to avoid matching the "Clear Rescue Files" action button.
+    clear_btn = ui_page.get_by_role("button", name="Clear", exact=True)
+    assert clear_btn.count() > 0, "Clear button must be visible for orphan row"
+
+    # Click Clear → ConfirmDialog opens.
+    clear_btn.first.click()
+    ui_page.wait_for_selector("text=Clear orphaned folder", timeout=3000)
+
+    # Click the confirm (destructive) button in the dialog.
+    ui_page.locator("button", has_text="Delete").last.click()
+
+    # After POST returns 202, button must show 'Clearing…' (disabled).
+    ui_page.wait_for_function(
+        "() => document.body.innerText.includes('Clearing…')",
+        timeout=3000,
+    )
+    body_text = ui_page.locator("body").inner_text()
+    assert "Clearing…" in body_text, (
+        f"Orphan row button must show 'Clearing…' after queuing a clear; "
+        f"body: {body_text[:500]!r}"
+    )
+    # The button must now be disabled.
+    clearing_btn = ui_page.locator("button", has_text="Clearing…")
+    assert clearing_btn.count() > 0, "Clearing… button must be present"
+    assert clearing_btn.first.get_attribute("disabled") is not None, (
+        "Clearing… button must be disabled while in-flight"
+    )

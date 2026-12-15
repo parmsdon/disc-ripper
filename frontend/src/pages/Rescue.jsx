@@ -372,6 +372,8 @@ export default function Rescue() {
   const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [orphanClearId, setOrphanClearId] = useState(null); // rf.id of orphan being confirmed
+  const [clearingOrphanIds, setClearingOrphanIds] = useState(new Set());
+  const clearingOrphanIdsRef = useRef(new Set());
   const logRef = useRef(null);
   const logOffsetRef = useRef(0); // 0 = not fetched yet; 1 = fetched (stops polling when done)
   const activeRunIdRef = useRef(null);
@@ -522,12 +524,36 @@ export default function Rescue() {
   function handleOrphanClearConfirmed() {
     const rfId = orphanClearId;
     setOrphanClearId(null);
+    // Mark clearing immediately so the button updates before the API round-trip.
+    const withId = new Set(clearingOrphanIdsRef.current);
+    withId.add(rfId);
+    clearingOrphanIdsRef.current = withId;
+    setClearingOrphanIds(withId);
     setActionPending(true);
     api.rescueClearOrphan(rfId)
       .then(() => fetchStatus())
-      .catch((e) => setError(e.message))
+      .catch((e) => {
+        setError(e.message);
+        const without = new Set(clearingOrphanIdsRef.current);
+        without.delete(rfId);
+        clearingOrphanIdsRef.current = without;
+        setClearingOrphanIds(without);
+      })
       .finally(() => setActionPending(false));
   }
+
+  // When status updates, remove orphan IDs that have disappeared from the list.
+  useEffect(() => {
+    const clearing = clearingOrphanIdsRef.current;
+    if (clearing.size === 0) return;
+    const currentIds = new Set((status?.orphans || []).map((o) => o.id));
+    const done = [...clearing].filter((id) => !currentIds.has(id));
+    if (done.length === 0) return;
+    const next = new Set(clearing);
+    done.forEach((id) => next.delete(id));
+    clearingOrphanIdsRef.current = next;
+    setClearingOrphanIds(next);
+  }, [status]);
 
   if (!status) return <div className="catalogue-dim">Loading rescue status…</div>;
 
@@ -724,10 +750,10 @@ export default function Rescue() {
               <button
                 className="catalogue-delete-btn"
                 onClick={() => setOrphanClearId(o.id)}
-                disabled={anyBusy}
-                title="Clear this orphaned folder"
+                disabled={anyBusy || clearingOrphanIds.has(o.id)}
+                title={clearingOrphanIds.has(o.id) ? "Clearing…" : "Clear this orphaned folder"}
               >
-                Clear
+                {clearingOrphanIds.has(o.id) ? "Clearing…" : "Clear"}
               </button>
             </div>
           ))}
