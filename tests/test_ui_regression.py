@@ -991,42 +991,58 @@ def test_catalogue_disc_clearing_state(ui_page, ui_server):
     )
 
 
-def test_rescue_orphan_clearing_state(ui_page, ui_server):
-    """After confirming 'Clear' on an orphan folder, the button must
-    immediately change to 'Clearing…' (disabled) — before the status poll
-    fires and the row disappears.
+def _mock_audit(*, orphaned_folders=None, stale_files=None):
+    """Build a minimal /api/audit/ response for UI tests."""
+    rescue_issues = len(orphaned_folders or []) + len(stale_files or [])
+    return {
+        "dvd": {
+            "possible_duplicates": [], "legacy_fingerprints": [],
+            "duplicate_discs": [], "missing_iso_files": [], "orphaned_iso_dirs": [],
+            "empty_failed_raw_dirs": [], "null_raw_path": [],
+            "stale_drive_associations": [], "missing_encode_jobs": [],
+            "duplicate_temp_names": [],
+        },
+        "cd": {
+            "duplicate_discs": [], "missing_wav_files": [], "orphaned_wav_dirs": [],
+            "stale_drive_associations": [], "tracks_missing_wav_filename": [],
+            "missing_encode_jobs": [], "missing_artwork": [],
+        },
+        "jobs": {"stuck_running_jobs": []},
+        "catalog": {"duplicate_needs_review": []},
+        "import": {"legacy_waiting": 0, "imported_discs": 0, "imported_unlinked": 0},
+        "rescue": {
+            "orphaned_folders": orphaned_folders or [],
+            "stale_files": stale_files or [],
+        },
+        "summary": {
+            "total_issues": rescue_issues,
+            "dvd_issues": 0, "cd_issues": 0, "job_issues": 0, "catalog_issues": 0,
+            "rescue_issues": rescue_issues, "missing_encode_jobs": 0,
+        },
+    }
 
+
+def test_rescue_orphan_clearing_state(ui_page, ui_server):
+    """After confirming 'Clear' on an orphaned rescue folder in the Audit tab,
+    the row must immediately show 'clearing…' — before any poll fires.
+
+    The orphan list moved from the Rescue tab to the Audit tab; this test
+    verifies the Audit tab shows the clearing state.
     Uses Playwright route interception so no real ripper worker is needed.
     """
     import json
 
     rf_id = 8888
-    mock_status = {
-        "enabled": True,
-        "eligibility_reason": None,
-        "rescue_dir": "/projects/dvd_rescue_work/test",
-        "rescue_dir_free_gb": 50.0,
-        "img_exists": False,
-        "rescue_img_bytes": None,
-        "active_rescue_count": 0,
-        "drive_history": [],
-        "untried_drives": [],
-        "current_drive_label": None,
-        "existing_rip_unreadable_bytes": None,
-        "existing_rip_method": None,
-        "rescue_unreadable_bytes": None,
-        "disc": None,
-        "current_run": None,
-        "orphans": [
-            {"id": rf_id, "folder": "9999-orphanfp", "total_bytes": 3_800_000_000},
-        ],
-    }
+    mock_data = _mock_audit(orphaned_folders=[
+        {"id": rf_id, "folder": "9999-orphanfp", "image_bytes": None,
+         "total_bytes": 3_800_000_000},
+    ])
 
-    def _handle_status(route):
+    def _handle_audit(route):
         route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps(mock_status),
+            body=json.dumps(mock_data),
         )
 
     def _handle_clear(route):
@@ -1036,37 +1052,95 @@ def test_rescue_orphan_clearing_state(ui_page, ui_server):
             body=json.dumps({"status": "queued"}),
         )
 
-    ui_page.route("**/api/rescue/status", _handle_status)
+    ui_page.route("**/api/audit/**", _handle_audit)
     ui_page.route("**/api/rescue/orphan/*/clear", _handle_clear)
 
-    _goto(ui_page, "/rescue")
+    _goto(ui_page, "/audit")
     _wait_ready(ui_page)
 
-    # Orphan row + Clear button (exact text "Clear") must be visible before clicking.
-    # Use exact=True to avoid matching the "Clear Rescue Files" action button.
+    # The orphan CheckRow must be expanded (auto-opened because count > 0).
+    # The 'Clear' button must be visible in the table (exact=True avoids
+    # matching "Run Audit" or other buttons containing "Clear").
     clear_btn = ui_page.get_by_role("button", name="Clear", exact=True)
-    assert clear_btn.count() > 0, "Clear button must be visible for orphan row"
+    assert clear_btn.count() > 0, "Clear button must be visible for orphan row in Audit tab"
 
     # Click Clear → ConfirmDialog opens.
     clear_btn.first.click()
     ui_page.wait_for_selector("text=Clear orphaned folder", timeout=3000)
 
-    # Click the confirm (destructive) button in the dialog.
+    # Confirm the deletion.
     ui_page.locator("button", has_text="Delete").last.click()
 
-    # After POST returns 202, button must show 'Clearing…' (disabled).
-    ui_page.wait_for_function(
-        "() => document.body.innerText.includes('Clearing…')",
-        timeout=3000,
-    )
+    # After POST returns 202, row must show 'clearing…' (the span, not a button).
+    ui_page.wait_for_selector(".catalogue-clearing", timeout=3000)
     body_text = ui_page.locator("body").inner_text()
-    assert "Clearing…" in body_text, (
-        f"Orphan row button must show 'Clearing…' after queuing a clear; "
+    assert "clearing…" in body_text, (
+        f"Audit orphan row must show 'clearing…' after queuing a clear; "
         f"body: {body_text[:500]!r}"
     )
-    # The button must now be disabled.
-    clearing_btn = ui_page.locator("button", has_text="Clearing…")
-    assert clearing_btn.count() > 0, "Clearing… button must be present"
-    assert clearing_btn.first.get_attribute("disabled") is not None, (
-        "Clearing… button must be disabled while in-flight"
+    # The Clear button must be gone for that row.
+    assert clear_btn.count() == 0, (
+        "Clear button must be replaced by 'clearing…' span once in-flight"
+    )
+
+
+def test_audit_rescue_stale_clearing_state(ui_page, ui_server):
+    """After confirming 'Clear' on a stale rescue-files row in the Audit tab,
+    the row must immediately show 'clearing…' — before any poll fires.
+
+    'Stale' means the disc's quality is clean and the rescue files are no
+    longer needed.
+    Uses Playwright route interception so no real ripper worker is needed.
+    """
+    import json
+
+    disc_id = 7771
+    mock_data = _mock_audit(stale_files=[
+        {"rf_id": 1, "disc_id": disc_id, "disc_title": "Stale Film",
+         "disc_quality": "clean", "disc_status": "ripped",
+         "image_bytes": 4_200_000_000, "total_bytes": 4_250_000_000},
+    ])
+
+    def _handle_audit(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_data),
+        )
+
+    def _handle_clear(route):
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({"status": "queued"}),
+        )
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    ui_page.route("**/api/rescue/disc/*/clear", _handle_clear)
+
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    # The stale CheckRow must be expanded (auto-opened because count > 0).
+    clear_btn = ui_page.get_by_role("button", name="Clear", exact=True)
+    assert clear_btn.count() > 0, (
+        "Clear button must be visible for stale rescue-files row in Audit tab"
+    )
+
+    # Click Clear → ConfirmDialog opens.
+    clear_btn.first.click()
+    ui_page.wait_for_selector("text=Clear rescue files", timeout=3000)
+
+    # Confirm the deletion.
+    ui_page.locator("button", has_text="Delete").last.click()
+
+    # After POST returns 202, row must show 'clearing…'.
+    ui_page.wait_for_selector(".catalogue-clearing", timeout=3000)
+    body_text = ui_page.locator("body").inner_text()
+    assert "clearing…" in body_text, (
+        f"Audit stale row must show 'clearing…' after queuing a clear; "
+        f"body: {body_text[:500]!r}"
+    )
+    assert clear_btn.count() == 0, (
+        "Clear button must be replaced by 'clearing…' span once in-flight"
     )

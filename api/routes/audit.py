@@ -14,7 +14,7 @@ from common.catalog_dups import compute_dup_roles, normalise_catalog_title
 from common.encode_queue import create_encode_jobs
 from common.models import (
     Catalog, Disc, DiscType, DiscStatus, Drive, RipJob, EncodeJob, EncodeProfile, JobStatus,
-    Setting,
+    RescueFile, Setting,
 )
 
 audit_bp = Blueprint("audit", __name__)
@@ -731,6 +731,35 @@ def run_audit():
         })
     catalog_dup_needs_review.sort(key=lambda g: g["group_key"])
 
+    # ── Rescue: orphaned folders and stale rescue files ──────────────────────
+    _env = cfg.get("environment", "dev")
+    rescue_orphaned_folders = []
+    rescue_stale_files = []
+    for rf in session.scalars(
+        select(RescueFile).where(RescueFile.env == _env)
+    ).all():
+        if rf.disc_id is None:
+            rescue_orphaned_folders.append({
+                "id": rf.id,
+                "folder": rf.folder,
+                "image_bytes": rf.image_bytes,
+                "total_bytes": rf.total_bytes,
+            })
+        else:
+            disc = session.get(Disc, rf.disc_id)
+            if disc is None:
+                continue
+            if disc.rip_quality == "clean" or disc.status in (DiscStatus.cancelled, DiscStatus.error):
+                rescue_stale_files.append({
+                    "rf_id": rf.id,
+                    "disc_id": disc.id,
+                    "disc_title": _disc_title(disc),
+                    "disc_quality": disc.rip_quality,
+                    "disc_status": disc.status,
+                    "image_bytes": rf.image_bytes,
+                    "total_bytes": rf.total_bytes,
+                })
+
     # ── Summary ──────────────────────────────────────────────────────────────
     dvd_issues = (
         len(possible_duplicates) + len(legacy_fingerprints)
@@ -747,6 +776,7 @@ def run_audit():
     job_issues = len(stuck_running_jobs)
     missing_encode_jobs = len(missing_dvd_encode_jobs) + len(missing_cd_encode_jobs)
     catalog_issues = len(catalog_dup_needs_review)
+    rescue_issues = len(rescue_orphaned_folders) + len(rescue_stale_files)
 
     return jsonify({
         "dvd": {
@@ -781,12 +811,17 @@ def run_audit():
             "imported_discs": imported_discs,
             "imported_unlinked": imported_unlinked,
         },
+        "rescue": {
+            "orphaned_folders": rescue_orphaned_folders,
+            "stale_files": rescue_stale_files,
+        },
         "summary": {
-            "total_issues": dvd_issues + cd_issues + job_issues + catalog_issues,
+            "total_issues": dvd_issues + cd_issues + job_issues + catalog_issues + rescue_issues,
             "dvd_issues": dvd_issues,
             "cd_issues": cd_issues,
             "job_issues": job_issues,
             "catalog_issues": catalog_issues,
+            "rescue_issues": rescue_issues,
             "missing_encode_jobs": missing_encode_jobs,
         },
     })

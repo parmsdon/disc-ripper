@@ -371,9 +371,6 @@ export default function Rescue() {
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
-  const [orphanClearId, setOrphanClearId] = useState(null); // rf.id of orphan being confirmed
-  const [clearingOrphanIds, setClearingOrphanIds] = useState(new Set());
-  const clearingOrphanIdsRef = useRef(new Set());
   const logRef = useRef(null);
   const logOffsetRef = useRef(0); // 0 = not fetched yet; 1 = fetched (stops polling when done)
   const activeRunIdRef = useRef(null);
@@ -521,39 +518,6 @@ export default function Rescue() {
       .finally(() => setActionPending(false));
   }
 
-  function handleOrphanClearConfirmed() {
-    const rfId = orphanClearId;
-    setOrphanClearId(null);
-    // Mark clearing immediately so the button updates before the API round-trip.
-    const withId = new Set(clearingOrphanIdsRef.current);
-    withId.add(rfId);
-    clearingOrphanIdsRef.current = withId;
-    setClearingOrphanIds(withId);
-    setActionPending(true);
-    api.rescueClearOrphan(rfId)
-      .then(() => fetchStatus())
-      .catch((e) => {
-        setError(e.message);
-        const without = new Set(clearingOrphanIdsRef.current);
-        without.delete(rfId);
-        clearingOrphanIdsRef.current = without;
-        setClearingOrphanIds(without);
-      })
-      .finally(() => setActionPending(false));
-  }
-
-  // When status updates, remove orphan IDs that have disappeared from the list.
-  useEffect(() => {
-    const clearing = clearingOrphanIdsRef.current;
-    if (clearing.size === 0) return;
-    const currentIds = new Set((status?.orphans || []).map((o) => o.id));
-    const done = [...clearing].filter((id) => !currentIds.has(id));
-    if (done.length === 0) return;
-    const next = new Set(clearing);
-    done.forEach((id) => next.delete(id));
-    clearingOrphanIdsRef.current = next;
-    setClearingOrphanIds(next);
-  }, [status]);
 
   if (!status) return <div className="catalogue-dim">Loading rescue status…</div>;
 
@@ -563,7 +527,6 @@ export default function Rescue() {
     existing_rip_unreadable_bytes, existing_rip_method,
     drive_history, untried_drives, current_drive_label,
     rescue_unreadable_bytes,
-    orphans = [],
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
@@ -734,46 +697,6 @@ export default function Rescue() {
         </div>
       )}
 
-      {/* Orphaned rescue folders */}
-      {orphans.length > 0 && (
-        <div style={{ marginTop: 24, marginLeft: 16, marginRight: 16 }}>
-          <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 8 }}>Orphaned rescue folders</div>
-          <div style={{ fontSize: 13, color: "var(--text-muted, #aaa)", marginBottom: 10 }}>
-            These folders have no matching disc record. Use "Clear" to delete them.
-          </div>
-          {orphans.map((o) => (
-            <div key={o.id} style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6, fontFamily: "monospace", fontSize: 13 }}>
-              <span style={{ flex: 1 }}>{o.folder}</span>
-              {o.total_bytes != null && (
-                <span style={{ color: "var(--text-muted, #aaa)" }}>{fmtBytes(o.total_bytes)}</span>
-              )}
-              <button
-                className="catalogue-delete-btn"
-                onClick={() => setOrphanClearId(o.id)}
-                disabled={anyBusy || clearingOrphanIds.has(o.id)}
-                title={clearingOrphanIds.has(o.id) ? "Clearing…" : "Clear this orphaned folder"}
-              >
-                {clearingOrphanIds.has(o.id) ? "Clearing…" : "Clear"}
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Orphan clear confirmation */}
-      {orphanClearId !== null && (
-        <ConfirmDialog
-          title="Clear orphaned folder"
-          message={(() => {
-            const o = orphans.find((x) => x.id === orphanClearId);
-            return `Delete folder ${o?.folder ?? ""}${o?.total_bytes != null ? ` (${fmtBytes(o.total_bytes)})` : ""}? This cannot be undone.`;
-          })()}
-          confirmLabel="Delete"
-          destructive
-          onConfirm={handleOrphanClearConfirmed}
-          onCancel={() => setOrphanClearId(null)}
-        />
-      )}
     </div>
   );
 }

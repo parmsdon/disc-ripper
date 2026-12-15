@@ -4858,3 +4858,88 @@ def test_rescue_status_orphan_listing(flask_client):
     assert "orphan-folder-101" in ids, f"Orphan folder must appear in status.orphans; got {ids}"
     entry = next(o for o in orphans if o["folder"] == "orphan-folder-101")
     assert entry["total_bytes"] == 512_000
+
+
+def test_audit_rescue_orphaned_folders(flask_client):
+    """/api/audit must include orphaned rescue folders (disc_id NULL) in
+    rescue.orphaned_folders, filtered by env, with size fields.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    orphan = RescueFile(
+        disc_id=None, env="test", folder="audit-orphan-102",
+        image_bytes=4_000_000_000, total_bytes=4_200_000_000,
+        updated_at=naive_utcnow(),
+    )
+    session.add(orphan)
+    session.flush()
+
+    resp = client.get("/api/audit/")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    folders = data.get("rescue", {}).get("orphaned_folders", [])
+    folder_names = [f["folder"] for f in folders]
+    assert "audit-orphan-102" in folder_names, (
+        f"Orphan folder must appear in audit.rescue.orphaned_folders; got {folder_names}"
+    )
+    entry = next(f for f in folders if f["folder"] == "audit-orphan-102")
+    assert entry["total_bytes"] == 4_200_000_000
+    assert entry["image_bytes"] == 4_000_000_000
+    assert "id" in entry
+
+    # summary.rescue_issues must count this orphan
+    summary = data.get("summary", {})
+    assert summary.get("rescue_issues", 0) >= 1, (
+        f"summary.rescue_issues must be >= 1 when orphan exists; got {summary}"
+    )
+
+
+def test_audit_rescue_stale_files(flask_client):
+    """/api/audit must include rescue_files rows for discs that no longer
+    need rescue (quality=clean or status=cancelled/error) in
+    rescue.stale_files, and must NOT include rescue-eligible (dirty/rescued)
+    discs.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    # Disc 1: clean quality → stale
+    disc_clean = make_disc(session, drive_id, fingerprint="fp-stale-103a",
+                           status=DiscStatus.ripped, quality="clean")
+    rf_clean = RescueFile(
+        disc_id=disc_clean.id, env="test", folder=f"{disc_clean.id}-clean103",
+        image_bytes=4_000_000_000, total_bytes=4_200_000_000,
+        updated_at=naive_utcnow(),
+    )
+    session.add(rf_clean)
+
+    # Disc 2: dirty quality → NOT stale (still rescue-eligible)
+    disc_dirty = make_disc(session, drive_id, fingerprint="fp-stale-103b",
+                           status=DiscStatus.ripped, quality="dirty")
+    rf_dirty = RescueFile(
+        disc_id=disc_dirty.id, env="test", folder=f"{disc_dirty.id}-dirty103",
+        image_bytes=None, total_bytes=3_000_000_000,
+        updated_at=naive_utcnow(),
+    )
+    session.add(rf_dirty)
+
+    session.flush()
+
+    resp = client.get("/api/audit/")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    stale = data.get("rescue", {}).get("stale_files", [])
+    stale_disc_ids = [s["disc_id"] for s in stale]
+
+    assert disc_clean.id in stale_disc_ids, (
+        f"Clean-quality disc must appear in rescue.stale_files; got disc_ids={stale_disc_ids}"
+    )
+    assert disc_dirty.id not in stale_disc_ids, (
+        f"Dirty-quality disc must NOT appear in rescue.stale_files; got disc_ids={stale_disc_ids}"
+    )
+
+    clean_entry = next(s for s in stale if s["disc_id"] == disc_clean.id)
+    assert clean_entry["disc_quality"] == "clean"
+    assert clean_entry["total_bytes"] == 4_200_000_000
+    assert "rf_id" in clean_entry

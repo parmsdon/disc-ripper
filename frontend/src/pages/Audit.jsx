@@ -1,6 +1,7 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import CdIdentifyPanel from "./CdIdentifyPanel.jsx";
+import ConfirmDialog from "../components/ConfirmDialog";
 
 function IssueTable({ columns, rows }) {
   return (
@@ -56,6 +57,14 @@ function useAction(apiFn) {
   }
 
   return { loading, result, run };
+}
+
+function fmtBytes(b) {
+  if (b == null) return "—";
+  if (b >= 1e9) return `${(b / 1e9).toFixed(1)} GB`;
+  if (b >= 1e6) return `${(b / 1e6).toFixed(0)} MB`;
+  if (b >= 1e3) return `${(b / 1e3).toFixed(0)} KB`;
+  return `${b} B`;
 }
 
 function CheckRow({ groupLabel, name, count, open, onToggle, action, groupStart = false, issueLabel = "issue", children }) {
@@ -114,6 +123,14 @@ export default function Audit() {
   const cleanEmptyFailedDirs = useAction(api.cleanupEmptyFailedRawDirs);
   const [isoCleanConfirm, setIsoCleanConfirm] = useState(false);
 
+  // Rescue-clear state
+  const [confirmRescueOrphan, setConfirmRescueOrphan] = useState(null); // rf.id | null
+  const [confirmRescueStale,  setConfirmRescueStale]  = useState(null); // disc_id | null
+  const [clearingRescueOrphanIds, setClearingRescueOrphanIds] = useState(new Set());
+  const clearingRescueOrphanIdsRef = useRef(new Set());
+  const [clearingRescueStaleIds,  setClearingRescueStaleIds]  = useState(new Set());
+  const clearingRescueStaleIdsRef  = useRef(new Set());
+
   function computeOpen(d) {
     const keys = new Set();
     if (d.dvd?.possible_duplicates?.length > 0)         keys.add("dvd-possible-dups");
@@ -134,6 +151,8 @@ export default function Audit() {
     if (d.cd?.missing_encode_jobs?.length > 0)         keys.add("cd-missing-jobs");
     if (d.jobs?.stuck_running_jobs?.length > 0)        keys.add("jobs-stuck");
     if (d.catalog?.duplicate_needs_review?.length > 0) keys.add("catalog-dups");
+    if (d.rescue?.orphaned_folders?.length > 0)        keys.add("rescue-orphans");
+    if (d.rescue?.stale_files?.length > 0)             keys.add("rescue-stale");
     return keys;
   }
 
@@ -148,6 +167,37 @@ export default function Audit() {
 
   useEffect(() => { runAudit(); }, [runAudit]);
 
+  // Poll audit while any rescue clears are in-flight.
+  const _totalClearing = clearingRescueOrphanIds.size + clearingRescueStaleIds.size;
+  useEffect(() => {
+    if (_totalClearing === 0) return;
+    const id = setInterval(() => runAudit(), 2000);
+    return () => clearInterval(id);
+  }, [_totalClearing, runAudit]);
+
+  // When audit data refreshes, prune IDs that are no longer in the respective lists.
+  useEffect(() => {
+    const clearingO = clearingRescueOrphanIdsRef.current;
+    const clearingS = clearingRescueStaleIdsRef.current;
+    if (clearingO.size === 0 && clearingS.size === 0) return;
+    const curOrphanIds = new Set((data?.rescue?.orphaned_folders ?? []).map((r) => r.id));
+    const doneO = [...clearingO].filter((id) => !curOrphanIds.has(id));
+    if (doneO.length > 0) {
+      const next = new Set(clearingO);
+      doneO.forEach((id) => next.delete(id));
+      clearingRescueOrphanIdsRef.current = next;
+      setClearingRescueOrphanIds(next);
+    }
+    const curStaleIds = new Set((data?.rescue?.stale_files ?? []).map((r) => r.disc_id));
+    const doneS = [...clearingS].filter((id) => !curStaleIds.has(id));
+    if (doneS.length > 0) {
+      const next = new Set(clearingS);
+      doneS.forEach((id) => next.delete(id));
+      clearingRescueStaleIdsRef.current = next;
+      setClearingRescueStaleIds(next);
+    }
+  }, [data]);
+
   function toggle(key) {
     setOpenChecks((prev) => {
       const next = new Set(prev);
@@ -156,7 +206,39 @@ export default function Audit() {
     });
   }
 
-  const { summary, dvd, cd, jobs, catalog: cat, import: imp } = data ?? {};
+  const { summary, dvd, cd, jobs, catalog: cat, import: imp, rescue } = data ?? {};
+
+  function handleRescueOrphanConfirmed() {
+    const rfId = confirmRescueOrphan;
+    setConfirmRescueOrphan(null);
+    const withId = new Set(clearingRescueOrphanIdsRef.current);
+    withId.add(rfId);
+    clearingRescueOrphanIdsRef.current = withId;
+    setClearingRescueOrphanIds(withId);
+    api.rescueClearOrphan(rfId)
+      .catch(() => {
+        const without = new Set(clearingRescueOrphanIdsRef.current);
+        without.delete(rfId);
+        clearingRescueOrphanIdsRef.current = without;
+        setClearingRescueOrphanIds(without);
+      });
+  }
+
+  function handleRescueStaleConfirmed() {
+    const discId = confirmRescueStale;
+    setConfirmRescueStale(null);
+    const withId = new Set(clearingRescueStaleIdsRef.current);
+    withId.add(discId);
+    clearingRescueStaleIdsRef.current = withId;
+    setClearingRescueStaleIds(withId);
+    api.rescueClearForDisc(discId)
+      .catch(() => {
+        const without = new Set(clearingRescueStaleIdsRef.current);
+        without.delete(discId);
+        clearingRescueStaleIdsRef.current = without;
+        setClearingRescueStaleIds(without);
+      });
+  }
 
   async function handleDvdJobs()      { await dvdJobs.run();      runAudit(); }
   async function handleCdJobs()       { await cdJobs.run();       runAudit(); }
@@ -221,6 +303,11 @@ export default function Audit() {
             <span className={`audit-summary-item${summary.catalog_issues > 0 ? " has-issues" : " clean"}`}>
               Catalog: {summary.catalog_issues} issue{summary.catalog_issues !== 1 ? "s" : ""}
             </span>
+            {summary.rescue_issues != null && (
+              <span className={`audit-summary-item${summary.rescue_issues > 0 ? " has-issues" : " clean"}`}>
+                Rescue: {summary.rescue_issues} issue{summary.rescue_issues !== 1 ? "s" : ""}
+              </span>
+            )}
             {imp && (
               <span className={`audit-summary-item${imp.imported_unlinked > 0 ? " has-issues" : " clean"}`}
                 style={imp.imported_unlinked > 0 ? {
@@ -554,6 +641,37 @@ export default function Audit() {
           ))}
         </CheckRow>
 
+        {/* ── Rescue ── */}
+        <CheckRow groupLabel="Rescue" name="Orphaned rescue folders"
+          groupStart count={rescue?.orphaned_folders?.length}
+          open={o("rescue-orphans")} onToggle={tog("rescue-orphans")}
+          issueLabel="folder">
+          <IssueTable columns={["Folder", "Size", "Action"]}
+            rows={(rescue?.orphaned_folders ?? []).map((r) => [
+              <code key="f">{r.folder}</code>,
+              fmtBytes(r.total_bytes),
+              clearingRescueOrphanIds.has(r.id)
+                ? <span key="a" className="catalogue-clearing" style={{ opacity: 0.6, fontSize: 12 }}>clearing…</span>
+                : <button key="a" className="catalogue-delete-btn" onClick={() => setConfirmRescueOrphan(r.id)}>Clear</button>,
+            ])} />
+        </CheckRow>
+
+        <CheckRow groupLabel="" name="Rescue files no longer needed"
+          count={rescue?.stale_files?.length}
+          open={o("rescue-stale")} onToggle={tog("rescue-stale")}
+          issueLabel="disc">
+          <IssueTable columns={["Disc", "Quality", "Status", "Size", "Action"]}
+            rows={(rescue?.stale_files ?? []).map((r) => [
+              `#${r.disc_id} ${r.disc_title}`,
+              r.disc_quality || "—",
+              r.disc_status,
+              fmtBytes(r.total_bytes),
+              clearingRescueStaleIds.has(r.disc_id)
+                ? <span key="a" className="catalogue-clearing" style={{ opacity: 0.6, fontSize: 12 }}>clearing…</span>
+                : <button key="a" className="catalogue-delete-btn" onClick={() => setConfirmRescueStale(r.disc_id)}>Clear</button>,
+            ])} />
+        </CheckRow>
+
         {/* ── Import (informational) ── */}
         {imp && (
           <div className="audit-check-card audit-check-card--group-start">
@@ -589,6 +707,34 @@ export default function Audit() {
           </div>
         )}
       </div>
+
+      {confirmRescueOrphan !== null && (() => {
+        const r = rescue?.orphaned_folders?.find((x) => x.id === confirmRescueOrphan);
+        return (
+          <ConfirmDialog
+            title="Clear orphaned folder"
+            message={`Delete folder ${r?.folder ?? ""}${r?.total_bytes != null ? ` (${fmtBytes(r.total_bytes)})` : ""}? This cannot be undone.`}
+            confirmLabel="Delete"
+            destructive
+            onConfirm={handleRescueOrphanConfirmed}
+            onCancel={() => setConfirmRescueOrphan(null)}
+          />
+        );
+      })()}
+
+      {confirmRescueStale !== null && (() => {
+        const r = rescue?.stale_files?.find((x) => x.disc_id === confirmRescueStale);
+        return (
+          <ConfirmDialog
+            title="Clear rescue files"
+            message={`Delete rescue files for #${r?.disc_id} ${r?.disc_title ?? ""}${r?.total_bytes != null ? ` (${fmtBytes(r.total_bytes)})` : ""}? Rescue progress will be lost.`}
+            confirmLabel="Delete"
+            destructive
+            onConfirm={handleRescueStaleConfirmed}
+            onCancel={() => setConfirmRescueStale(null)}
+          />
+        );
+      })()}
 
       {artworkReidentifyDisc && (
         <CdIdentifyPanel
