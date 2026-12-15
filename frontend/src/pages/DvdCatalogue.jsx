@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
+import ConfirmDialog from "../components/ConfirmDialog";
 import DiscDeleteDialog from "../components/DiscDeleteDialog";
 
 const SEARCH_DEBOUNCE_MS = 300;
@@ -154,6 +155,24 @@ export default function DvdCatalogue() {
   }, [syncStatus?.running, fetchRows, group1, idStatus, quality, search]);
 
   const [deleteDiscId, setDeleteDiscId] = useState(null);
+  const [clearRescueDiscId, setClearRescueDiscId] = useState(null);
+  const [clearRescueErr, setClearRescueErr] = useState(null);
+
+  function fmtRescueBytes(b) {
+    if (b == null) return "";
+    if (b >= 1e9) return ` (${(b / 1e9).toFixed(1)} GB)`;
+    if (b >= 1e6) return ` (${(b / 1e6).toFixed(0)} MB)`;
+    return ` (${(b / 1e3).toFixed(0)} KB)`;
+  }
+
+  function handleClearRescueConfirmed() {
+    const discId = clearRescueDiscId;
+    setClearRescueDiscId(null);
+    setClearRescueErr(null);
+    api.rescueClearForDisc(discId)
+      .then(() => fetchRows(group1, idStatus, quality, search, sort))
+      .catch((e) => setClearRescueErr(e.message));
+  }
 
   async function handleSyncNow() {
     setTriggering(true);
@@ -357,7 +376,17 @@ export default function DvdCatalogue() {
                       : <span className="catalogue-dim">—</span>}
                   </td>
                   <td><QualityBadge row={row} /></td>
-                  <td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    {row.disc_id && row.disc_rescue_file && (
+                      <button
+                        className="catalogue-delete-btn"
+                        onClick={() => setClearRescueDiscId(row.disc_id)}
+                        title={`Clear rescue files${fmtRescueBytes(row.disc_rescue_file.total_bytes)}`}
+                        style={{ marginRight: 4 }}
+                      >
+                        ⌫
+                      </button>
+                    )}
                     {row.disc_id && (
                       <button
                         className="catalogue-delete-btn"
@@ -381,9 +410,31 @@ export default function DvdCatalogue() {
           onClose={() => setDeleteDiscId(null)}
           onDeleted={() => {
             setDeleteDiscId(null);
-            fetchRows(ripStatus, idStatus, mmStatus, dirty, search, sort);
+            fetchRows(group1, idStatus, quality, search, sort);
           }}
         />
+      )}
+
+      {clearRescueDiscId !== null && (() => {
+        const row = rows.find((r) => r.disc_id === clearRescueDiscId);
+        const rf = row?.disc_rescue_file;
+        return (
+          <ConfirmDialog
+            title="Clear rescue files"
+            message={`Delete rescue files for ${row?.disc_temp_name || row?.disc_volume_label || `Disc #${clearRescueDiscId}`}${fmtRescueBytes(rf?.total_bytes)}? Rescue progress will be lost.`}
+            confirmLabel="Clear"
+            destructive
+            onConfirm={handleClearRescueConfirmed}
+            onCancel={() => setClearRescueDiscId(null)}
+          />
+        );
+      })()}
+
+      {clearRescueErr && (
+        <div style={{ position: "fixed", bottom: 16, right: 16, background: "var(--error, #c33)", color: "#fff", padding: "10px 16px", borderRadius: 6, zIndex: 2000 }}>
+          {clearRescueErr}
+          <button onClick={() => setClearRescueErr(null)} style={{ marginLeft: 10, cursor: "pointer", background: "none", border: "none", color: "#fff", fontWeight: 700 }}>✕</button>
+        </div>
       )}
     </div>
   );

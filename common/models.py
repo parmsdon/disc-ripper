@@ -28,6 +28,7 @@ from sqlalchemy import (
     Enum,
     Float,
     JSON,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import declarative_base, relationship
@@ -270,6 +271,7 @@ class Disc(Base):
     lookup_candidates = relationship("LookupCandidate", back_populates="disc", cascade="all, delete-orphan")
     rip_jobs = relationship("RipJob", back_populates="disc", passive_deletes=True)
     encode_jobs = relationship("EncodeJob", back_populates="disc", cascade="all, delete-orphan")
+    rescue_file = relationship("RescueFile", back_populates="disc", uselist=False, cascade="all, delete-orphan")
 
 
 class CDTrack(Base):
@@ -471,7 +473,36 @@ class RescueRun(Base):
     # Computed delta = mapfile_rescued_bytes - rescued_bytes_start = "this run's gain".
     rescued_bytes_start = Column(BigInteger, nullable=True)
 
+    # For delete-disc clear_files: folder path relative to rescue_dir when the
+    # disc row is deleted before the worker executes the run.
+    target_folder = Column(String, nullable=True)
+
     disc = relationship("Disc", foreign_keys=[disc_id])
+
+
+class RescueFile(Base):
+    """Tracks per-disc rescue folder state for the DVD Catalogue.
+
+    One row per disc with rescue files on disk (disc_id NOT NULL).
+    Orphan rows (disc_id NULL) represent folders with no matching disc.
+    """
+    __tablename__ = "rescue_files"
+
+    id = Column(Integer, primary_key=True)
+    # NULL for orphan folders; CASCADE so the row is removed with the disc.
+    disc_id = Column(Integer, ForeignKey("discs.id", ondelete="CASCADE"), nullable=True, unique=True)
+    env = Column(String, nullable=False)
+    # Folder name relative to rescue_dir, e.g. "507-ABCD1234".
+    folder = Column(String, nullable=False)
+    image_bytes = Column(BigInteger, nullable=True)
+    total_bytes = Column(BigInteger, nullable=True)
+    updated_at = Column(DateTime, nullable=False)
+
+    disc = relationship("Disc", back_populates="rescue_file")
+
+    __table_args__ = (
+        UniqueConstraint("env", "folder", name="uq_rescue_files_env_folder"),
+    )
 
 
 class Setting(Base):

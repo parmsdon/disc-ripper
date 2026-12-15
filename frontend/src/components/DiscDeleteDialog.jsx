@@ -107,6 +107,9 @@ export default function DiscDeleteDialog({ discId, onClose, onDeleted }) {
                         {preview.legacy_option && moveToLegacy ? " (ISO will be moved to legacy/)" : ""}
                       </li>
                     )}
+                    {preview.rescue_file_total_bytes != null && (
+                      <li>rescue files{fmt(preview.rescue_file_total_bytes / 1_048_576)} — will be queued for deletion</li>
+                    )}
                   </ul>
 
                   <p className="delete-disc-note">

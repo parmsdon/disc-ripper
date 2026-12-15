@@ -14,7 +14,7 @@ from sqlalchemy import case, func, select, update
 
 from common.catalog_dups import load_dup_roles
 from common.config import get_db_url
-from common.models import Catalog, Disc, DiscStatus, DiscType, JobStatus, RipJob, SyncState, naive_utcnow
+from common.models import Catalog, Disc, DiscStatus, DiscType, JobStatus, RescueFile, RipJob, SyncState, naive_utcnow
 from mymovies_sync.sync import run_sync
 
 logger = logging.getLogger(__name__)
@@ -246,6 +246,13 @@ def dvd_catalogue():
             Disc.temp_name.ilike(f"%{search}%") | Disc.disc_fingerprint.ilike(f"%{search}%")
         )
 
+    # Pre-fetch rescue_files by disc_id for the "Clear rescue files" button.
+    _rescue_files: dict = {
+        rf.disc_id: rf
+        for rf in session.scalars(select(RescueFile)).all()
+        if rf.disc_id is not None
+    }
+
     # Pre-fetch most-recent completed rip job unreadable_bytes per disc (for Dirty pill).
     _rj_rn = func.row_number().over(
         partition_by=RipJob.disc_id,
@@ -261,6 +268,7 @@ def dvd_catalogue():
     ).all())
 
     def _disc_fields(disc):
+        rf = _rescue_files.get(disc.id)
         return {
             "disc_id": disc.id,
             "disc_fingerprint": disc.disc_fingerprint,
@@ -273,6 +281,12 @@ def dvd_catalogue():
             "disc_rip_reason": disc.rip_reason,
             "disc_imported": bool(disc.imported),
             "disc_unreadable_bytes": _disc_unreadable.get(disc.id),
+            "disc_rescue_file": {
+                "id": rf.id,
+                "folder": rf.folder,
+                "image_bytes": rf.image_bytes,
+                "total_bytes": rf.total_bytes,
+            } if rf else None,
         }
 
     def _catalog_fields(catalog):
@@ -337,7 +351,7 @@ def dvd_catalogue():
                 "disc_volume_label": None, "disc_ripped_at": None,
                 "disc_rip_quality": None, "disc_status": None,
                 "disc_rip_method": None, "disc_rip_reason": None, "disc_imported": False,
-                "disc_unreadable_bytes": None,
+                "disc_unreadable_bytes": None, "disc_rescue_file": None,
             })
 
     # ── unmatched_rip rows: DVD discs with no catalog entry ───────────────────

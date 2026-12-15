@@ -32,7 +32,7 @@ from common.encode_invalidation import invalidate_encode_jobs_for_rerip
 from common.encode_queue import create_encode_jobs
 from common.models import (
     Catalog, Disc, DiscStatus, Drive, DiscType, JobStatus,
-    RescueRun, RipJob, Setting, naive_utcnow,
+    RescueFile, RescueRun, RipJob, Setting, naive_utcnow,
 )
 from ripper_service.disc_id import compute_dvd_id
 from ripper_service.log_writer import write_log_event
@@ -43,9 +43,143 @@ logger = logging.getLogger(__name__)
 LOG_TAIL_BYTES = 50_000
 
 _startup_done = False
+_last_reconcile_at: "datetime | None" = None
+_RECONCILE_INTERVAL_SECONDS = 3600
 _active_lock = threading.Lock()
 # {run_id: {"thread": Thread, "proc": Popen|None, "cancelled": Event}}
 _active: dict = {}
+
+
+def _folder_sizes(folder_path: Path, disc_id: "int | None") -> "tuple[int | None, int | None]":
+    """Return (image_bytes, total_bytes) for a rescue work folder."""
+    try:
+        total = sum(f.stat().st_size for f in folder_path.rglob("*") if f.is_file())
+    except OSError:
+        return None, None
+    img_bytes = None
+    if disc_id is not None:
+        img_path = folder_path / f"{disc_id}.img"
+        try:
+            if img_path.exists():
+                img_bytes = img_path.stat().st_size
+        except OSError:
+            pass
+    return img_bytes, total
+
+
+def _upsert_rescue_file(disc_id: int, env: str, folder_name: str, rescue_dir: str, session_factory) -> None:
+    """Create or update the RescueFile row for disc_id with current disk sizes."""
+    folder_path = Path(rescue_dir) / folder_name
+    img_bytes, total_bytes = _folder_sizes(folder_path, disc_id)
+    for _ in range(3):
+        sess = session_factory()
+        try:
+            rf = sess.scalars(sa_select(RescueFile).where(RescueFile.disc_id == disc_id)).first()
+            if rf is None:
+                rf = RescueFile(disc_id=disc_id, env=env, folder=folder_name)
+                sess.add(rf)
+            rf.image_bytes = img_bytes
+            rf.total_bytes = total_bytes
+            rf.updated_at = naive_utcnow()
+            sess.commit()
+            return
+        except Exception:
+            logger.warning("_upsert_rescue_file disc %s: retrying", disc_id, exc_info=True)
+            try:
+                sess.rollback()
+            except Exception:
+                pass
+        finally:
+            sess.close()
+
+
+def _remove_rescue_file(session_factory, *, disc_id: "int | None" = None, folder: "str | None" = None) -> None:
+    """Delete the RescueFile row by disc_id or by folder name."""
+    sess = session_factory()
+    try:
+        if disc_id is not None:
+            rf = sess.scalars(sa_select(RescueFile).where(RescueFile.disc_id == disc_id)).first()
+        elif folder is not None:
+            rf = sess.scalars(sa_select(RescueFile).where(RescueFile.folder == folder)).first()
+        else:
+            return
+        if rf:
+            sess.delete(rf)
+            sess.commit()
+    except Exception:
+        logger.warning("_remove_rescue_file failed", exc_info=True)
+        try:
+            sess.rollback()
+        except Exception:
+            pass
+    finally:
+        sess.close()
+
+
+def reconcile_rescue_files(rescue_dir: str, env: str, session_factory) -> None:
+    """Scan rescue_dir and sync rescue_files table with actual disk state.
+
+    Removes rows for missing folders, adds orphan rows for untracked folders,
+    and updates sizes for all entries.
+    """
+    rescue_path = Path(rescue_dir)
+    if not rescue_path.is_dir():
+        logger.warning("reconcile_rescue_files: rescue_dir %s not accessible", rescue_dir)
+        return
+
+    try:
+        actual_dirs = {d.name: d for d in rescue_path.iterdir() if d.is_dir()}
+    except OSError as exc:
+        logger.warning("reconcile_rescue_files: cannot list %s: %s", rescue_dir, exc)
+        return
+
+    sess = session_factory()
+    try:
+        existing_rows = sess.scalars(sa_select(RescueFile).where(RescueFile.env == env)).all()
+
+        # Remove rows for folders that no longer exist on disk
+        for row in existing_rows:
+            if row.folder not in actual_dirs:
+                logger.info("reconcile_rescue_files: removing stale row for folder %s", row.folder)
+                sess.delete(row)
+        sess.flush()
+
+        # Upsert rows for all actual folders
+        db_by_folder = {row.folder: row for row in existing_rows if row.folder in actual_dirs}
+
+        for folder_name, folder_path in actual_dirs.items():
+            # Try to extract disc_id from folder name "{disc_id}-{fp}"
+            disc_id = None
+            parts = folder_name.split("-", 1)
+            if parts[0].isdigit():
+                candidate_id = int(parts[0])
+                if sess.get(Disc, candidate_id) is not None:
+                    disc_id = candidate_id
+
+            img_bytes, total_bytes = _folder_sizes(folder_path, disc_id)
+
+            rf = db_by_folder.get(folder_name)
+            if rf is None:
+                rf = RescueFile(env=env, folder=folder_name)
+                sess.add(rf)
+            rf.disc_id = disc_id
+            rf.image_bytes = img_bytes
+            rf.total_bytes = total_bytes
+            rf.updated_at = naive_utcnow()
+
+        sess.commit()
+        logger.info(
+            "reconcile_rescue_files: %d folder(s), %d existing DB row(s)",
+            len(actual_dirs), len(existing_rows),
+        )
+    except Exception:
+        logger.warning("reconcile_rescue_files failed", exc_info=True)
+        try:
+            sess.rollback()
+        except Exception:
+            pass
+    finally:
+        sess.close()
 
 
 def _update_rescue_settings(session, cfg: dict) -> None:
@@ -122,13 +256,26 @@ def _update_rescue_settings(session, cfg: dict) -> None:
 
 
 def process_rescue_runs(session, cfg: dict, session_factory) -> None:
-    global _startup_done
+    global _startup_done, _last_reconcile_at
+
+    rescue_dir = cfg.get("storage", {}).get("rescue_dir")
+    env = cfg.get("environment", "dev")
 
     if not _startup_done:
         _do_startup_cleanup(session)
         _startup_done = True
+        if rescue_dir:
+            reconcile_rescue_files(rescue_dir, env, session_factory)
+            _last_reconcile_at = naive_utcnow()
 
     _update_rescue_settings(session, cfg)
+
+    # Hourly reconcile
+    if rescue_dir:
+        now = naive_utcnow()
+        if _last_reconcile_at is None or (now - _last_reconcile_at).total_seconds() >= _RECONCILE_INTERVAL_SECONDS:
+            _last_reconcile_at = now
+            reconcile_rescue_files(rescue_dir, env, session_factory)
 
     # Handle cancel requests for the running action.
     with _active_lock:
@@ -611,6 +758,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                 return
             action = run.action
             run_drive_label = run.drive_label
+            run_target_folder = run.target_folder
             disc = _sess.get(Disc, run.disc_id) if run.disc_id else None
             catalog = _sess.get(Catalog, disc.catalog_id) if (disc and disc.catalog_id) else None
             # Touch all column attributes while the session is live so that
@@ -653,6 +801,22 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             )
             return
         if not disc:
+            # Handle delete-disc clear_files: disc deleted before worker executed.
+            if action == "clear_files" and run_target_folder:
+                work_folder = Path(rescue_dir) / run_target_folder
+                ok = True
+                if work_folder.exists():
+                    _log = work_folder / f"run_{run_id}.log"
+                    with open(_log, "ab") as _lf:
+                        _write_log_line(_lf, f"=== Rescue run {run_id}: action=clear_files (disc deleted) ===")
+                        ok = _action_clear_files(run_id, work_folder, _log, _lf, session_factory)
+                    if _log.exists():
+                        _refresh_db_log(run_id, _log, session_factory)
+                _write_final_status(run_id, session_factory, "done" if ok else "failed", None, False, None)
+                if ok:
+                    _remove_rescue_file(session_factory, folder=run_target_folder)
+                logger.info("Rescue run %s finished: %s (disc deleted)", run_id, "done" if ok else "failed")
+                return
             _fail("disc not found — disc_id missing on rescue run")
             return
         device_path = None
@@ -758,6 +922,13 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
 
         if cancelled.is_set():
             final_status = "cancelled"
+
+        # Update rescue_files row based on outcome.
+        if action in ("ddrescue", "retry_bad_sectors", "make_iso_and_replace"):
+            if work_folder.exists():
+                _upsert_rescue_file(disc.id, cfg.get("environment", "dev"), work_folder.name, rescue_dir, session_factory)
+        elif action == "clear_files" and final_status == "done":
+            _remove_rescue_file(session_factory, disc_id=disc.id)
 
         # Refresh log one final time, then persist final status.
         if log_path and log_path.exists():

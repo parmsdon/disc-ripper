@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
+import ConfirmDialog from "../components/ConfirmDialog";
 
 const POLL_MS = 1500;
 const LOG_POLL_MS = 1500;
@@ -359,36 +360,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
 
 // ── Main component ───────────────────────────────────────────────────────────
 
-// ── In-page confirmation dialog ───────────────────────────────────────────────
-
-function ConfirmDialog({ title, message, confirmLabel = "Confirm", onConfirm, onCancel, destructive = false }) {
-  return (
-    <div style={{
-      position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 1000,
-      display: "flex", alignItems: "center", justifyContent: "center",
-    }}>
-      <div style={{
-        background: "var(--bg, #1a1a1a)", border: "1px solid var(--border)", borderRadius: 8,
-        padding: "20px 24px", maxWidth: 440, width: "90%", boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
-      }}>
-        <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 10 }}>{title}</div>
-        <div style={{ fontSize: 13, color: "var(--text-muted, #aaa)", marginBottom: 20, lineHeight: 1.5 }}>
-          {message}
-        </div>
-        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-          <button onClick={onCancel} style={{ padding: "6px 16px", cursor: "pointer" }}>Cancel</button>
-          <button
-            onClick={onConfirm}
-            className={destructive ? "ripping-pause" : "ripping-toggle"}
-            style={{ padding: "6px 16px" }}
-          >
-            {confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
+// ConfirmDialog is imported from ../components/ConfirmDialog
 
 export default function Rescue() {
   const navigate = useNavigate();
@@ -399,6 +371,7 @@ export default function Rescue() {
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [orphanClearId, setOrphanClearId] = useState(null); // rf.id of orphan being confirmed
   const logRef = useRef(null);
   const logOffsetRef = useRef(0); // 0 = not fetched yet; 1 = fetched (stops polling when done)
   const activeRunIdRef = useRef(null);
@@ -546,6 +519,16 @@ export default function Rescue() {
       .finally(() => setActionPending(false));
   }
 
+  function handleOrphanClearConfirmed() {
+    const rfId = orphanClearId;
+    setOrphanClearId(null);
+    setActionPending(true);
+    api.rescueClearOrphan(rfId)
+      .then(() => fetchStatus())
+      .catch((e) => setError(e.message))
+      .finally(() => setActionPending(false));
+  }
+
   if (!status) return <div className="catalogue-dim">Loading rescue status…</div>;
 
   const {
@@ -554,6 +537,7 @@ export default function Rescue() {
     existing_rip_unreadable_bytes, existing_rip_method,
     drive_history, untried_drives, current_drive_label,
     rescue_unreadable_bytes,
+    orphans = [],
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
@@ -722,6 +706,47 @@ export default function Rescue() {
             {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
           </div>
         </div>
+      )}
+
+      {/* Orphaned rescue folders */}
+      {orphans.length > 0 && (
+        <div style={{ marginTop: 24, marginLeft: 16, marginRight: 16 }}>
+          <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 8 }}>Orphaned rescue folders</div>
+          <div style={{ fontSize: 13, color: "var(--text-muted, #aaa)", marginBottom: 10 }}>
+            These folders have no matching disc record. Use "Clear" to delete them.
+          </div>
+          {orphans.map((o) => (
+            <div key={o.id} style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6, fontFamily: "monospace", fontSize: 13 }}>
+              <span style={{ flex: 1 }}>{o.folder}</span>
+              {o.total_bytes != null && (
+                <span style={{ color: "var(--text-muted, #aaa)" }}>{fmtBytes(o.total_bytes)}</span>
+              )}
+              <button
+                className="catalogue-delete-btn"
+                onClick={() => setOrphanClearId(o.id)}
+                disabled={anyBusy}
+                title="Clear this orphaned folder"
+              >
+                Clear
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Orphan clear confirmation */}
+      {orphanClearId !== null && (
+        <ConfirmDialog
+          title="Clear orphaned folder"
+          message={(() => {
+            const o = orphans.find((x) => x.id === orphanClearId);
+            return `Delete folder ${o?.folder ?? ""}${o?.total_bytes != null ? ` (${fmtBytes(o.total_bytes)})` : ""}? This cannot be undone.`;
+          })()}
+          confirmLabel="Delete"
+          destructive
+          onConfirm={handleOrphanClearConfirmed}
+          onCancel={() => setOrphanClearId(null)}
+        />
       )}
     </div>
   );

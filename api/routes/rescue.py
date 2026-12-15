@@ -14,7 +14,7 @@ import logging
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import func, select
 
-from common.models import Disc, DiscStatus, Drive, JobStatus, RescueRun, RipJob, Setting, naive_utcnow
+from common.models import Disc, DiscStatus, Drive, JobStatus, RescueFile, RescueRun, RipJob, Setting, naive_utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +298,14 @@ def rescue_status():
                 r.ddrescue_unreadable_bytes for r in completed_rescue_runs
             )
 
+    # Orphaned rescue folders: folders on disk with no matching disc in DB.
+    orphans = [
+        {"id": rf.id, "folder": rf.folder, "total_bytes": rf.total_bytes}
+        for rf in session.scalars(
+            select(RescueFile).where(RescueFile.disc_id.is_(None), RescueFile.env == env)
+        )
+    ]
+
     return jsonify({
         "enabled": enabled,
         "reason": eligibility_reason,
@@ -314,6 +322,7 @@ def rescue_status():
         "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
         "rescue_unreadable_bytes": rescue_unreadable_bytes,
+        "orphans": orphans,
     })
 
 
@@ -446,4 +455,83 @@ def rescue_clear_files():
     session.add(run)
     session.commit()
     logger.info("Rescue clear_files run %s queued (disc=%s, env=%s)", run.id, disc.id, env)
+    return jsonify({"run_id": run.id, "status": "pending"}), 202
+
+
+@rescue_bp.route("/disc/<int:disc_id>/clear", methods=["POST"])
+def rescue_clear_for_disc(disc_id: int):
+    """Queue a clear_files run for a disc without requiring it to be in a drive.
+
+    Used by the DVD Catalogue "Clear rescue files" button.
+    Refused while a rescue run for this disc is pending or running.
+    """
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    env = cfg.get("environment", "dev")
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+
+    disc = session.get(Disc, disc_id)
+    if disc is None:
+        return jsonify({"error": "Disc not found"}), 404
+
+    rf = session.scalars(select(RescueFile).where(RescueFile.disc_id == disc_id)).first()
+    if rf is None:
+        return jsonify({"error": "No rescue files tracked for this disc"}), 404
+
+    active = session.scalar(
+        select(func.count(RescueRun.id)).where(
+            RescueRun.disc_id == disc_id,
+            RescueRun.status.in_(["pending", "running"]),
+        )
+    )
+    if active:
+        return jsonify({"error": "A rescue run for this disc is already in progress"}), 409
+
+    run = RescueRun(
+        disc_id=disc_id,
+        drive_label=None,
+        action="clear_files",
+        status="pending",
+        env=env,
+        created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.commit()
+    logger.info("Rescue clear queued for disc %s (run %s, env=%s)", disc_id, run.id, env)
+    return jsonify({"run_id": run.id, "status": "pending"}), 202
+
+
+@rescue_bp.route("/orphan/<int:rf_id>/clear", methods=["POST"])
+def rescue_clear_orphan(rf_id: int):
+    """Queue a clear_files run for an orphaned rescue folder (disc_id NULL)."""
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    env = cfg.get("environment", "dev")
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+
+    rf = session.get(RescueFile, rf_id)
+    if rf is None or rf.disc_id is not None:
+        return jsonify({"error": "Orphan rescue file not found"}), 404
+
+    active = session.scalar(
+        select(func.count(RescueRun.id)).where(
+            RescueRun.target_folder == rf.folder,
+            RescueRun.status.in_(["pending", "running"]),
+        )
+    )
+    if active:
+        return jsonify({"error": "A clear run for this folder is already in progress"}), 409
+
+    run = RescueRun(
+        disc_id=None,
+        drive_label=None,
+        action="clear_files",
+        status="pending",
+        target_folder=rf.folder,
+        env=env,
+        created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.commit()
+    logger.info("Rescue orphan clear queued (folder=%s, run %s, env=%s)", rf.folder, run.id, env)
     return jsonify({"run_id": run.id, "status": "pending"}), 202

@@ -196,4 +196,6 @@ export const api = {
   cancelRescueRun: (runId) =>
     request(`/rescue/${runId}/cancel`, { method: "POST" }),
   clearRescueFiles: () => request("/rescue/files", { method: "DELETE" }),
+  rescueClearForDisc: (discId) => request(`/rescue/disc/${discId}/clear`, { method: "POST" }),
+  rescueClearOrphan: (rfId) => request(`/rescue/orphan/${rfId}/clear`, { method: "POST" }),
 };

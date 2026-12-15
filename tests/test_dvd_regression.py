@@ -112,7 +112,7 @@ from common.disc_paths import rename_iso_at_lock, sanitize_iso_name
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
     Catalog, Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
-    JobStatus, RescueRun, RipJob, Setting, naive_utcnow,
+    JobStatus, RescueFile, RescueRun, RipJob, Setting, naive_utcnow,
 )
 from ripper_service import active_jobs
 from ripper_service.job_rollback import (
@@ -4572,3 +4572,289 @@ def test_remap_apply_writes_csv_and_updates_disc(db):
     assert disc.catalog_id == cat_right.id, (
         f"disc.catalog_id must be updated to {cat_right.id}; got {disc.catalog_id!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 94–101: rescue_files tracking
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Scenario 94: _upsert_rescue_file creates/updates a RescueFile row
+# ---------------------------------------------------------------------------
+
+def test_rescue_file_upsert_creates_and_updates(db):
+    """_upsert_rescue_file must create a RescueFile row on first call and
+    update sizes on subsequent calls.
+    """
+    from ripper_service.rescue_worker import _upsert_rescue_file
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rf-94")
+    session.flush()
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        folder_name = f"{disc.id}-fp-rf-94"
+        folder = Path(rescue_dir) / folder_name
+        folder.mkdir()
+        (folder / f"{disc.id}.img").write_bytes(b"x" * 1000)
+
+        _upsert_rescue_file(disc.id, "test", folder_name, rescue_dir, factory)
+
+        rf = session.scalars(select(RescueFile).where(RescueFile.disc_id == disc.id)).first()
+        assert rf is not None, "RescueFile row must be created"
+        assert rf.folder == folder_name
+        assert rf.image_bytes == 1000
+        assert rf.total_bytes == 1000
+
+        # Update: grow the img file
+        (folder / f"{disc.id}.img").write_bytes(b"x" * 2500)
+        _upsert_rescue_file(disc.id, "test", folder_name, rescue_dir, factory)
+
+        session.expire(rf)
+        assert rf.image_bytes == 2500, f"image_bytes must update to 2500; got {rf.image_bytes!r}"
+        assert rf.total_bytes == 2500
+
+
+# ---------------------------------------------------------------------------
+# Scenario 95: _remove_rescue_file removes the row
+# ---------------------------------------------------------------------------
+
+def test_rescue_file_remove(db):
+    """_remove_rescue_file must delete the RescueFile row for the given disc_id."""
+    from ripper_service.rescue_worker import _remove_rescue_file
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rf-95")
+    session.flush()
+    rf = RescueFile(disc_id=disc.id, env="test", folder=f"{disc.id}-fp", image_bytes=0, total_bytes=0, updated_at=naive_utcnow())
+    session.add(rf)
+    session.flush()
+
+    _remove_rescue_file(factory, disc_id=disc.id)
+
+    gone = session.scalars(select(RescueFile).where(RescueFile.disc_id == disc.id)).first()
+    assert gone is None, "RescueFile row must be deleted after _remove_rescue_file"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 96: reconcile_rescue_files fixes drift
+# ---------------------------------------------------------------------------
+
+def test_reconcile_rescue_files_drift(db):
+    """reconcile_rescue_files must:
+    - Remove rows whose folder no longer exists on disk
+    - Add orphan rows for folders with no matching disc
+    - Add/update rows for folders matching a disc
+    """
+    from ripper_service.rescue_worker import reconcile_rescue_files
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rf-96")
+    session.flush()
+
+    with tempfile.TemporaryDirectory() as rescue_dir:
+        # Folder for disc — matches disc
+        disc_folder = f"{disc.id}-fp-rf-96"
+        (Path(rescue_dir) / disc_folder).mkdir()
+        (Path(rescue_dir) / disc_folder / f"{disc.id}.img").write_bytes(b"x" * 500)
+
+        # Orphan folder — no matching disc
+        orphan_folder = "9999-no-disc"
+        (Path(rescue_dir) / orphan_folder).mkdir()
+        (Path(rescue_dir) / orphan_folder / "9999.img").write_bytes(b"y" * 300)
+
+        # Stale row in DB for a folder that is gone from disk
+        stale_rf = RescueFile(disc_id=None, env="test", folder="stale-gone", image_bytes=100, total_bytes=100, updated_at=naive_utcnow())
+        session.add(stale_rf)
+        session.flush()
+
+        reconcile_rescue_files(rescue_dir, "test", factory)
+
+        # Stale row must be removed
+        stale_check = session.scalars(select(RescueFile).where(RescueFile.folder == "stale-gone")).first()
+        assert stale_check is None, "Stale row must be removed"
+
+        # Disc folder: row must exist with correct disc_id
+        disc_rf = session.scalars(select(RescueFile).where(RescueFile.folder == disc_folder)).first()
+        assert disc_rf is not None, "Row must be created for disc folder"
+        assert disc_rf.disc_id == disc.id
+        assert disc_rf.image_bytes == 500
+
+        # Orphan folder: row must exist with disc_id NULL
+        orphan_rf = session.scalars(select(RescueFile).where(RescueFile.folder == orphan_folder)).first()
+        assert orphan_rf is not None, "Orphan row must be created"
+        assert orphan_rf.disc_id is None
+
+
+# ---------------------------------------------------------------------------
+# Scenario 97: DVD catalogue response includes disc_rescue_file field
+# ---------------------------------------------------------------------------
+
+def test_catalogue_disc_rescue_file_field(flask_client):
+    """/api/catalog/dvd-catalogue must include disc_rescue_file for discs that
+    have a RescueFile row, and None for those that don't.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    disc_with_rescue = make_disc(session, drive_id, fingerprint="fp-rf-97a",
+                                 status=DiscStatus.ripped)
+    disc_without = make_disc(session, drive_id, fingerprint="fp-rf-97b",
+                             status=DiscStatus.ripped)
+    session.flush()
+
+    rf = RescueFile(
+        disc_id=disc_with_rescue.id, env="test",
+        folder=f"{disc_with_rescue.id}-fp", image_bytes=1024, total_bytes=2048,
+        updated_at=naive_utcnow(),
+    )
+    session.add(rf)
+    session.flush()
+
+    resp = client.get("/api/catalog/dvd-catalogue?mm_status=unmatched")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+
+    ids = {r["disc_id"]: r for r in rows if r.get("disc_id")}
+    assert disc_with_rescue.id in ids, "disc with rescue must appear in catalogue"
+    assert disc_without.id in ids, "disc without rescue must appear in catalogue"
+
+    rf_data = ids[disc_with_rescue.id].get("disc_rescue_file")
+    assert rf_data is not None, "disc_rescue_file must not be None when RescueFile exists"
+    assert rf_data["image_bytes"] == 1024
+    assert rf_data["total_bytes"] == 2048
+
+    no_rf = ids[disc_without.id].get("disc_rescue_file")
+    assert no_rf is None, "disc_rescue_file must be None when no RescueFile"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 98: clear rescue refused during active run
+# ---------------------------------------------------------------------------
+
+def test_rescue_clear_refused_during_active_run(flask_client):
+    """POST /api/rescue/disc/<id>/clear must return 409 if a rescue run for the
+    disc is pending or running.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rf-98")
+    session.flush()
+
+    rf = RescueFile(
+        disc_id=disc.id, env="dev", folder=f"{disc.id}-fp-rf-98",
+        image_bytes=0, total_bytes=0, updated_at=naive_utcnow(),
+    )
+    session.add(rf)
+
+    active_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="dev", created_at=naive_utcnow(),
+    )
+    session.add(active_run)
+    session.flush()
+
+    resp = client.post(f"/api/rescue/disc/{disc.id}/clear")
+    assert resp.status_code == 409, f"Expected 409 while run is active; got {resp.status_code}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 99: clear rescue succeeds when no active run
+# ---------------------------------------------------------------------------
+
+def test_rescue_clear_for_disc_queues_run(flask_client):
+    """POST /api/rescue/disc/<id>/clear must create a pending clear_files run
+    when rescue files exist and no run is active.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rf-99")
+    session.flush()
+
+    rf = RescueFile(
+        disc_id=disc.id, env="dev", folder=f"{disc.id}-fp-rf-99",
+        image_bytes=0, total_bytes=0, updated_at=naive_utcnow(),
+    )
+    session.add(rf)
+    session.flush()
+
+    resp = client.post(f"/api/rescue/disc/{disc.id}/clear")
+    assert resp.status_code == 202, f"Expected 202; got {resp.status_code}: {resp.data}"
+
+    run_id = resp.get_json()["run_id"]
+    run = session.get(RescueRun, run_id)
+    assert run is not None
+    assert run.action == "clear_files"
+    assert run.status == "pending"
+    assert run.disc_id == disc.id
+
+
+# ---------------------------------------------------------------------------
+# Scenario 100: delete_disc queues clear_files when rescue files exist
+# ---------------------------------------------------------------------------
+
+def test_delete_disc_queues_clear_files(flask_client):
+    """DELETE /api/discs/<id> must create a pending clear_files RescueRun
+    with target_folder set when the disc has rescue files.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    disc = make_disc(session, drive_id, fingerprint="fp-rf-100",
+                     status=DiscStatus.ripped)
+    session.flush()
+
+    folder = f"{disc.id}-fp-rf-100"
+    rf = RescueFile(
+        disc_id=disc.id, env="dev", folder=folder,
+        image_bytes=100, total_bytes=200, updated_at=naive_utcnow(),
+    )
+    session.add(rf)
+    session.flush()
+
+    disc_id = disc.id
+    resp = client.delete(f"/api/discs/{disc_id}")
+    assert resp.status_code == 200, f"Delete failed: {resp.data}"
+
+    # Disc must be gone — expire cache so the check re-reads from the savepoint
+    session.expire_all()
+    gone = session.get(Disc, disc_id)
+    assert gone is None, "Disc must be deleted"
+
+    # A clear_files run must have been created with target_folder
+    runs = session.scalars(
+        select(RescueRun).where(
+            RescueRun.action == "clear_files",
+            RescueRun.target_folder == folder,
+        )
+    ).all()
+    assert runs, "A clear_files RescueRun with target_folder must exist after disc deletion"
+    assert runs[0].disc_id is None, "disc_id must be NULL after disc deletion (SET NULL)"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 101: orphan listing in rescue_status
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_orphan_listing(flask_client):
+    """/api/rescue/status must include orphaned rescue folders (disc_id NULL)
+    in the orphans list.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    orphan = RescueFile(
+        disc_id=None, env="test", folder="orphan-folder-101",
+        image_bytes=None, total_bytes=512_000, updated_at=naive_utcnow(),
+    )
+    session.add(orphan)
+    session.flush()
+
+    resp = client.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    orphans = data.get("orphans", [])
+    ids = [o["folder"] for o in orphans]
+    assert "orphan-folder-101" in ids, f"Orphan folder must appear in status.orphans; got {ids}"
+    entry = next(o for o in orphans if o["folder"] == "orphan-folder-101")
+    assert entry["total_bytes"] == 512_000

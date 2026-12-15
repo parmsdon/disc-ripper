@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 from flask import Blueprint, jsonify, current_app, request, send_file, abort
 from sqlalchemy import and_, case, func, or_, select, update
 
-from common.models import Catalog, CDTrack, Disc, DiscType, DiscStatus, Drive, EncodeJob, JobStatus, RipJob, LookupCandidate, naive_utcnow
+from common.models import Catalog, CDTrack, Disc, DiscType, DiscStatus, Drive, EncodeJob, JobStatus, RescueFile, RescueRun, RipJob, LookupCandidate, naive_utcnow
 from common.disc_paths import rename_iso_at_lock
 
 discs_bp = Blueprint("discs", __name__)
@@ -660,6 +660,10 @@ def delete_preview(disc_id):
 
     disc_name = disc.temp_name or disc.volume_label or f"Disc #{disc_id}"
 
+    rescue_file_total_bytes = None
+    if disc.rescue_file:
+        rescue_file_total_bytes = disc.rescue_file.total_bytes
+
     return jsonify({
         "disc_id": disc_id,
         "disc_name": disc_name,
@@ -680,6 +684,7 @@ def delete_preview(disc_id):
         "cd_track_count": len(disc.tracks),
         "lookup_candidate_count": len(disc.lookup_candidates),
         "legacy_option": disc.imported_filename if disc.imported and disc.imported_filename else None,
+        "rescue_file_total_bytes": rescue_file_total_bytes,
     })
 
 
@@ -715,11 +720,29 @@ def delete_disc(disc_id):
     imported_filename = disc.imported_filename
     encode_output_paths = [j.output_path for j in disc.encode_jobs if j.output_path]
 
+    # If rescue files exist, queue a clear_files run before deleting the disc so the
+    # ripper can remove the folder.  Store target_folder so the worker can find the
+    # folder after disc_id becomes NULL.
+    env = cfg.get("environment", "dev")
+    if disc.rescue_file:
+        rescue_run = RescueRun(
+            disc_id=disc.id,
+            drive_label=None,
+            action="clear_files",
+            status="pending",
+            target_folder=disc.rescue_file.folder,
+            env=env,
+            created_at=naive_utcnow(),
+        )
+        session.add(rescue_run)
+        session.flush()
+
     # Delete disc row.
     # rip_jobs.disc_id FK uses ondelete="SET NULL" — rip history is kept, disc_id becomes
     # NULL, so Drive Health counts are unaffected by disc deletes.
     # rip_log_events FK also uses ondelete="SET NULL".
-    # encode_jobs, tracks, lookup_candidates are removed by cascade.
+    # encode_jobs, tracks, lookup_candidates, rescue_file are removed by cascade.
+    # rescue_runs.disc_id uses SET NULL — the clear_files run above keeps its target_folder.
     session.delete(disc)
     session.commit()
 
