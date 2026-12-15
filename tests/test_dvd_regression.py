@@ -89,6 +89,12 @@ Scenarios:
  85.  rescue_ddrescue_same_drive_no_retrim        – same drive: pass 2 has no -M
  86.  rescue_ddrescue_writes_rescued_bytes_start  – rescued_bytes_start written from mapfile before pass 1
  87.  rescue_status_drive_history_recovered_field – /api/rescue/status drive_history includes recovered_this_run
+ 88.  sync_catalog_upserts_by_shelf_preserves_disc_link – sync by shelf: disc link kept when intId changes
+ 89.  sync_catalog_title_change_counted           – title change on a shelf increments title_changes in result
+ 90.  remap_compute_remaps_identifies_scrambled_disc – compute_remaps stages correct disc.catalog_id update
+ 91.  remap_compute_remaps_stale_row_delete       – stale catalogue row with no disc link staged for deletion
+ 92.  remap_stale_row_kept_when_linked            – stale row still linked after remap is not deleted
+ 93.  remap_apply_writes_csv_and_updates_disc     – apply_remaps writes rollback CSV and commits disc updates
 """
 import importlib.util
 import os
@@ -105,7 +111,7 @@ from sqlalchemy.orm import Session
 from common.disc_paths import rename_iso_at_lock, sanitize_iso_name
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
-    Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
+    Catalog, Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
     JobStatus, RescueRun, RipJob, Setting, naive_utcnow,
 )
 from ripper_service import active_jobs
@@ -4292,4 +4298,277 @@ def test_rescue_status_drive_history_recovered_field(flask_client):
     assert drive87_entry["recovered_this_run"] == expected, (
         f"recovered_this_run must be mapfile_rescued_bytes - rescued_bytes_start = {expected}; "
         f"got {drive87_entry['recovered_this_run']!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers shared by catalogue remap / sync tests
+# ---------------------------------------------------------------------------
+
+def _load_remap_mod():
+    """Load scripts/remap_catalog_after_cutover.py via importlib."""
+    remap_path = Path(__file__).resolve().parents[1] / "scripts" / "remap_catalog_after_cutover.py"
+    spec = importlib.util.spec_from_file_location("remap_catalog_after_cutover", remap_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_catalog(session, *, mymovies_id, collection_number, title, year=2000):
+    cat = Catalog(
+        mymovies_id=mymovies_id,
+        collection_number=collection_number,
+        title=title,
+        year=year,
+    )
+    session.add(cat)
+    session.flush()
+    return cat
+
+
+# ---------------------------------------------------------------------------
+# Scenario 88: sync_catalog upserts by shelf — disc link preserved when intId changes
+# ---------------------------------------------------------------------------
+
+def test_sync_catalog_upserts_by_shelf_preserves_disc_link(db):
+    """sync_catalog must upsert by collection_number (shelf) so that when the new
+    My Movies server uses a different intId for the same shelf, the existing
+    catalog row is updated in place and disc.catalog_id still points to it.
+    """
+    import unittest.mock
+    from mymovies_sync.sync import sync_catalog
+
+    session, _factory, drive_id, cfg, _root = db
+
+    # Create catalog row as it existed before cutover
+    cat = _make_catalog(session, mymovies_id="15", collection_number=7, title="Dogma")
+    cat_id = cat.id
+
+    # Disc is linked to this catalog row
+    disc = make_disc(session, drive_id, fingerprint="fp-sync-88")
+    disc.catalog_id = cat_id
+    session.flush()
+
+    # Mock My Movies returning intId=9 for shelf 7 (new server's ID for Dogma)
+    fake_row = {
+        "intId": 9, "intCollectionNumber": 7, "nvcLocalTitle": "Dogma",
+        "nvcOriginalTitle": None, "intProductionYear": 2001, "nvcIMDB": None,
+        "nvcUPC": None, "datUpdateAt": None, "nvcEdition": None,
+        "nvcVideoStandard": None, "region_codes": None,
+    }
+    mock_cursor = unittest.mock.MagicMock()
+    mock_cursor.description = [(k,) for k in fake_row]
+    mock_cursor.fetchall.return_value = [tuple(fake_row.values())]
+    mock_conn = unittest.mock.MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+    mock_conn.__enter__ = lambda s: s
+    mock_conn.__exit__ = unittest.mock.MagicMock(return_value=False)
+
+    with unittest.mock.patch("mymovies_sync.sync.get_connection", return_value=mock_conn):
+        result = sync_catalog(cfg, session)
+
+    session.expire(cat)
+    session.expire(disc)
+
+    assert result["synced"] == 1, f"expected 1 synced; got {result}"
+    assert result["errors"] == 0, f"expected 0 errors; got {result}"
+    assert result.get("title_changes", 0) == 0, "no title change expected"
+
+    # catalog row was updated with new intId but same shelf
+    assert cat.id == cat_id, "catalog row id must not change"
+    assert cat.mymovies_id == "9", f"mymovies_id must be updated to 9; got {cat.mymovies_id!r}"
+    assert cat.collection_number == 7, f"shelf must remain 7; got {cat.collection_number!r}"
+    assert cat.title == "Dogma", f"title must remain 'Dogma'; got {cat.title!r}"
+
+    # disc still linked to same catalog row
+    assert disc.catalog_id == cat_id, (
+        f"disc.catalog_id must still be {cat_id}; got {disc.catalog_id!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 89: sync_catalog reports title change
+# ---------------------------------------------------------------------------
+
+def test_sync_catalog_title_change_counted(db):
+    """sync_catalog must count and log title changes without blocking the sync."""
+    import unittest.mock
+    from mymovies_sync.sync import sync_catalog
+
+    session, _factory, drive_id, cfg, _root = db
+
+    _make_catalog(session, mymovies_id="9", collection_number=7, title="Dogma")
+
+    # New server: same shelf 7 but title is now 'Dogmatic' (a renumbered shelf)
+    fake_row = {
+        "intId": 9, "intCollectionNumber": 7, "nvcLocalTitle": "Dogmatic",
+        "nvcOriginalTitle": None, "intProductionYear": 2001, "nvcIMDB": None,
+        "nvcUPC": None, "datUpdateAt": None, "nvcEdition": None,
+        "nvcVideoStandard": None, "region_codes": None,
+    }
+    mock_cursor = unittest.mock.MagicMock()
+    mock_cursor.description = [(k,) for k in fake_row]
+    mock_cursor.fetchall.return_value = [tuple(fake_row.values())]
+    mock_conn = unittest.mock.MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+    mock_conn.__enter__ = lambda s: s
+    mock_conn.__exit__ = unittest.mock.MagicMock(return_value=False)
+
+    with unittest.mock.patch("mymovies_sync.sync.get_connection", return_value=mock_conn):
+        result = sync_catalog(cfg, session)
+
+    assert result["synced"] == 1, f"sync must succeed; got {result}"
+    assert result["title_changes"] == 1, (
+        f"title_changes must be 1 when title differs; got {result['title_changes']!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 90: remap compute_remaps identifies scrambled disc
+# ---------------------------------------------------------------------------
+
+def test_remap_compute_remaps_identifies_scrambled_disc(db):
+    """compute_remaps must stage the correct disc.catalog_id update when
+    the disc's current catalog row holds wrong data (post-cutover scramble).
+    """
+    remap = _load_remap_mod()
+    session, _factory, drive_id, cfg, _root = db
+
+    # Simulate post-cutover state:
+    # catalog A: mymovies_id='18', shelf=18, title='DOA: Dead or Alive'
+    #   (old row was updated by Dec 13 sync; new server intId=18 → DOA at shelf 18)
+    cat_a = _make_catalog(session, mymovies_id="18", collection_number=18, title="DOA: Dead or Alive")
+    # catalog B: mymovies_id='10', shelf=10, title='Donnie Darko'
+    #   (new catalog row for new server intId=10 → Donnie Darko at shelf 10)
+    cat_b = _make_catalog(session, mymovies_id="10", collection_number=10, title="Donnie Darko")
+
+    disc = make_disc(session, drive_id, fingerprint="fp-remap-90")
+    disc.catalog_id = cat_a.id  # wrongly linked after cutover
+    session.flush()
+
+    # old_map: old server had intId=18 → shelf 10, 'Donnie Darko'
+    old_map = {18: (10, "Donnie Darko")}
+    # new_map: new server has intId=10 → shelf 10, 'Donnie Darko'
+    new_map = {10: (10, "Donnie Darko"), 18: (18, "DOA: Dead or Alive")}
+
+    staged, already_correct, mismatches, not_found, unlinked, stale_delete, stale_keep = \
+        remap.compute_remaps(session, old_map, new_map)
+
+    assert len(staged) == 1, f"expected 1 staged update; got {staged}"
+    u = staged[0]
+    assert u.disc_id == disc.id
+    assert u.old_catalog_id == cat_a.id
+    assert u.new_catalog_id == cat_b.id
+    assert u.shelf == 10
+    assert u.old_title == "DOA: Dead or Alive"
+    assert u.new_title == "Donnie Darko"
+    assert already_correct == [], f"nothing should be correct yet; got {already_correct}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 91: remap stale row with no disc link is staged for deletion
+# ---------------------------------------------------------------------------
+
+def test_remap_compute_remaps_stale_row_delete(db):
+    """compute_remaps must include in stale_delete any catalogue row whose
+    mymovies_id doesn't appear in the new server and that no disc links to.
+    """
+    remap = _load_remap_mod()
+    session, _factory, drive_id, cfg, _root = db
+
+    # Stale row: mymovies_id='999' not in new server; no disc links to it
+    stale = _make_catalog(session, mymovies_id="999", collection_number=999, title="Ghost Film")
+    session.flush()
+
+    old_map = {}   # disc has no catalog link; irrelevant
+    new_map = {1: (1, "Some Film")}  # intId=999 not present
+
+    staged, already_correct, mismatches, not_found, unlinked, stale_delete, stale_keep = \
+        remap.compute_remaps(session, old_map, new_map)
+
+    stale_ids = [c.id for c in stale_delete]
+    assert stale.id in stale_ids, (
+        f"stale row (id={stale.id}) must appear in stale_delete; got {stale_ids}"
+    )
+    assert all(c.id != stale.id for c, _ in stale_keep), "stale row must not be in stale_keep"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 92: remap stale row kept when a disc still links to it after remap
+# ---------------------------------------------------------------------------
+
+def test_remap_stale_row_kept_when_linked(db):
+    """compute_remaps must NOT include a stale row in stale_delete when at
+    least one disc still points to it after all staged remaps are applied.
+    """
+    remap = _load_remap_mod()
+    session, _factory, drive_id, cfg, _root = db
+
+    # Stale row: mymovies_id='888' not in new server
+    stale = _make_catalog(session, mymovies_id="888", collection_number=888, title="Orphan Film")
+
+    # Disc linked to the stale row; old_map doesn't contain intId=888 so no remap
+    disc = make_disc(session, drive_id, fingerprint="fp-remap-92")
+    disc.catalog_id = stale.id
+    session.flush()
+
+    old_map = {}    # intId=888 not in old server either; disc link unresolvable
+    new_map = {1: (1, "Some Film")}
+
+    staged, already_correct, mismatches, not_found, unlinked, stale_delete, stale_keep = \
+        remap.compute_remaps(session, old_map, new_map)
+
+    keep_ids = [c.id for c, _ in stale_keep]
+    assert stale.id in keep_ids, (
+        f"stale row (id={stale.id}) linked by disc must appear in stale_keep; got {stale_keep}"
+    )
+    delete_ids = [c.id for c in stale_delete]
+    assert stale.id not in delete_ids, "stale row with linked disc must not be in stale_delete"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 93: apply_remaps writes rollback CSV and commits disc updates
+# ---------------------------------------------------------------------------
+
+def test_remap_apply_writes_csv_and_updates_disc(db):
+    """apply_remaps must write a CSV rollback file to logs/ and update
+    disc.catalog_id in the database.
+    """
+    remap = _load_remap_mod()
+    session, _factory, drive_id, cfg, _root = db
+
+    cat_wrong = _make_catalog(session, mymovies_id="18", collection_number=18, title="DOA: Dead or Alive")
+    cat_right  = _make_catalog(session, mymovies_id="10", collection_number=10, title="Donnie Darko")
+
+    disc = make_disc(session, drive_id, fingerprint="fp-remap-93")
+    disc.catalog_id = cat_wrong.id
+    session.flush()
+
+    staged = [remap.StagedUpdate(
+        disc_id=disc.id,
+        old_catalog_id=cat_wrong.id,
+        new_catalog_id=cat_right.id,
+        old_title="DOA: Dead or Alive",
+        new_title="Donnie Darko",
+        shelf=10,
+    )]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        logs_dir = Path(tmpdir) / "logs"
+        remap.apply_remaps(session, staged, stale_delete=[], logs_dir=logs_dir)
+
+        csv_files = list(logs_dir.glob("*_catalog_remap.csv"))
+        assert csv_files, f"rollback CSV must be written to logs/; got {list(logs_dir.iterdir())}"
+
+        import csv as _csv
+        with open(csv_files[0], newline="") as fh:
+            rows = list(_csv.DictReader(fh))
+        assert len(rows) == 1
+        assert rows[0]["disc_id"] == str(disc.id)
+        assert rows[0]["old_catalog_id"] == str(cat_wrong.id)
+        assert rows[0]["new_catalog_id"] == str(cat_right.id)
+
+    session.expire(disc)
+    assert disc.catalog_id == cat_right.id, (
+        f"disc.catalog_id must be updated to {cat_right.id}; got {disc.catalog_id!r}"
     )

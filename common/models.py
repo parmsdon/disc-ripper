@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Column,
+    Index,
     Integer,
     String,
     Boolean,
@@ -27,6 +28,7 @@ from sqlalchemy import (
     Enum,
     Float,
     JSON,
+    text,
 )
 from sqlalchemy.orm import declarative_base, relationship
 
@@ -166,6 +168,17 @@ class Catalog(Base):
     edition           = Column(String,  nullable=True)   # tblTitles.nvcEdition; null = standard
     video_standard    = Column(String,  nullable=True)   # "PAL" / "NTSC"
     region_codes      = Column(String,  nullable=True)   # comma-separated region strings, e.g. "2" or "1,2"
+
+    # Unique per shelf number; partial (WHERE IS NOT NULL) so manually-created
+    # entries without a shelf number don't conflict with each other.
+    __table_args__ = (
+        Index(
+            "ix_catalog_collection_number_uniq",
+            "collection_number",
+            unique=True,
+            postgresql_where=text("collection_number IS NOT NULL"),
+        ),
+    )
 
     discs = relationship("Disc", back_populates="catalog")
 

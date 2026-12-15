@@ -50,23 +50,26 @@ _QUERY = """
 def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
     """
     Pull every row from My Movies' tblTitles and upsert it into our
-    catalog table, keyed on mymovies_id. Each row is committed
-    individually so one bad row (counted in "errors") doesn't roll back
-    the rest of the sync.
+    catalog table, keyed on collection_number (shelf position). This key
+    is stable across My Movies server migrations; mymovies_id (intId) is
+    stored as metadata only.
 
-    media_type is always forced to MediaType.movie - nvcMediaType isn't
-    reliably populated in this My Movies instance, and all titles in it
-    are in fact movies.
+    When an upserted row's incoming title differs from the stored title,
+    the update proceeds but the change is counted in "title_changes" and
+    logged at WARNING level so a renumbered shelf cannot silently
+    overwrite an existing rip's catalogue entry.
+
+    Each row is committed individually so one bad row (counted in
+    "errors") doesn't roll back the rest of the sync.
 
     progress_callback: optional callable(current, total) called after
-    each row is processed - used by the API background thread to push
-    live progress to the sync/status endpoint.
+    each row is processed.
 
     Returns {"synced": int, "inserted": int, "updated": int,
-    "errors": int, "duration_seconds": float}.
+    "errors": int, "title_changes": int, "duration_seconds": float}.
     """
     start = time.monotonic()
-    synced = inserted = updated = errors = 0
+    synced = inserted = updated = errors = title_changes = 0
 
     conn = get_connection(cfg)
     try:
@@ -84,9 +87,17 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
         data = dict(zip(columns, row))
         try:
             mymovies_id = str(data["intId"])
+            shelf_number = data.get("intCollectionNumber")
             title = data.get("nvcLocalTitle") or data.get("nvcOriginalTitle")
             if not title:
                 logger.warning("Skipping My Movies row intId=%s - no usable title", data.get("intId"))
+                errors += 1
+                continue
+            if shelf_number is None:
+                logger.warning(
+                    "Skipping My Movies row intId=%s (%r) - no shelf number (intCollectionNumber)",
+                    data.get("intId"), title,
+                )
                 errors += 1
                 continue
 
@@ -96,16 +107,24 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
             }
 
             existing = session.scalars(
-                select(Catalog).where(Catalog.mymovies_id == mymovies_id)
+                select(Catalog).where(Catalog.collection_number == shelf_number)
             ).first()
 
             if existing is None:
-                existing = Catalog(mymovies_id=mymovies_id)
+                existing = Catalog(collection_number=shelf_number)
                 session.add(existing)
                 inserted += 1
             else:
+                if existing.title and existing.title != title:
+                    logger.warning(
+                        "Title change on shelf %s: %r → %r (mymovies_id %s → %s)",
+                        shelf_number, existing.title, title,
+                        existing.mymovies_id, mymovies_id,
+                    )
+                    title_changes += 1
                 updated += 1
 
+            existing.mymovies_id = mymovies_id
             existing.title = title
             existing.year = data.get("intProductionYear")
             existing.media_type = MediaType.movie
@@ -113,7 +132,7 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
             existing.upc = data.get("nvcUPC")
             existing.raw_metadata = raw_metadata
             existing.synced_at = now
-            existing.collection_number = data.get("intCollectionNumber")
+            existing.collection_number = shelf_number
             existing.edition = data.get("nvcEdition") or None   # coerce "" → None
             existing.video_standard = data.get("nvcVideoStandard") or None
             existing.region_codes = data.get("region_codes") or None
@@ -131,11 +150,17 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
             except Exception:
                 pass
 
+    if title_changes:
+        logger.warning(
+            "%d title change(s) detected during sync — review the log above", title_changes
+        )
+
     return {
         "synced": synced,
         "inserted": inserted,
         "updated": updated,
         "errors": errors,
+        "title_changes": title_changes,
         "duration_seconds": time.monotonic() - start,
     }
 
