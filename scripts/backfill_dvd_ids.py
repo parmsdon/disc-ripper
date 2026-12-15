@@ -71,6 +71,7 @@ def main() -> None:
         "no_iso": 0,
         "id_failed": 0,
         "already_current": 0,
+        "skipped_ifo": 0,
         "updated": 0,
         "flagged_duplicate": 0,
     }
@@ -86,6 +87,14 @@ def main() -> None:
 
         for disc in discs:
             counts["total"] += 1
+
+            # Never overwrite an existing ifo: fingerprint — those were written
+            # by a previous run and are stable content IDs. This script only
+            # converts old label-style (non-ifo) fingerprints and fills in NULLs.
+            if disc.disc_fingerprint and disc.disc_fingerprint.startswith("ifo:"):
+                counts["skipped_ifo"] += 1
+                continue
+
             iso_path = find_iso(datastore_root, disc.raw_path)
             if iso_path is None:
                 print(f"  disc #{disc.id:5d}: SKIP — no ISO in {disc.raw_path}")
@@ -122,6 +131,7 @@ def main() -> None:
     print(f"  No ISO found:              {counts['no_iso']}")
     print(f"  compute_dvd_id failed:     {counts['id_failed']}")
     print(f"  Already up to date:        {counts['already_current']}")
+    print(f"  Skipped (existing ifo:):   {counts['skipped_ifo']}")
     print(f"  Updated:                   {counts['updated']}")
     print(f"  Flagged as duplicate:      {counts['flagged_duplicate']}")
     if args.dry_run:
