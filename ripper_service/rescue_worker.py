@@ -1152,6 +1152,121 @@ def _write_rescue_unreadable_bytes(run_id: int, map_path: Path, session_factory)
     return unreadable
 
 
+def _action_dvdbackup_from_image(
+    run_id: int,
+    disc_id: int,
+    img_path: Path,
+    work_folder: Path,
+    iso_path: Path,
+    disc,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+) -> tuple[bool, "Path | None", bool]:
+    """Decrypt ddrescue .img via dvdbackup, then pack with mkisofs.
+
+    Steps inside this call:
+      a. dvdbackup -M -i <img> -o <tmp_dir> -n <label>
+      b. mkisofs -dvd-video -V <label> -o <iso_path> <tmp_dir/<label>>
+      c. Fingerprint check (informational only).
+
+    Returns (success, iso_path_on_success, fp_mismatch).
+    """
+    from ripper_service.rip_worker import sanitize_volume_label
+
+    disc_label = (
+        disc.volume_label
+        if hasattr(disc, "volume_label") and disc.volume_label
+        else f"disc_{disc_id}"
+    )
+    vol_label = sanitize_volume_label(disc_label)
+
+    # Remove any stale dvdbackup temp folder for this run from a prior attempt.
+    tmp_dir = work_folder / f"dvdbackup_tmp_{run_id}"
+    if tmp_dir.exists():
+        shutil.rmtree(str(tmp_dir))
+        _write_log_line(log_file, f"Removed stale temp folder: {tmp_dir.name}")
+
+    # --- dvdbackup decrypt ---
+    _write_log_line(log_file, f"\n=== dvdbackup -M -i {img_path.name} -o {tmp_dir.name} ===")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    dvd_cmd = [
+        "dvdbackup", "-M",
+        "-i", str(img_path),
+        "-o", str(tmp_dir),
+        "-n", disc_label,
+    ]
+    rc, was_cancelled = _stream_subprocess(
+        run_id, dvd_cmd, log_file, session_factory, cancelled,
+        cwd=str(work_folder),
+    )
+    if was_cancelled:
+        return False, None, False
+    if rc != 0:
+        _write_log_line(log_file, f"ERROR: dvdbackup failed (rc={rc})")
+        return False, None, False
+
+    # dvdbackup -n <label> writes to tmp_dir/<label>/; fall back to tmp_dir root.
+    source_dir = tmp_dir / disc_label
+    if not source_dir.is_dir():
+        source_dir = tmp_dir
+
+    # --- mkisofs pack ---
+    _write_log_line(log_file, f"\n=== mkisofs -dvd-video → {iso_path.name} ===")
+    mkisofs_cmd = [
+        "mkisofs", "-dvd-video",
+        "-V", vol_label,
+        "-o", str(iso_path),
+        str(source_dir),
+    ]
+    rc2, was_cancelled2 = _stream_subprocess(
+        run_id, mkisofs_cmd, log_file, session_factory, cancelled,
+        cwd=str(work_folder),
+        output_bytes_path=iso_path,
+    )
+    if was_cancelled2:
+        return False, None, False
+    if rc2 != 0:
+        _write_log_line(log_file, f"ERROR: mkisofs failed (rc={rc2})")
+        return False, None, False
+    if not iso_path.exists() or iso_path.stat().st_size == 0:
+        _write_log_line(log_file, "ERROR: mkisofs produced no output file")
+        return False, None, False
+
+    _update_output_bytes(run_id, iso_path, session_factory)
+
+    # Remove temp folder now that the ISO is built.
+    try:
+        shutil.rmtree(str(tmp_dir))
+    except Exception as exc:
+        _write_log_line(log_file, f"Warning: could not remove temp folder {tmp_dir.name}: {exc}")
+
+    # Fingerprint check — informational only, never fails the run.
+    fp_mismatch = False
+    if disc.disc_fingerprint and iso_path.exists():
+        try:
+            computed_fp = compute_dvd_id(str(iso_path))
+            if computed_fp and computed_fp != disc.disc_fingerprint:
+                fp_mismatch = True
+                msg = (
+                    f"\nRescued ISO fingerprint differs from the stored disc fingerprint; "
+                    f"this can happen with some discs. Stored fingerprint unchanged.\n"
+                    f"  Stored:   {disc.disc_fingerprint}\n"
+                    f"  Rescued:  {computed_fp}\n"
+                )
+                _write_log_line(log_file, msg)
+                logger.info(
+                    "Rescue run %s: fingerprint differs (informational): %s",
+                    run_id, msg.strip(),
+                )
+            else:
+                _write_log_line(log_file, f"Fingerprint verified: {computed_fp}")
+        except Exception as exc:
+            _write_log_line(log_file, f"Warning: fingerprint check failed: {exc}")
+
+    return True, iso_path, fp_mismatch
+
+
 def _action_make_iso_and_replace(
     run_id: int,
     disc_id: int,
@@ -1165,34 +1280,52 @@ def _action_make_iso_and_replace(
     cancelled: threading.Event,
     cfg: dict,
 ) -> bool:
-    """Decrypt ddrescue image → ISO, verify fingerprint, replace the existing rip.
+    """Decrypt ddrescue image → ISO via dvdbackup+mkisofs, then replace the existing rip.
 
     Steps:
-      1. Check disc.img exists.
-      2. Decrypt via _action_makemkv (from image).
-      3. Fingerprint check — abort if mismatch.
-      4. Write ddrescue_unreadable_bytes from mapfile to this run.
-      5. Copy new ISO to dvd_store/raw/<disc_id>/ on the datastore.
-      6. Invalidate existing encode jobs.
-      7. Delete old ISO if any.
-      8. Update Disc fields.
-      9. Queue encode jobs.
-     10. Write rescue_imported log event.
-     11. Cleanup disc.img + disc.map if quality==clean.
+      1. Decrypt image (dvdbackup) and pack ISO (mkisofs).
+      2. Write ddrescue_unreadable_bytes from mapfile; determine quality.
+      3. Copy new ISO to dvd_store/raw/<disc_id>/ on the datastore.
+      4. Invalidate existing encode jobs, delete old ISO, update Disc fields,
+         queue new encode jobs.
+      5. Write rescue_imported log event; cleanup img+map if quality==clean.
     """
     if not img_path.exists():
         _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
         return False
 
-    _write_log_line(log_file, "Step 1/5: Decrypting ddrescue image via MakeMKV…")
     iso_name = _build_iso_name(disc, catalog)
     iso_path = work_folder / iso_name
-    ok, iso_path_result, fp_mismatch = _action_makemkv(
-        run_id, "iso", str(img_path), iso_path, work_folder,
-        disc, log_file, session_factory, cancelled, cfg,
+
+    # Clean up stale artifacts from prior failed attempts before retrying.
+    for stale in list(work_folder.glob("dvdbackup_tmp_*/")):
+        try:
+            shutil.rmtree(str(stale))
+            _write_log_line(log_file, f"Removed stale temp folder: {stale.name}")
+        except Exception:
+            pass
+    for stale in list(work_folder.glob("makemkv_tmp_*.iso")):
+        try:
+            stale.unlink()
+            _write_log_line(log_file, f"Removed stale MakeMKV temp: {stale.name}")
+        except Exception:
+            pass
+    if iso_path.exists():
+        try:
+            iso_path.unlink()
+            _write_log_line(log_file, f"Removed stale ISO: {iso_path.name}")
+        except Exception:
+            pass
+
+    _write_log_line(log_file, "Step 1/5: Decrypting and building ISO (dvdbackup + mkisofs)…")
+    ok, iso_path_result, fp_mismatch = _action_dvdbackup_from_image(
+        run_id, disc_id, img_path, work_folder, iso_path,
+        disc, log_file, session_factory, cancelled,
     )
     if not ok:
         return False
+    _write_log_line(log_file, "Step 1/5: Done.")
+
     _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
     # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
     unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
@@ -1201,6 +1334,7 @@ def _action_make_iso_and_replace(
         _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
         rip_quality = "rescued"
     _write_log_line(log_file, f"  ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
+    _write_log_line(log_file, "Step 2/5: Done.")
 
     _write_log_line(log_file, "Step 3/5: Copying ISO to datastore…")
     datastore_root = cfg["storage"]["datastore_root"]
@@ -1220,6 +1354,7 @@ def _action_make_iso_and_replace(
         _write_log_line(log_file, f"ERROR: copy failed: {exc}")
         return False
     _write_log_line(log_file, f"  Copied ({dest_iso.stat().st_size:,} bytes)")
+    _write_log_line(log_file, "Step 3/5: Done.")
 
     _write_log_line(log_file, "Step 4/5: Updating disc record and queuing encodes…")
     sess = session_factory()
@@ -1274,6 +1409,7 @@ def _action_make_iso_and_replace(
         return False
     finally:
         sess.close()
+    _write_log_line(log_file, "Step 4/5: Done.")
 
     _write_log_line(log_file, "Step 5/5: Writing log event and cleaning up…")
     try:

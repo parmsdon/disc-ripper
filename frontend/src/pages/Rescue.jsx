@@ -38,8 +38,8 @@ function phaseName(phase, statusChar) {
   return null;
 }
 
-// ddrescue step names for make_iso_and_replace
-const ISO_STEPS = ["Decrypting via MakeMKV", "Fingerprint check", "Copying to datastore", "Encode jobs queued"];
+// Step names for make_iso_and_replace pills (match "Step N/5: Done." log markers)
+const ISO_STEPS = ["Decrypt & build ISO", "Quality check", "Copy to datastore", "Encode jobs queued"];
 
 function runPillClass(run) {
   if (!run) return "";
@@ -328,8 +328,8 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     // Parse completed steps from log
     const logText = run.log || "";
     const stepsDone = ISO_STEPS.map((step, i) => {
-      // Steps write "Step N/5:" markers in the log
-      return logText.includes(`Step ${i + 1}/5:`);
+      // Pills tick only when the step wrote its "Done." marker (never before).
+      return logText.includes(`Step ${i + 1}/5: Done.`);
     });
     const lastDone = stepsDone.lastIndexOf(true);
     // % from output_bytes vs mapfile_total_bytes (img file size)
@@ -464,6 +464,12 @@ export default function Rescue() {
         .catch(() => {});
     }
     if (status?.current_run) {
+      // When a run just finished (non-active), reset the offset so we fetch
+      // the final log state one more time (the last in-flight poll may have
+      // landed before the worker wrote its final lines).
+      if (!STATUS_RUNNING.has(status.current_run.status)) {
+        logOffsetRef.current = 0;
+      }
       pollLog();
       id = setInterval(pollLog, LOG_POLL_MS);
     }

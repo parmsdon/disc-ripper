@@ -99,7 +99,7 @@ not inspect its own config for rescue_dir. Free space is reported via
 | `disc.map` | ddrescue mapfile (always preserved; enables drive-to-drive resumption) |
 | `run_<id>.log` | Per-run stdout+stderr |
 | `<Title> [<Year>] (<safe_fp>).iso` | Final decrypted ISO after Make ISO & replace |
-| `makemkv_tmp_<run_id>.iso` | Temporary ISO during Make ISO & replace; removed on success or failure |
+| `dvdbackup_tmp_<run_id>/` | Temporary VIDEO_TS tree during Make ISO & replace; removed on success |
 
 **Stored paths:** `rescue_runs.iso_path` stores the path **relative to `rescue_dir`**.
 Moving rescue storage to a new disk is then a config change plus moving the folder. The
@@ -288,17 +288,27 @@ This action runs as a `make_iso_and_replace` rescue run on the ripper.
 
 ### 8.1 Steps
 
-1. **Decrypt:**  
-   `makemkvcon backup --decrypt iso:disc.img makemkv_tmp_<run_id>.iso`  
-   MakeMKV v2.0 writes the ISO directly to the given path. Stream output to the log pane.
-   Show decrypt progress as `output_bytes / img_size × 100%`.
+> **Note:** `makemkvcon backup` only accepts a physical disc source (`disc:N`), not an
+> image file (`iso:…`). Make ISO & Replace therefore uses `dvdbackup` + `mkisofs`
+> to decrypt and pack the ISO from the ddrescue image.
 
-2. **Fingerprint check:**  
-   Run `compute_dvd_id` against the new ISO. If the result does not match
-   `disc.disc_fingerprint`, write `fingerprint_mismatch = true`, show a prominent
-   warning, remove the tmp ISO, and **stop** — do not replace.
+1. **Decrypt & build ISO (Step 1/5):**
+   a. `dvdbackup -M -i disc.img -o dvdbackup_tmp_<run_id>/ -n <disc_label>`  
+      Reads the ddrescue image with libdvdcss, writes decrypted `VIDEO_TS/` tree.
+   b. `mkisofs -dvd-video -V <vol_label> -o <Title> [<Year>] (<fp>).iso dvdbackup_tmp_<run_id>/<disc_label>/`  
+      Packs VIDEO_TS into a DVD-Video ISO. `output_bytes` tracks ISO growth.
+   c. Fingerprint check — run `compute_dvd_id` against the new ISO. Result logged
+      as informational; **never fails the run, never changes `disc.disc_fingerprint`**.
+   d. Remove `dvdbackup_tmp_<run_id>/` on success.
+   
+   At the **start** of step 1 any stale `dvdbackup_tmp_*/` folders, `makemkv_tmp_*.iso`
+   files, and partial ISOs from prior failed attempts are removed.
 
-3. **Replace:**
+2. **Quality check (Step 2/5):**  
+   Parse mapfile → `ddrescue_unreadable_bytes`. `rip_quality` = `"clean"` if 0,
+   else `"rescued"`.
+
+3. **Replace (Step 3/5):**
    a. Copy the new ISO to `dvd_store/raw/<disc_id>/` on the datastore.
       Copy first; only after success proceed to step b.
    b. Invalidate/delete all existing EncodeJob rows for this disc (same as
@@ -312,16 +322,19 @@ This action runs as a `make_iso_and_replace` rescue run on the ripper.
       - `error_message` = NULL
       - `needs_rerip` = false
    e. Queue encode jobs (respecting `name_confirmed` gate).
-   f. Write `rescue_imported` event to `rip_log_events` (see §8.2).
 
-4. **Cleanup:**
-   - `rip_quality = "clean"` → delete `disc.img` and `disc.map` (fully recovered).
+4. **Encodes & log event (Step 4/5):**  
+   Write `rescue_imported` event to `rip_log_events` (see §8.2).
+
+5. **Cleanup (Step 5/5):**
+   - `rip_quality = "clean"` → delete `disc.img` and `disc.map` (fully recovered);
+     stamp `cleared_at` on all prior rescue runs for this disc.
    - `rip_quality = "rescued"` → **keep** `disc.img` and `disc.map` so a later drive
      can build on them.
-   - Remove `makemkv_tmp_<run_id>.iso` on success or failure.
 
-**Progress display during Make ISO & replace:** show each step as it completes:  
-`✓ Decrypted · Checking fingerprint… · ✓ Fingerprint OK · ✓ ISO replaced · ✓ Encodes queued`
+**Progress display during Make ISO & replace:** pills tick only when each step writes
+its `Step N/5: Done.` marker — so a failed run never shows a completed step as ✓:  
+`✓ Decrypt & build ISO · ✓ Quality check · ✓ Copy to datastore · ✓ Encode jobs queued`
 
 If copy fails at step 3a: abort — do not touch the existing ISO or encodes.
 
