@@ -158,8 +158,8 @@ function DiscMap({ rescued, bad, untried, total }) {
         marginTop: 6, marginBottom: 2,
       }}
     >
-      {rescued > 0 && <div style={{ flex: effR, background: "#4a9", flexShrink: 0 }} />}
-      {bad > 0     && <div style={{ flex: effB, background: "#c44", flexShrink: 0 }} />}
+      {rescued > 0 && <div style={{ flex: effR, background: "var(--good)", flexShrink: 0 }} />}
+      {bad > 0     && <div style={{ flex: effB, background: "var(--error)", flexShrink: 0 }} />}
       {untried > 0 && <div style={{ flex: effU, background: "var(--border-strong, #888)", flexShrink: 0 }} />}
     </div>
   );
@@ -216,7 +216,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     const staleSecs = rescuedAt ? (now - new Date(rescuedAt).getTime()) / 1000 : null;
     const staleAmber = staleSecs != null && staleSecs > 300;
     const staleRed   = staleSecs != null && staleSecs > 900;
-    const staleColor = staleRed ? "#c33" : staleAmber ? "#d97706" : null;
+    const staleColor = staleRed ? "var(--error)" : staleAmber ? "var(--warn)" : null;
 
     // Live comparison vs existing rip
     let comparisonEl = null;
@@ -228,11 +228,11 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
       } else {
         const diff = existingUnreadable - ddrescue_unreadable_bytes;
         if (diff > 0) {
-          comparisonEl = <span style={{ color: "#4a9", fontWeight: 600 }}>✓ {fmtBytesShort(diff)} better than existing rip</span>;
+          comparisonEl = <span style={{ color: "var(--good)", fontWeight: 600 }}>✓ {fmtBytesShort(diff)} better than existing rip</span>;
         } else if (diff === 0) {
           comparisonEl = <span className="catalogue-dim">Same as existing rip</span>;
         } else {
-          comparisonEl = <span style={{ color: "#c33" }}>Worse than existing rip by {fmtBytesShort(-diff)}</span>;
+          comparisonEl = <span style={{ color: "var(--error)" }}>Worse than existing rip by {fmtBytesShort(-diff)}</span>;
         }
       }
     } else if (hasMap && (isActive || isFailed) && existingUnreadable != null) {
@@ -245,7 +245,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
       } else {
         const diff = existingUnreadable - currentUnreadable;
         if (diff > 0) {
-          comparisonEl = <span style={{ color: "#4a9" }}>Already better: {fmtBytesShort(currentUnreadable)} unread vs {fmtBytesShort(existingUnreadable)} in existing rip</span>;
+          comparisonEl = <span style={{ color: "var(--good)" }}>Already better: {fmtBytesShort(currentUnreadable)} unread vs {fmtBytesShort(existingUnreadable)} in existing rip</span>;
         } else if (diff === 0) {
           comparisonEl = <span className="catalogue-dim">Same as existing rip ({fmtBytesShort(existingUnreadable)})</span>;
         } else {
@@ -259,7 +259,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
         {/* Phase + elapsed + read rate */}
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 6 }}>
           {isFailed
-            ? <span style={{ fontWeight: 600, color: "#c33" }}>Run {status}</span>
+            ? <span style={{ fontWeight: 600, color: "var(--error)" }}>Run {status}</span>
             : phaseName(phase, statusChar) && <span style={{ fontWeight: 600 }}>{phaseName(phase, statusChar)}</span>
           }
           {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
@@ -283,17 +283,17 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
             ? rescued - rescuedStart : null;
           return (
             <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
-              <span style={{ color: "#4a9" }}>
+              <span style={{ color: "var(--good)" }}>
                 Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
               </span>
               {rescuedThisRun != null && rescuedThisRun > 0 && (
-                <span style={{ color: "#4a9", fontWeight: 600 }}>+{fmtBytesShort(rescuedThisRun)} this run</span>
+                <span style={{ color: "var(--good)", fontWeight: 600 }}>+{fmtBytesShort(rescuedThisRun)} this run</span>
               )}
               {untriedLeft > 0 && (
                 <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>
               )}
               {bad > 0 && (
-                <span style={{ color: "#c33" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>
+                <span style={{ color: "var(--error)" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>
               )}
             </div>
           );
@@ -312,7 +312,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
         {/* Comparison + final summary */}
         {comparisonEl && <div style={{ marginTop: 4 }}>{comparisonEl}</div>}
         {isDone && ddrescue_unreadable_bytes != null && (
-          <div style={{ marginTop: 4, fontWeight: 600, color: ddrescue_unreadable_bytes > 0 ? "#c33" : "#4a9" }}>
+          <div style={{ marginTop: 4, fontWeight: 600, color: ddrescue_unreadable_bytes > 0 ? "var(--error)" : "var(--good)" }}>
             {ddrescue_unreadable_bytes > 0
               ? `${fmtBytesShort(ddrescue_unreadable_bytes)} unread so far (try another drive)`
               : "Fully recovered — no bad sectors"}
@@ -588,14 +588,14 @@ export default function Rescue() {
           <div className="catalogue-dim" style={{ fontSize: 13, marginBottom: 4 }}>
             Fingerprint: {disc.disc_fingerprint || "—"} · Quality: {disc.rip_quality || "—"}
             {existing_rip_unreadable_bytes != null && existing_rip_unreadable_bytes > 0 && (
-              <span style={{ color: "#c33" }}> · {fmtBytesShort(existing_rip_unreadable_bytes)} lost ({existing_rip_method || "unknown"})</span>
+              <span style={{ color: "var(--error)" }}> · {fmtBytesShort(existing_rip_unreadable_bytes)} lost ({existing_rip_method || "unknown"})</span>
             )}
             {existing_rip_unreadable_bytes === 0 && (
-              <span style={{ color: "#4a9" }}> · fully readable</span>
+              <span style={{ color: "var(--good)" }}> · fully readable</span>
             )}
           </div>
           {disc.error_message && (
-            <div style={{ fontSize: 13, color: "var(--error-text, #c33)" }}>Error: {disc.error_message}</div>
+            <div style={{ fontSize: 13, color: "var(--error)" }}>Error: {disc.error_message}</div>
           )}
           {rescue_dir && disc.disc_fingerprint && (
             <div className="catalogue-dim" style={{ fontSize: 12, marginTop: 4, fontFamily: "monospace" }}>
@@ -663,12 +663,11 @@ export default function Rescue() {
       {run && (
         <div style={{ marginLeft: 16, marginRight: 16 }}>
           {/* Run status row */}
-          <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-            <span>
-              <strong>{ACTION_LABELS[run.action] || run.action}</strong>
-              {" — "}
-              <span className={`status-pill ${runPillClass(run)}`}>{run.status}</span>
+          <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span className="identify-section-label" style={{ marginBottom: 0 }}>
+              {ACTION_LABELS[run.action] || run.action}
             </span>
+            <span className={`status-pill ${runPillClass(run)}`}>{run.status}</span>
             {runActive && (
               <button onClick={handleCancel} disabled={actionPending} className="ripping-pause">Cancel</button>
             )}
