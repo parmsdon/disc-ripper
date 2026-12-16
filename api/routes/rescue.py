@@ -182,7 +182,10 @@ def rescue_status():
         if run is None:
             run = session.scalars(
                 select(RescueRun)
-                .where(RescueRun.disc_id == disc.id)
+                .where(
+                    RescueRun.disc_id == disc.id,
+                    RescueRun.cleared_at.is_(None),
+                )
                 .order_by(RescueRun.created_at.desc())
                 .limit(1)
             ).first()
@@ -250,6 +253,7 @@ def rescue_status():
                 RescueRun.action == "ddrescue",
                 RescueRun.status.in_(["done", "failed", "cancelled", "running", "pending"]),
                 RescueRun.drive_label.isnot(None),
+                RescueRun.cleared_at.is_(None),
             )
             .order_by(RescueRun.created_at.asc())
         ).all()
@@ -291,6 +295,7 @@ def rescue_status():
                 RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
                 RescueRun.status == "done",
                 RescueRun.ddrescue_unreadable_bytes.isnot(None),
+                RescueRun.cleared_at.is_(None),
             )
         ).all()
         if completed_rescue_runs:

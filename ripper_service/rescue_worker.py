@@ -876,6 +876,8 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                         run_id, work_folder, log_path, log_file, session_factory
                     )
                     final_status = "done" if ok else "failed"
+                    if ok and disc:
+                        _stamp_cleared_at(disc.id, session_factory, exclude_run_id=run_id)
 
                 elif action == "ddrescue":
                     img_path = work_folder / f"{disc.id}.img"
@@ -1055,6 +1057,35 @@ def _action_makemkv(
 
     _write_log_line(log_file, f"\nISO ready: {iso_path}")
     return True, iso_path, fp_mismatch
+
+
+def _stamp_cleared_at(
+    disc_id: int,
+    session_factory,
+    exclude_run_id: int | None = None,
+) -> None:
+    """Set cleared_at = now on all uncleared runs for disc_id.
+
+    exclude_run_id: the run currently executing (clear_files or make_iso)
+    so it doesn't mark itself as cleared.
+    """
+    from sqlalchemy import select as _select
+    sess = session_factory()
+    try:
+        q = _select(RescueRun).where(
+            RescueRun.disc_id == disc_id,
+            RescueRun.cleared_at.is_(None),
+        )
+        if exclude_run_id is not None:
+            q = q.where(RescueRun.id != exclude_run_id)
+        now = naive_utcnow()
+        for rr in sess.scalars(q).all():
+            rr.cleared_at = now
+        sess.commit()
+    except Exception:
+        logger.warning("Failed to stamp cleared_at for disc %s", disc_id, exc_info=True)
+    finally:
+        sess.close()
 
 
 def _action_clear_files(
@@ -1282,6 +1313,7 @@ def _action_make_iso_and_replace(
                 if f.exists():
                     f.unlink(missing_ok=True)
                     _write_log_line(log_file, f"Removed (fully recovered): {f.name}")
+            _stamp_cleared_at(disc_id, session_factory, exclude_run_id=run_id)
         else:
             _write_log_line(log_file, "Keeping disc.img + disc.map (rescued quality — further recovery possible)")
     except Exception as exc:

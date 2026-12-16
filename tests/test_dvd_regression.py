@@ -95,6 +95,9 @@ Scenarios:
  91.  remap_compute_remaps_stale_row_delete       – stale catalogue row with no disc link staged for deletion
  92.  remap_stale_row_kept_when_linked            – stale row still linked after remap is not deleted
  93.  remap_apply_writes_csv_and_updates_disc     – apply_remaps writes rollback CSV and commits disc updates
+104.  rescue_pills_reset_after_clear             – drive_history empty after clear; cleared_at stamped
+105.  rescue_new_run_after_clear_fresh           – only the new run appears in drive_history after clear
+106.  rescue_keep_best_uses_cleared_runs         – _should_replace_rescued works when runs have cleared_at
 """
 import importlib.util
 import os
@@ -4945,3 +4948,197 @@ def test_audit_rescue_stale_files(flask_client):
     assert clean_entry["disc_quality"] == "clean"
     assert clean_entry["total_bytes"] == 4_200_000_000
     assert "rf_id" in clean_entry
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 104–106: cleared_at on rescue_runs
+# ---------------------------------------------------------------------------
+# 104. rescue_pills_reset_after_clear       – drive_history empty after clear; cleared_at stamped
+# 105. rescue_new_run_after_clear_fresh     – only the new run appears in drive_history after clear
+# 106. rescue_keep_best_uses_cleared_runs   – _should_replace_rescued works when runs have cleared_at
+
+def test_rescue_pills_reset_after_clear(flask_client):
+    """drive_history must be empty after clear_files stamps cleared_at.
+
+    Scenario 104: completed ddrescue runs have cleared_at set by _stamp_cleared_at;
+    /api/rescue/status must return an empty drive_history for that disc.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+    from datetime import timedelta
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    dev_drive = Drive(device_path="/dev/sr_cl104", label="Drive 104", active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-cl104", quality="dirty")
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test104"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    t0 = naive_utcnow()
+    # Two completed ddrescue runs (from two drives) — both get cleared.
+    run_a = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 104", env="dev",
+        created_at=t0, completed_at=t0 + timedelta(minutes=10),
+        ddrescue_unreadable_bytes=4096,
+    )
+    run_b = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 104b", env="dev",
+        created_at=t0 + timedelta(minutes=20),
+        completed_at=t0 + timedelta(minutes=30),
+        ddrescue_unreadable_bytes=2048,
+    )
+    session.add_all([run_a, run_b])
+    session.flush()
+
+    # Stamp cleared_at on both — simulates what _stamp_cleared_at does.
+    stamp = naive_utcnow()
+    run_a.cleared_at = stamp
+    run_b.cleared_at = stamp
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    assert data.get("drive_history") == [], (
+        f"drive_history must be empty after clear; got: {data.get('drive_history')}"
+    )
+    assert data.get("rescue_unreadable_bytes") is None, (
+        "rescue_unreadable_bytes must be None after clear (all ddrescue runs cleared)"
+    )
+
+
+def test_rescue_new_run_after_clear_starts_fresh(flask_client):
+    """drive_history shows only the new run after a clear.
+
+    Scenario 105: old ddrescue runs have cleared_at set; a new ddrescue run
+    (cleared_at NULL) must be the only entry in drive_history.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+    from datetime import timedelta
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    dev_drive = Drive(device_path="/dev/sr_cl105", label="Drive 105", active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-cl105", quality="dirty")
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test105"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    t0 = naive_utcnow()
+    # Old run — cleared.
+    old_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 105-old", env="dev",
+        created_at=t0, completed_at=t0 + timedelta(minutes=10),
+        ddrescue_unreadable_bytes=8192,
+        cleared_at=naive_utcnow(),
+    )
+    # New run after clear — not cleared.
+    new_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 105", env="dev",
+        created_at=t0 + timedelta(hours=1),
+        completed_at=t0 + timedelta(hours=1, minutes=15),
+        ddrescue_unreadable_bytes=1024,
+    )
+    session.add_all([old_run, new_run])
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    history = data.get("drive_history", [])
+    labels = [h["drive_label"] for h in history]
+
+    assert "Drive 105-old" not in labels, (
+        f"Cleared run must not appear in drive_history; got labels={labels}"
+    )
+    assert "Drive 105" in labels, (
+        f"New uncleared run must appear in drive_history; got labels={labels}"
+    )
+    assert len(history) == 1, f"Exactly 1 pill expected; got {len(history)}: {labels}"
+
+    assert data.get("rescue_unreadable_bytes") == 1024, (
+        f"rescue_unreadable_bytes must reflect only the uncleared run; "
+        f"got {data.get('rescue_unreadable_bytes')!r}"
+    )
+
+
+def test_rescue_keep_best_uses_cleared_runs(db, _encode_profile_id):
+    """_should_replace_rescued must still work when rescue runs have cleared_at set.
+
+    Scenario 106: a rescued disc's ddrescue and make_iso runs have cleared_at
+    stamped (files removed).  A new dirty rip with fewer bytes must still be
+    ranked as 'replace' because _should_replace_rescued reads cleared runs too.
+    """
+    from datetime import timedelta
+    session, factory, drive_id, cfg, root = db
+
+    disc, iso_dir = _make_rescued_disc(session, drive_id, root, 4 * 1024 * 1024, "fp-kb106")
+    # Stamp cleared_at on all runs for this disc.
+    stamp = naive_utcnow()
+    for rr in session.scalars(
+        select(RescueRun).where(RescueRun.disc_id == disc.id)
+    ).all():
+        rr.cleared_at = stamp
+    session.flush()
+
+    # New dirty rip with 1 block = 2048 bytes < 4 MiB rescue.
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    job.log = "padding 1 blocks\n"
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir, cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "dirty", (
+        f"Dirty rip with fewer bytes must replace rescued even when runs are cleared; "
+        f"got {disc_after.rip_quality!r}"
+    )

@@ -477,6 +477,12 @@ class RescueRun(Base):
     # disc row is deleted before the worker executes the run.
     target_folder = Column(String, nullable=True)
 
+    # Set when rescue files are cleared (clear_files action or automatic cleanup
+    # after a clean Make ISO & Replace).  NULL = active run; non-NULL = cleared.
+    # Drive pills and comparison queries filter cleared_at IS NULL; keep-best
+    # intentionally reads all runs including cleared ones.
+    cleared_at = Column(DateTime, nullable=True)
+
     disc = relationship("Disc", foreign_keys=[disc_id])
 
 
