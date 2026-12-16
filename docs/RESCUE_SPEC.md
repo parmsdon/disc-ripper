@@ -135,7 +135,7 @@ ddrescue -b 2048 -n --mapfile-interval=10 <device> disc.img disc.map
 
 **Pass 2** (scrape; flags depend on whether this drive has previously run on this disc):
 
-*New drive* (no prior ddrescue / retry-bad-sectors run on this drive for this disc):
+*New drive* (no prior ddrescue run on this drive for this disc):
 ```
 ddrescue -b 2048 -d -r0 -M --mapfile-interval=10 <device> disc.img disc.map
 ```
@@ -537,7 +537,7 @@ The pass number (`mapfile_phase`) comes from the third field of that same line.
 | `?` | Copying | Initial fast copy (pass 1, `-n`) reading non-tried sectors |
 | `*` | Trimming | Refining bad-sector boundaries (trimming phase) |
 | `/` | Scraping | Direct-I/O scrape of non-scraped sectors (pass 2, `-d`) |
-| `-` | Retrying | Bad-sector retry passes (`-r3`) |
+| `-` | Retrying | Bad-sector retry phases within a pass |
 | `+` | Finished | All sectors in this pass are resolved |
 
 Unknown characters are stored and displayed as "Pass N" (no suffix) rather than dropping the phase entirely.

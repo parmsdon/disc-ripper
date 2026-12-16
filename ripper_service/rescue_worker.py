@@ -793,7 +793,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                     sa_select(RescueRun)
                     .where(
                         RescueRun.disc_id == disc.id,
-                        RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
+                        RescueRun.action == "ddrescue",
                         RescueRun.id != run_id,
                         RescueRun.cleared_at.is_(None),
                     )
@@ -910,15 +910,6 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                         except ValueError:
                             iso_path_result = img_path
 
-                elif action == "retry_bad_sectors":
-                    img_path = work_folder / f"{disc.id}.img"
-                    map_path = work_folder / f"{disc.id}.map"
-                    ok = _action_retry_bad_sectors(
-                        run_id, device_path, img_path, map_path,
-                        log_file, session_factory, cancelled,
-                    )
-                    final_status = "done" if ok else "failed"
-
                 elif action == "make_iso_and_replace":
                     img_path = work_folder / f"{disc.id}.img"
                     map_path = work_folder / f"{disc.id}.map"
@@ -942,7 +933,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             final_status = "cancelled"
 
         # Update rescue_files row based on outcome.
-        if action in ("ddrescue", "retry_bad_sectors", "make_iso_and_replace"):
+        if action in ("ddrescue", "make_iso_and_replace"):
             if work_folder.exists():
                 _upsert_rescue_file(disc.id, cfg.get("environment", "dev"), work_folder.name, rescue_dir, session_factory)
         elif action == "clear_files" and final_status == "done":
@@ -1625,7 +1616,6 @@ def _action_ddrescue(
       -M (--retrim) is added so the new drive re-attempts every sector that the
       previous drive marked as bad.  Without -M, ddrescue skips '-' sectors and
       a new drive finishes in seconds having read nothing new.
-    Use the separate "retry_bad_sectors" action for explicit retries (-r3).
 
     CSS unlock: makemkvcon -r info disc:N authenticates the drive so ddrescue
     can read CSS-scrambled sectors without "Invalid field in CDB" errors.
@@ -1719,49 +1709,6 @@ def _action_ddrescue(
 
     _write_log_line(log_file, f"ddrescue completed successfully (pass 1 rc={rc1}, pass 2 rc={rc2})")
     _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
-    return True
-
-
-def _action_retry_bad_sectors(
-    run_id: int,
-    device_path: str,
-    img_path: Path,
-    map_path: Path,
-    log_file,
-    session_factory,
-    cancelled: threading.Event,
-) -> bool:
-    """Single-pass ddrescue retry on bad sectors using the existing mapfile.
-
-    Runs: ddrescue -b 2048 -d -r3 --mapfile-interval=10 <device> <img> <map>
-    Requires the mapfile from a prior ddrescue run to already exist.
-    ddrescue_unreadable_bytes is updated on completion, failure, and cancellation.
-    """
-    if not map_path.exists():
-        _write_log_line(log_file, "ERROR: no mapfile found — run ddrescue first to create one")
-        return False
-    if not img_path.exists():
-        _write_log_line(log_file, "ERROR: no image file found — run ddrescue first to create one")
-        return False
-
-    _write_log_line(log_file, f"\n=== ddrescue retry bad sectors (-d -r3) {device_path} -> {img_path} ===")
-    cmd = [
-        "ddrescue", "-b", "2048", "-d", "-r3", "--mapfile-interval=10",
-        str(device_path), str(img_path), str(map_path),
-    ]
-    rc, was_cancelled = _stream_subprocess(
-        run_id, cmd, log_file, session_factory, cancelled,
-        output_bytes_path=img_path, map_path=map_path,
-    )
-    _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
-    if was_cancelled:
-        return False
-    _run_ddrescuelog_summary(map_path, log_file)
-    if rc != 0:
-        _write_log_line(log_file, f"\nERROR: retry failed (rc={rc})")
-        return False
-
-    _write_log_line(log_file, "ddrescue retry completed successfully")
     return True
 
 

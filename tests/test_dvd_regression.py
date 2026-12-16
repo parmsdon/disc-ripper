@@ -74,8 +74,7 @@ Scenarios:
  66.  keep_best_rescued_vs_dirty_fewer_bytes       – rescued disc re-ripped dirty with fewer bytes → disc replaced, rip_quality=dirty
  67.  keep_best_rescued_vs_dirty_more_bytes        – rescued disc re-ripped dirty with more/equal bytes → rescued result kept
  68.  keep_best_uses_installed_iso_ddrescue_run    – two ddrescue runs; older was used in make_iso; newer was not → comparison uses older figure
- 69.  rescue_ddrescue_pass2_r0                     – pass 2 uses -r0 (no retries), not -r3
- 70.  rescue_retry_bad_sectors_action              – retry_bad_sectors uses -d -r3 on existing mapfile/image
+ 69.  rescue_ddrescue_pass2_r0                     – pass 2 uses -r0 (no retries)
  71.  rescue_unreadable_bytes_on_cancel            – ddrescue_unreadable_bytes written from mapfile on cancellation
  72.  rescue_unreadable_bytes_on_fail              – ddrescue_unreadable_bytes written from mapfile on pass failure
  73.  rescue_mapfile_status_char_parsed            – _parse_mapfile returns status_char from status line
@@ -83,7 +82,6 @@ Scenarios:
  75.  rescue_log_raw_no_cr_processing             – _refresh_db_log stores raw bytes, no _process_cr applied
  76.  rescue_terminal_emulation                   – applyTerminalChunk handles \\r + ESC[nA ddrescue log updates
  77.  backfill_reads_log_file_then_db_tail        – backfill reads log file when accessible, falls back to DB tail
- 78.  rescue_start_accepts_retry_bad_sectors      – POST /api/rescue/start with retry_bad_sectors → 201
  83.  rescue_settings_img_in_second_drive         – _update_rescue_settings finds img when disc is in Drive 2
  84.  rescue_ddrescue_new_drive_uses_retrim       – new drive: pass 2 includes -M when mapfile exists
  85.  rescue_ddrescue_same_drive_no_retrim        – same drive: pass 2 has no -M
@@ -99,6 +97,7 @@ Scenarios:
 105.  rescue_new_run_after_clear_fresh           – only the new run appears in drive_history after clear
 106.  rescue_keep_best_uses_cleared_runs         – _should_replace_rescued works when runs have cleared_at
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
+109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
 """
 import importlib.util
 import os
@@ -3166,7 +3165,7 @@ def test_keep_best_uses_installed_iso_ddrescue_run(db, _encode_profile_id):
 
 def test_rescue_ddrescue_pass2_r0(db):
     """Pass 2 of _action_ddrescue must use -r0 (no sector retries).
-    Explicit retries belong to the separate 'retry_bad_sectors' action.
+    Sector retries are handled by running ddrescue from a fresh drive with -M.
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_ddrescue
@@ -3219,70 +3218,6 @@ def test_rescue_ddrescue_pass2_r0(db):
     pass2_cmd = captured_commands[1]
     assert "-r0" in pass2_cmd, f"Pass 2 must have -r0; got {pass2_cmd}"
     assert "-r3" not in pass2_cmd, f"Pass 2 must NOT have -r3; got {pass2_cmd}"
-
-
-# ---------------------------------------------------------------------------
-# Scenario 70: retry_bad_sectors action uses -d -r3
-# ---------------------------------------------------------------------------
-
-def test_rescue_retry_bad_sectors_action(db):
-    """_action_retry_bad_sectors must call ddrescue -b 2048 -d -r3 and require
-    an existing mapfile and image.
-    """
-    import unittest.mock
-    from ripper_service.rescue_worker import _action_retry_bad_sectors
-
-    session, factory, drive_id, cfg, root = db
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        work_folder = Path(tmpdir)
-        img_path = work_folder / "disc.img"
-        map_path = work_folder / "disc.map"
-        log_path = work_folder / "run_70.log"
-
-        # Create placeholder files so the existence checks pass.
-        img_path.write_bytes(b"fake img")
-        map_path.write_text(
-            "# GNU ddrescue mapfile\n"
-            "0x0  -  1\n"
-            "0x0  0x100000  -\n"
-        )
-
-        disc = make_disc(session, drive_id, fingerprint="fp-retry70")
-        run = RescueRun(
-            disc_id=disc.id, action="retry_bad_sectors", status="running",
-            env="test", created_at=naive_utcnow(),
-        )
-        session.add(run)
-        session.flush()
-
-        captured_commands = []
-
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
-            captured_commands.append(list(cmd))
-            return 0, False
-
-        with open(log_path, "wb") as log_file:
-            with unittest.mock.patch(
-                "ripper_service.rescue_worker._stream_subprocess",
-                side_effect=fake_stream,
-            ), unittest.mock.patch(
-                "ripper_service.rescue_worker._run_ddrescuelog_summary"
-            ):
-                ok = _action_retry_bad_sectors(
-                    run.id, "/dev/sr0", img_path, map_path, log_file, factory,
-                    threading.Event(),
-                )
-
-    assert ok is True, f"Expected ok=True; got {ok!r}"
-    assert len(captured_commands) == 1, f"Expected exactly 1 subprocess call; got {len(captured_commands)}"
-    cmd = captured_commands[0]
-    assert "-b" in cmd and "2048" in cmd, f"Command must have -b 2048; got {cmd}"
-    assert "-d" in cmd, f"Command must have -d (direct I/O); got {cmd}"
-    assert "-r3" in cmd, f"Command must have -r3 (3 retries); got {cmd}"
-    assert "-r0" not in cmd, f"Command must NOT have -r0; got {cmd}"
-    assert str(img_path) in cmd, f"Command must reference img_path; got {cmd}"
-    assert str(map_path) in cmd, f"Command must reference map_path; got {cmd}"
 
 
 # ---------------------------------------------------------------------------
@@ -3668,59 +3603,6 @@ def test_backfill_reads_log_file_then_db_tail(db):
         text2, source2 = mod._read_log_file(rescue_dir, run, session)
         assert text2 == "DB tail content", f"Expected DB tail; got: {text2!r}"
         assert source2 == "db-tail", f"Expected 'db-tail'; got: {source2!r}"
-
-
-# ---------------------------------------------------------------------------
-# Scenario 78: POST /api/rescue/start accepts retry_bad_sectors action
-# ---------------------------------------------------------------------------
-
-def test_rescue_start_accepts_retry_bad_sectors(flask_client):
-    """POST /api/rescue/start with action=retry_bad_sectors must succeed (201)
-    when eligibility conditions are met.
-    """
-    from api.app import create_app as _mk_app
-    from common.models import Drive, RescueRun
-
-    _client, session, factory, drive_id, cfg_orig, root = flask_client
-
-    app = _mk_app("dev")
-    app.config["TESTING"] = True
-    app.config["DB_SESSION"] = factory
-    dev_cfg = dict(cfg_orig)
-    dev_cfg["environment"] = "dev"
-    app.config["DISCRIPPER_CFG"] = dev_cfg
-
-    # Create a dev drive with a disc so the endpoint's drive check passes.
-    dev_drive = Drive(device_path="/dev/sr_retry78", label="Retry Drive 78",
-                      active=True, env="dev")
-    session.add(dev_drive)
-    session.flush()
-    disc = make_disc(session, dev_drive.id, fingerprint="fp-retry78")
-
-    # Cancel any stale active runs to satisfy the "no active run" guard.
-    for r in session.scalars(
-        select(RescueRun).where(RescueRun.status.in_(["pending", "running"]))
-    ).all():
-        r.status = "cancelled"
-    session.flush()
-
-    with app.test_client() as c:
-        resp = c.post(
-            "/api/rescue/start",
-            json={"action": "retry_bad_sectors"},
-            content_type="application/json",
-        )
-    assert resp.status_code == 201, (
-        f"Expected 201; got {resp.status_code}: {resp.get_json()}"
-    )
-    data = resp.get_json()
-    assert data.get("status") == "pending", f"Expected pending; got {data}"
-
-    created_run = session.get(RescueRun, data["run_id"])
-    assert created_run is not None
-    assert created_run.action == "retry_bad_sectors", (
-        f"Expected action='retry_bad_sectors'; got {created_run.action!r}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -5232,7 +5114,7 @@ def test_rescue_new_drive_check_ignores_cleared(db):
             prior_runs = sess.scalars(
                 _sel(RescueRun).where(
                     RescueRun.disc_id == disc.id,
-                    RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
+                    RescueRun.action == "ddrescue",
                     RescueRun.id != new_run.id,
                     RescueRun.cleared_at.is_(None),
                 )
@@ -5362,4 +5244,106 @@ def test_rescue_make_iso_data_safety(db, _encode_profile_id):
     all_isos = list(dest_dir.glob("*.iso"))
     assert len(all_isos) == 1 and all_isos[0] == expected_iso, (
         f"Only TEST_MOVIE.iso should be present; found: {[f.name for f in all_isos]}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 109: rescue Make ISO disabled when image matches installed rescue ISO
+# ---------------------------------------------------------------------------
+
+def test_rescue_make_iso_disabled_when_matches_installed(flask_client):
+    """For a rescued disc, /api/rescue/status must return
+    installed_rescue_unreadable_bytes equal to the ddrescue run that produced
+    the installed ISO.  When rescue_unreadable_bytes == installed, the UI must
+    treat Make ISO as disabled (not an improvement).
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, JobStatus, RipJob, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test109", label="Drive 109", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-109-rescued", quality="rescued")
+    disc.status = DiscStatus.ripped
+
+    # Original pipeline rip: 1.7 MB lost (what _should_ be ignored for rescued discs).
+    rip_job = RipJob(
+        disc_id=disc.id, drive_id=drv.id,
+        status=JobStatus.done, outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=1_782_784,
+        created_at=naive_utcnow(),
+    )
+    session.add(rip_job)
+    session.flush()
+
+    t0 = naive_utcnow()
+
+    # ddrescue run that fed the installed ISO: 921,600 bytes unreadable.
+    ddr_run = RescueRun(
+        disc_id=disc.id, drive_label="Drive 109",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=921_600,
+        created_at=t0,
+    )
+    session.add(ddr_run)
+    session.flush()
+
+    # make_iso_and_replace run that consumed that ddrescue run.
+    mi_run = RescueRun(
+        disc_id=disc.id,
+        action="make_iso_and_replace", status="done", env="dev",
+        created_at=naive_utcnow(),
+    )
+    session.add(mi_run)
+    session.flush()
+
+    # Another ddrescue run with the same unreadable bytes (same image, different drive).
+    ddr_run2 = RescueRun(
+        disc_id=disc.id, drive_label="Drive 109b",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=921_600,
+        created_at=naive_utcnow(),
+    )
+    session.add(ddr_run2)
+
+    # Satisfy rescue eligibility prerequisites.
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test109"),
+                     ("ripper_rescue_free_gb", "50"),
+                     ("ripper_rescue_img", f"/tmp/rescue_test109/{disc.id}-fp-109-rescued/{disc.id}.img"),
+                     ("ripper_rescue_img_bytes", "4000000000")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert data.get("installed_rescue_unreadable_bytes") == 921_600, (
+        f"installed_rescue_unreadable_bytes must be 921600 (the ddrescue run before make_iso); "
+        f"got {data.get('installed_rescue_unreadable_bytes')!r}"
+    )
+    # rescue_unreadable_bytes should be the best completed ddrescue run (also 921600).
+    assert data.get("rescue_unreadable_bytes") == 921_600, (
+        f"rescue_unreadable_bytes must be 921600; got {data.get('rescue_unreadable_bytes')!r}"
+    )
+    # The UI comparison: rescue == installed → not strictly better → Make ISO disabled.
+    assert not (data["rescue_unreadable_bytes"] < data["installed_rescue_unreadable_bytes"]), (
+        "Make ISO must be disabled when rescue equals installed_rescue_unreadable_bytes"
     )

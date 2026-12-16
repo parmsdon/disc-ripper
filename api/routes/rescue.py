@@ -219,6 +219,7 @@ def rescue_status():
     disc_data = None
     existing_rip_unreadable_bytes = None
     existing_rip_method = None
+    installed_rescue_unreadable_bytes = None
     if disc:
         # Latest completed rip job for quality comparison.
         last_rip = _last_completed_rip_job(session, disc.id)
@@ -232,6 +233,37 @@ def rescue_status():
                 existing_rip_method = disc.rip_method  # fall back to disc-level method
         else:
             existing_rip_method = None
+
+        # For rescued discs, find the ddrescue run that produced the installed ISO
+        # (same logic as _should_replace_rescued in job_starter). Used by the UI
+        # to compare the current rescue image against what's already installed, not
+        # the original pipeline rip.
+        if disc.rip_quality == "rescued":
+            make_iso_run = session.scalars(
+                select(RescueRun)
+                .where(
+                    RescueRun.disc_id == disc.id,
+                    RescueRun.action == "make_iso_and_replace",
+                    RescueRun.status == "done",
+                )
+                .order_by(RescueRun.created_at.desc())
+                .limit(1)
+            ).first()
+            if make_iso_run:
+                _ddr = session.scalars(
+                    select(RescueRun)
+                    .where(
+                        RescueRun.disc_id == disc.id,
+                        RescueRun.action == "ddrescue",
+                        RescueRun.ddrescue_unreadable_bytes.isnot(None),
+                        RescueRun.created_at < make_iso_run.created_at,
+                    )
+                    .order_by(RescueRun.created_at.desc())
+                    .limit(1)
+                ).first()
+                if _ddr:
+                    installed_rescue_unreadable_bytes = _ddr.ddrescue_unreadable_bytes
+
         disc_data = {
             "id": disc.id,
             "temp_name": disc.temp_name,
@@ -292,7 +324,7 @@ def rescue_status():
             select(RescueRun)
             .where(
                 RescueRun.disc_id == disc.id,
-                RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
+                RescueRun.action == "ddrescue",
                 RescueRun.status == "done",
                 RescueRun.ddrescue_unreadable_bytes.isnot(None),
                 RescueRun.cleared_at.is_(None),
@@ -339,6 +371,7 @@ def rescue_status():
         "current_drive_label": rescue_drive.label if rescue_drive else None,
         "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
+        "installed_rescue_unreadable_bytes": installed_rescue_unreadable_bytes,
         "rescue_unreadable_bytes": rescue_unreadable_bytes,
         "disc_iso_missing": disc_iso_missing,
         "orphans": orphans,
@@ -394,7 +427,7 @@ def rescue_start():
 
     body = request.get_json(silent=True) or {}
     action = body.get("action")
-    valid_actions = ("ddrescue", "retry_bad_sectors", "make_iso_and_replace", "clear_files")
+    valid_actions = ("ddrescue", "make_iso_and_replace", "clear_files")
     if action not in valid_actions:
         return jsonify({"error": f"action must be one of {valid_actions}"}), 400
 

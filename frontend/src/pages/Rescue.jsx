@@ -8,7 +8,6 @@ const LOG_POLL_MS = 1500;
 
 const ACTION_LABELS = {
   ddrescue: "Run ddrescue",
-  retry_bad_sectors: "Retry Bad Sectors",
   make_iso_and_replace: "Make ISO & Replace",
   clear_files: "Clear Rescue Files",
 };
@@ -537,6 +536,7 @@ export default function Rescue() {
     enabled, disc, current_run, img_exists, rescue_img_bytes, rescue_dir,
     rescue_dir_free_gb: free_gb,
     existing_rip_unreadable_bytes, existing_rip_method,
+    installed_rescue_unreadable_bytes,
     drive_history, untried_drives, current_drive_label,
     rescue_unreadable_bytes, disc_iso_missing,
   } = status;
@@ -544,17 +544,19 @@ export default function Rescue() {
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
 
-  // Make ISO & Replace: enabled when image exists AND (rescue beats existing
-  // rip, OR the disc's ISO is missing from the datastore so needs rebuilding).
+  // Make ISO & Replace: enabled when image exists AND (rescue beats installed
+  // ISO, OR the disc's ISO is missing from the datastore so needs rebuilding).
+  // For rescued discs compare against installed_rescue_unreadable_bytes (the
+  // ddrescue figure for the installed ISO), not the original pipeline rip.
   const noUsableRip = disc && (disc.status === "error" || disc.status === "cancelled");
+  const referenceUnreadable = (disc?.rip_quality === "rescued" && installed_rescue_unreadable_bytes != null)
+    ? installed_rescue_unreadable_bytes
+    : existing_rip_unreadable_bytes;
   const makeIsoQualityOk = noUsableRip
     || rescue_unreadable_bytes == null
-    || existing_rip_unreadable_bytes == null
-    || rescue_unreadable_bytes < existing_rip_unreadable_bytes;
+    || referenceUnreadable == null
+    || rescue_unreadable_bytes < referenceUnreadable;
   const makeIsoEnabled = img_exists && (makeIsoQualityOk || disc_iso_missing);
-
-  // Retry Bad Sectors: enabled when image exists and mapfile still has bad/untried bytes.
-  const hasBadOrUntried = (run?.mapfile_bad_bytes ?? 0) > 0 || (run?.mapfile_untried_bytes ?? 0) > 0;
 
   // Tooltip for buttons disabled because the rescue image is absent.
   // When a completed ddrescue run exists the image should be there but isn't
@@ -613,21 +615,15 @@ export default function Rescue() {
             {ACTION_LABELS.ddrescue}
           </button>
           <button
-            onClick={() => handleStart("retry_bad_sectors")}
-            disabled={anyBusy || !img_exists || !hasBadOrUntried}
-            title={!img_exists ? imgMissingReason : !hasBadOrUntried ? "No bad or untried sectors remain" : undefined}
-            className="ripping-toggle"
-          >
-            {ACTION_LABELS.retry_bad_sectors}
-          </button>
-          <button
             onClick={() => handleStart("make_iso_and_replace")}
             disabled={anyBusy || !makeIsoEnabled}
             title={
               !img_exists
                 ? imgMissingReason
                 : (!makeIsoQualityOk && !disc_iso_missing)
-                  ? `Rescue (${fmtBytesShort(rescue_unreadable_bytes)} bad) is not better than existing rip (${fmtBytesShort(existing_rip_unreadable_bytes)} lost) — cannot replace`
+                  ? (rescue_unreadable_bytes === referenceUnreadable
+                      ? `Installed ISO already matches this image (${fmtBytesShort(referenceUnreadable)} unread)`
+                      : `Rescue (${fmtBytesShort(rescue_unreadable_bytes)} bad) is not better than installed ISO (${fmtBytesShort(referenceUnreadable)} lost) — cannot replace`)
                   : undefined
             }
             className="ripping-toggle"

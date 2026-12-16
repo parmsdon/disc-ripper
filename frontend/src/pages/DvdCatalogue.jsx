@@ -301,7 +301,7 @@ export default function DvdCatalogue() {
                   className={`catalogue-filter-btn${quality === key ? " active" : ""}${key === "rescued" ? " rescued" : ""}`}
                   onClick={() => { setQuality(key); setLoading(true); }}
                 >
-                  {key === "rescued" ? `✦ ${label}` : label}
+                  {label}
                 </button>
               ))}
             </div>
