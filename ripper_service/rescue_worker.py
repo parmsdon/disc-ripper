@@ -879,6 +879,8 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
             _write_log_line(log_file, f"=== Rescue run {run_id}: action={action} ===")
             if action == "clear_files":
                 _write_log_line(log_file, f"disc_id={disc.id} work_folder={work_folder}")
+            elif action == "make_iso_and_replace":
+                _write_log_line(log_file, f"disc_id={disc.id} img={work_folder / f'{disc.id}.img'}")
             else:
                 _write_log_line(log_file, f"disc_id={disc.id} device={device_path}")
                 _write_log_line(log_file, f"iso_path={iso_path}")
@@ -1338,6 +1340,7 @@ def _action_make_iso_and_replace(
     if not ok:
         return False
     _write_log_line(log_file, "Step 1/5: Done.")
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
     # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
@@ -1348,6 +1351,7 @@ def _action_make_iso_and_replace(
         rip_quality = "rescued"
     _write_log_line(log_file, f"  ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
     _write_log_line(log_file, "Step 2/5: Done.")
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 3/5: Copying ISO to datastore…")
     datastore_root = cfg["storage"]["datastore_root"]
@@ -1366,19 +1370,34 @@ def _action_make_iso_and_replace(
     # Snapshot existing ISOs BEFORE copying so we know what to remove afterwards.
     old_isos = list(dest_dir.glob("*.iso"))
 
-    _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}")
+    src_size = iso_path_result.stat().st_size
+    _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}  ({src_size:,} bytes)")
+    _COPY_CHUNK = 32 * 1024 * 1024  # 32 MB
+    copied = 0
+    last_refresh = time.time()
     try:
-        shutil.copy2(str(iso_path_result), str(dest_tmp))
+        with open(str(iso_path_result), "rb") as _src, open(str(dest_tmp), "wb") as _dst:
+            while True:
+                chunk = _src.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                _dst.write(chunk)
+                copied += len(chunk)
+                now = time.time()
+                if src_size > 0 and now - last_refresh >= 2.0:
+                    pct = int(copied * 100 / src_size)
+                    _write_log_line(log_file, f"  Copying: {pct}%  ({copied:,} / {src_size:,})")
+                    _refresh_db_log(run_id, Path(log_file.name), session_factory)
+                    last_refresh = now
     except OSError as exc:
+        dest_tmp.unlink(missing_ok=True)
         _write_log_line(log_file, f"ERROR: copy failed: {exc}")
         return False
 
-    # Verify byte-for-byte size before committing.
-    src_size = iso_path_result.stat().st_size
-    dst_size = dest_tmp.stat().st_size
-    if src_size != dst_size:
+    # Verify byte count before committing.
+    if copied != src_size:
         dest_tmp.unlink(missing_ok=True)
-        _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={dst_size:,})")
+        _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={copied:,})")
         return False
 
     # Atomic rename into place (overwrites dest_iso if it already has that name).
@@ -1388,7 +1407,7 @@ def _action_make_iso_and_replace(
         dest_tmp.unlink(missing_ok=True)
         _write_log_line(log_file, f"ERROR: rename failed: {exc}")
         return False
-    _write_log_line(log_file, f"  Copied and renamed ({dest_iso.stat().st_size:,} bytes)")
+    _write_log_line(log_file, f"  Copy complete: {dest_iso.stat().st_size:,} bytes")
 
     # Remove old ISOs that existed before this copy (never touches dest_iso).
     for old in old_isos:
@@ -1400,6 +1419,7 @@ def _action_make_iso_and_replace(
                 _write_log_line(log_file, f"  Warning: could not delete old ISO {old.name}: {exc}")
 
     _write_log_line(log_file, "Step 3/5: Done.")
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 4/5: Updating disc record and queuing encodes…")
     sess = session_factory()
@@ -1442,6 +1462,7 @@ def _action_make_iso_and_replace(
     finally:
         sess.close()
     _write_log_line(log_file, "Step 4/5: Done.")
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 5/5: Writing log event and cleaning up…")
     try:

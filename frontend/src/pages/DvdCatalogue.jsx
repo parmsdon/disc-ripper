@@ -83,7 +83,7 @@ function QualityBadge({ row }) {
   if (quality === "rescued") {
     return (
       <span className="quality-badge rescued">
-        ✦ Rescued{lostSuffix}
+        ✦ Rescued · ddrescue{lostSuffix}
       </span>
     );
   }

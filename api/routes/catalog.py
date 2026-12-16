@@ -14,7 +14,7 @@ from sqlalchemy import case, func, select, update
 
 from common.catalog_dups import load_dup_roles
 from common.config import get_db_url
-from common.models import Catalog, Disc, DiscStatus, DiscType, JobStatus, RescueFile, RipJob, SyncState, naive_utcnow
+from common.models import Catalog, Disc, DiscStatus, DiscType, JobStatus, RescueFile, RescueRun, RipJob, SyncState, naive_utcnow
 from mymovies_sync.sync import run_sync
 
 logger = logging.getLogger(__name__)
@@ -267,6 +267,35 @@ def dvd_catalogue():
         .where(_rj_sub.c.rn == 1)
     ).all())
 
+    # For rescued discs: find the ddrescue run that fed the installed ISO.
+    # Same logic as _should_replace_rescued in job_starter.py:
+    # most-recent done make_iso_and_replace run, then the most-recent ddrescue
+    # run created before that make_iso run.
+    _rescue_unreadable: dict = {}
+    _make_iso_rows = session.execute(
+        select(RescueRun.disc_id, func.max(RescueRun.created_at).label("mi_at"))
+        .where(
+            RescueRun.action == "make_iso_and_replace",
+            RescueRun.status == "done",
+            RescueRun.disc_id.isnot(None),
+        )
+        .group_by(RescueRun.disc_id)
+    ).all()
+    for _mi_row in _make_iso_rows:
+        _rescue_run = session.scalars(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == _mi_row.disc_id,
+                RescueRun.action == "ddrescue",
+                RescueRun.ddrescue_unreadable_bytes.isnot(None),
+                RescueRun.created_at < _mi_row.mi_at,
+            )
+            .order_by(RescueRun.created_at.desc())
+            .limit(1)
+        ).first()
+        if _rescue_run is not None:
+            _rescue_unreadable[_mi_row.disc_id] = _rescue_run.ddrescue_unreadable_bytes
+
     def _disc_fields(disc):
         rf = _rescue_files.get(disc.id)
         return {
@@ -280,7 +309,11 @@ def dvd_catalogue():
             "disc_rip_method": disc.rip_method,
             "disc_rip_reason": disc.rip_reason,
             "disc_imported": bool(disc.imported),
-            "disc_unreadable_bytes": _disc_unreadable.get(disc.id),
+            "disc_unreadable_bytes": (
+                _rescue_unreadable.get(disc.id)
+                if disc.rip_quality == "rescued"
+                else _disc_unreadable.get(disc.id)
+            ),
             "disc_rescue_file": {
                 "id": rf.id,
                 "folder": rf.folder,
