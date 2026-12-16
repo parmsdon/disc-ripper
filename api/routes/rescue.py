@@ -174,7 +174,7 @@ def rescue_status():
             select(RescueRun)
             .where(
                 RescueRun.disc_id == disc.id,
-                RescueRun.status.in_(["pending", "running", "interrupted"]),
+                RescueRun.status.in_(["pending", "running"]),
             )
             .order_by(RescueRun.created_at.desc())
             .limit(1)
@@ -311,6 +311,19 @@ def rescue_status():
         )
     ]
 
+    # True when the disc has a raw_path in the DB but no ISO file on disk
+    # (e.g. the ISO was deleted manually). Make ISO & Replace must be enabled
+    # in this case so the disc can be rebuilt from the kept ddrescue image,
+    # even if the rescue quality figure isn't an improvement.
+    disc_iso_missing = False
+    if disc and disc.raw_path:
+        from pathlib import Path as _Path
+        cfg_app = current_app.config.get("DISCRIPPER_CFG") or {}
+        datastore_root = cfg_app.get("storage", {}).get("datastore_root", "")
+        if datastore_root:
+            raw_dir = _Path(datastore_root) / disc.raw_path
+            disc_iso_missing = not any(raw_dir.glob("*.iso")) if raw_dir.is_dir() else True
+
     return jsonify({
         "enabled": enabled,
         "reason": eligibility_reason,
@@ -327,6 +340,7 @@ def rescue_status():
         "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
         "rescue_unreadable_bytes": rescue_unreadable_bytes,
+        "disc_iso_missing": disc_iso_missing,
         "orphans": orphans,
     })
 

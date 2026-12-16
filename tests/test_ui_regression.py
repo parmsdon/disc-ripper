@@ -334,11 +334,11 @@ def test_dvd_catalogue_pending_quality_badge(ui_page):
 
 
 def test_dvd_catalogue_rerip_quality_badge(ui_page):
-    """Re-ripping disc (queued + existing dirty quality) appends ' · re-ripping' to badge."""
+    """Re-rip disc (queued + existing dirty quality) appends ' · re-rip queued' to badge."""
     _goto(ui_page, "/dvd-catalogue")
-    rerip_badges = ui_page.locator(".quality-badge").filter(has_text="re-ripping")
+    rerip_badges = ui_page.locator(".quality-badge").filter(has_text="re-rip queued")
     assert rerip_badges.count() >= 1, \
-        "DVD catalogue must show at least one quality badge with 're-ripping' suffix"
+        "DVD catalogue must show at least one quality badge with 're-rip queued' suffix"
 
 
 def test_dvd_catalogue_queued_disc_never_shows_clean(ui_page):

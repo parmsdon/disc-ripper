@@ -262,7 +262,7 @@ def process_rescue_runs(session, cfg: dict, session_factory) -> None:
     env = cfg.get("environment", "dev")
 
     if not _startup_done:
-        _do_startup_cleanup(session)
+        _do_startup_cleanup(session, session_factory, rescue_dir=rescue_dir)
         _startup_done = True
         if rescue_dir:
             reconcile_rescue_files(rescue_dir, env, session_factory)
@@ -332,7 +332,7 @@ def process_rescue_runs(session, cfg: dict, session_factory) -> None:
     logger.info("Rescue run %s started (action=%s)", pending.id, pending.action)
 
 
-def _do_startup_cleanup(session) -> None:
+def _do_startup_cleanup(session, session_factory, rescue_dir=None) -> None:
     stuck = session.scalars(
         sa_select(RescueRun).where(RescueRun.status == "running")
     ).all()
@@ -341,6 +341,19 @@ def _do_startup_cleanup(session) -> None:
         logger.warning("Rescue run %s marked interrupted (was running at startup)", run.id)
     if stuck:
         session.commit()
+        # Refresh DB log for each interrupted run so their final lines are visible.
+        if rescue_dir:
+            for run in stuck:
+                try:
+                    disc = session.get(Disc, run.disc_id) if run.disc_id else None
+                    if not disc:
+                        continue
+                    safe_fp = (disc.disc_fingerprint or "unknown").replace(":", "-")
+                    log_path = Path(rescue_dir) / f"{disc.id}-{safe_fp}" / f"run_{run.id}.log"
+                    if log_path.exists():
+                        _refresh_db_log(run.id, log_path, session_factory)
+                except Exception:
+                    logger.warning("Could not refresh log for interrupted run %s", run.id, exc_info=True)
 
 
 def _update_active_proc(run_id: int, proc) -> None:
@@ -1345,15 +1358,47 @@ def _action_make_iso_and_replace(
         _write_log_line(log_file, f"ERROR: cannot create dest dir {dest_dir}: {exc}")
         return False
 
-    disc_label = disc.volume_label if hasattr(disc, "volume_label") and disc.volume_label else f"disc_{disc_id}"
-    dest_iso = dest_dir / f"{disc_label}.iso"
-    _write_log_line(log_file, f"  {iso_path_result} → {dest_iso}")
+    from common.disc_paths import sanitize_iso_name as _sanitize_iso_name
+    final_stem = _sanitize_iso_name(disc.temp_name) if disc.temp_name else f"disc_{disc_id}"
+    dest_iso = dest_dir / f"{final_stem}.iso"
+    dest_tmp = dest_dir / f".{final_stem}.iso.tmp"
+
+    # Snapshot existing ISOs BEFORE copying so we know what to remove afterwards.
+    old_isos = list(dest_dir.glob("*.iso"))
+
+    _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}")
     try:
-        shutil.copy2(str(iso_path_result), str(dest_iso))
+        shutil.copy2(str(iso_path_result), str(dest_tmp))
     except OSError as exc:
         _write_log_line(log_file, f"ERROR: copy failed: {exc}")
         return False
-    _write_log_line(log_file, f"  Copied ({dest_iso.stat().st_size:,} bytes)")
+
+    # Verify byte-for-byte size before committing.
+    src_size = iso_path_result.stat().st_size
+    dst_size = dest_tmp.stat().st_size
+    if src_size != dst_size:
+        dest_tmp.unlink(missing_ok=True)
+        _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={dst_size:,})")
+        return False
+
+    # Atomic rename into place (overwrites dest_iso if it already has that name).
+    try:
+        dest_tmp.rename(dest_iso)
+    except OSError as exc:
+        dest_tmp.unlink(missing_ok=True)
+        _write_log_line(log_file, f"ERROR: rename failed: {exc}")
+        return False
+    _write_log_line(log_file, f"  Copied and renamed ({dest_iso.stat().st_size:,} bytes)")
+
+    # Remove old ISOs that existed before this copy (never touches dest_iso).
+    for old in old_isos:
+        if old != dest_iso:
+            try:
+                old.unlink()
+                _write_log_line(log_file, f"  Deleted old ISO: {old.name}")
+            except OSError as exc:
+                _write_log_line(log_file, f"  Warning: could not delete old ISO {old.name}: {exc}")
+
     _write_log_line(log_file, "Step 3/5: Done.")
 
     _write_log_line(log_file, "Step 4/5: Updating disc record and queuing encodes…")
@@ -1363,9 +1408,6 @@ def _action_make_iso_and_replace(
         if disc_row is None:
             _write_log_line(log_file, f"ERROR: disc {disc_id} vanished")
             return False
-
-        # Remember old raw_path for cleanup.
-        old_raw_path = disc_row.raw_path
 
         relative_path = str(dest_dir.relative_to(Path(datastore_root)))
         disc_row.raw_path = relative_path
@@ -1381,16 +1423,6 @@ def _action_make_iso_and_replace(
         n_inv, n_running = invalidate_encode_jobs_for_rerip(sess, disc_id, datastore_root)
         if n_inv:
             logger.info("Rescue make_iso: invalidated %d encode job(s) for disc %s", n_inv, disc_id)
-
-        # Delete old ISO.
-        if old_raw_path:
-            old_iso_dir = Path(datastore_root) / old_raw_path
-            if old_iso_dir.exists() and old_iso_dir.is_dir():
-                for f in old_iso_dir.iterdir():
-                    try:
-                        f.unlink()
-                    except OSError:
-                        pass
 
         # Queue new encode jobs.
         try:

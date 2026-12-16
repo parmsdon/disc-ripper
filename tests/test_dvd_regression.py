@@ -1331,7 +1331,7 @@ def test_rescue_interrupted_on_startup(db):
     session.add_all([running_run, pending_run])
     session.commit()
 
-    _do_startup_cleanup(session)
+    _do_startup_cleanup(session, factory)
 
     session.expire_all()
     assert session.get(RescueRun, running_run.id).status == "interrupted", (
@@ -2624,6 +2624,13 @@ def test_rescue_make_iso_replaces_disc(db):
     assert disc_after.status == DiscStatus.ripped
     assert disc_after.error_message is None
     assert disc_after.needs_rerip is False
+
+    # New ISO must exist in datastore named after disc.temp_name.
+    dest_dir = iso_dir_for(disc.id, root)
+    expected_iso = dest_dir / "TEST_MOVIE.iso"
+    assert expected_iso.exists(), f"New ISO must exist at {expected_iso}"
+    all_isos = list(dest_dir.glob("*.iso"))
+    assert all_isos == [expected_iso], f"Only the new ISO should be present; found: {[f.name for f in all_isos]}"
 
 
 # ---------------------------------------------------------------------------
@@ -5266,4 +5273,93 @@ def test_rescue_new_drive_check_ignores_cleared(db):
     pass2_cmd = captured_commands[1]
     assert "-M" in pass2_cmd, (
         f"Pass 2 must include -M for Drive 107a after its old run was cleared; got {pass2_cmd}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 108: make_iso_and_replace — data safety (old ISO deleted, new survives)
+# ---------------------------------------------------------------------------
+
+def test_rescue_make_iso_data_safety(db, _encode_profile_id):
+    """make_iso_and_replace must not delete the ISO it just wrote.
+
+    Regression for the case where both the old and the new ISO live in the
+    same dvd_store/raw/<disc_id>/ folder.  An earlier bug deleted every file
+    in that folder after copying the new ISO there, removing it immediately.
+
+    This test places an old ISO (old_name.iso) in the dest folder before
+    running make_iso_and_replace, then asserts:
+      - the new ISO named after disc.temp_name exists afterwards
+      - the old ISO is gone
+      - no other ISOs are present
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_108.log"
+
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-108-safety")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        # Pre-seed the dest folder with an old ISO (the volume-label-named one).
+        dest_dir = iso_dir_for(disc.id, root)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        old_iso = dest_dir / "OLD_VOLUME_LABEL.iso"
+        old_iso.write_bytes(b"old iso content" * 200)
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"new iso content" * 500)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.compute_dvd_id",
+                return_value="fp-108-safety",
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.write_log_event",
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
+                return_value=1024,
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+    assert ok is True, "make_iso_and_replace must succeed"
+
+    # New ISO named after disc.temp_name must exist.
+    expected_iso = dest_dir / "TEST_MOVIE.iso"
+    assert expected_iso.exists(), (
+        f"New ISO must exist at {expected_iso}; "
+        f"found: {[f.name for f in dest_dir.glob('*.iso')]}"
+    )
+    # Old ISO must be gone.
+    assert not old_iso.exists(), "Old ISO must have been deleted"
+    # No other ISOs should be present.
+    all_isos = list(dest_dir.glob("*.iso"))
+    assert len(all_isos) == 1 and all_isos[0] == expected_iso, (
+        f"Only TEST_MOVIE.iso should be present; found: {[f.name for f in all_isos]}"
     )

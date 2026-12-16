@@ -463,17 +463,23 @@ export default function Rescue() {
         })
         .catch(() => {});
     }
+    let delayedId = null;
     if (status?.current_run) {
       // When a run just finished (non-active), reset the offset so we fetch
       // the final log state one more time (the last in-flight poll may have
-      // landed before the worker wrote its final lines).
+      // landed before the worker wrote its final lines). Schedule a second
+      // delayed fetch as belt-and-suspenders in case of DB write lag.
       if (!STATUS_RUNNING.has(status.current_run.status)) {
         logOffsetRef.current = 0;
+        delayedId = setTimeout(() => {
+          logOffsetRef.current = 0;
+          pollLog();
+        }, LOG_POLL_MS);
       }
       pollLog();
       id = setInterval(pollLog, LOG_POLL_MS);
     }
-    return () => { if (id) clearInterval(id); };
+    return () => { if (id) clearInterval(id); if (delayedId) clearTimeout(delayedId); };
   }, [status?.current_run?.id, status?.current_run?.status]);
 
   useEffect(() => {
@@ -532,19 +538,20 @@ export default function Rescue() {
     rescue_dir_free_gb: free_gb,
     existing_rip_unreadable_bytes, existing_rip_method,
     drive_history, untried_drives, current_drive_label,
-    rescue_unreadable_bytes,
+    rescue_unreadable_bytes, disc_iso_missing,
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
 
-  // Make ISO & Replace: enabled when image exists AND rescue beats existing rip
-  // (or no existing rip / unknown quality).
+  // Make ISO & Replace: enabled when image exists AND (rescue beats existing
+  // rip, OR the disc's ISO is missing from the datastore so needs rebuilding).
   const noUsableRip = disc && (disc.status === "error" || disc.status === "cancelled");
   const makeIsoQualityOk = noUsableRip
     || rescue_unreadable_bytes == null
     || existing_rip_unreadable_bytes == null
     || rescue_unreadable_bytes < existing_rip_unreadable_bytes;
+  const makeIsoEnabled = img_exists && (makeIsoQualityOk || disc_iso_missing);
 
   // Retry Bad Sectors: enabled when image exists and mapfile still has bad/untried bytes.
   const hasBadOrUntried = (run?.mapfile_bad_bytes ?? 0) > 0 || (run?.mapfile_untried_bytes ?? 0) > 0;
@@ -615,11 +622,11 @@ export default function Rescue() {
           </button>
           <button
             onClick={() => handleStart("make_iso_and_replace")}
-            disabled={anyBusy || !img_exists || !makeIsoQualityOk}
+            disabled={anyBusy || !makeIsoEnabled}
             title={
               !img_exists
                 ? imgMissingReason
-                : !makeIsoQualityOk
+                : (!makeIsoQualityOk && !disc_iso_missing)
                   ? `Rescue (${fmtBytesShort(rescue_unreadable_bytes)} bad) is not better than existing rip (${fmtBytesShort(existing_rip_unreadable_bytes)} lost) — cannot replace`
                   : undefined
             }

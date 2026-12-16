@@ -20,11 +20,14 @@ function QualityBadge({ row }) {
           disc_unreadable_bytes: unreadableBytesRaw } = row;
 
   const unreadableBytes = unreadableBytesRaw != null && unreadableBytesRaw > 0 ? unreadableBytesRaw : null;
-  const lostSuffix = unreadableBytes
-    ? ` · ${unreadableBytes >= 1e6
-        ? `${(unreadableBytes / 1e6).toFixed(0)} MB`
-        : `${(unreadableBytes / 1e3).toFixed(0)} KB`} lost`
-    : "";
+  function fmtBytesShort(b) {
+    if (b == null) return "0 B";
+    if (b >= 1e9) return `${(b / 1e9).toFixed(1)} GB`;
+    if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
+    if (b >= 1e3) return `${(b / 1e3).toFixed(1)} KB`;
+    return `${b} B`;
+  }
+  const lostSuffix = unreadableBytes ? ` · ${fmtBytesShort(unreadableBytes)} lost` : "";
 
   if (imported) {
     return <span className="quality-badge legacy">◇ Legacy</span>;
@@ -32,10 +35,11 @@ function QualityBadge({ row }) {
 
   // In-progress: check status first so method/quality can't produce a stale Clean badge
   if (status === "queued" || status === "ripping" || status === "building") {
+    const reRipLabel = (status === "ripping" || status === "building") ? "re-ripping" : "re-rip queued";
     if (!quality) {
       return <span className="quality-badge pending">◌ Pending</span>;
     }
-    // Has an existing rip result — show it with re-ripping suffix
+    // Has an existing rip result — show it with re-rip suffix
     if (method === "makemkv") {
       const isClean = quality !== "dirty";
       const tooltipReason =
@@ -45,12 +49,12 @@ function QualityBadge({ row }) {
         "ripped with MakeMKV";
       return (
         <span className={`quality-badge ${isClean ? "clean" : "dirty"}`} title={tooltipReason}>
-          {isClean ? "✓ Clean · MakeMKV · re-ripping" : "⚠ Dirty · MakeMKV · re-ripping"}
+          {isClean ? `✓ Clean · MakeMKV · ${reRipLabel}` : `⚠ Dirty · MakeMKV · ${reRipLabel}`}
         </span>
       );
     }
-    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · re-ripping{lostSuffix}</span>;
-    if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · re-ripping</span>;
+    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · {reRipLabel}{lostSuffix}</span>;
+    if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · {reRipLabel}</span>;
     return <span className="quality-badge pending">◌ Pending</span>;
   }
 
