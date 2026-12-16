@@ -98,6 +98,7 @@ Scenarios:
 104.  rescue_pills_reset_after_clear             – drive_history empty after clear; cleared_at stamped
 105.  rescue_new_run_after_clear_fresh           – only the new run appears in drive_history after clear
 106.  rescue_keep_best_uses_cleared_runs         – _should_replace_rescued works when runs have cleared_at
+107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 """
 import importlib.util
 import os
@@ -5141,4 +5142,128 @@ def test_rescue_keep_best_uses_cleared_runs(db, _encode_profile_id):
     assert disc_after.rip_quality == "dirty", (
         f"Dirty rip with fewer bytes must replace rescued even when runs are cleared; "
         f"got {disc_after.rip_quality!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 107: new-drive check ignores cleared runs
+# ---------------------------------------------------------------------------
+
+def test_rescue_new_drive_check_ignores_cleared(db):
+    """is_new_drive must be True after a cleared Drive 1 run, so -M is added.
+
+    Scenario 107: Drive 1 completes a ddrescue run, rescue files are cleared
+    (cleared_at stamped on that run).  Drive 2 then runs successfully.
+    When Drive 1 is queued again the new-drive check must ignore the cleared
+    Drive 1 run and treat Drive 1 as new, producing -M in pass 2.
+    """
+    import threading
+    import tempfile
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_ddrescue, _stamp_cleared_at
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-107-new-drive-clear")
+
+    # Drive 1 did a ddrescue run — now cleared.
+    old_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 107a", env="test",
+        created_at=naive_utcnow(),
+        ddrescue_unreadable_bytes=4096,
+    )
+    session.add(old_run)
+    session.flush()
+
+    # Stamp cleared_at on Drive 1's run (simulating a clear_files action).
+    old_run.cleared_at = naive_utcnow()
+    session.flush()
+
+    # Drive 2 ran successfully (not cleared).
+    from datetime import timedelta
+    run_drive2 = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 107b", env="test",
+        created_at=naive_utcnow() + timedelta(hours=1),
+        ddrescue_unreadable_bytes=1024,
+    )
+    session.add(run_drive2)
+    session.flush()
+
+    # New Drive 1 run (the one being executed now).
+    new_run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        drive_label="Drive 107a", env="test",
+        created_at=naive_utcnow() + timedelta(hours=2),
+    )
+    session.add(new_run)
+    session.flush()
+    session.commit()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        # Existing mapfile from Drive 2's run.
+        map_path.write_text("# ddrescue map\n0x00000000     0x100000000  -\n")
+        log_path = work_folder / "run_107.log"
+
+        captured_commands = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+            captured_commands.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"z" * 256)
+            return 0, False
+
+        # Determine is_new_drive the same way the main runner does:
+        # prior uncleared ddrescue/retry runs excluding the current run.
+        from sqlalchemy import select as _sel
+        sess = factory()
+        try:
+            prior_runs = sess.scalars(
+                _sel(RescueRun).where(
+                    RescueRun.disc_id == disc.id,
+                    RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
+                    RescueRun.id != new_run.id,
+                    RescueRun.cleared_at.is_(None),
+                )
+            ).all()
+            prior_labels = {r.drive_label for r in prior_runs if r.drive_label}
+            is_new_drive = "Drive 107a" not in prior_labels
+        finally:
+            sess.close()
+
+        assert is_new_drive, (
+            f"Drive 107a must be treated as new because its prior run was cleared; "
+            f"prior_labels={prior_labels}"
+        )
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_css_unlock_summary",
+                return_value=True,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._run_ddrescuelog_summary"
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.find_disc_index",
+                return_value=0,
+            ):
+                ok = _action_ddrescue(
+                    new_run.id, "/dev/sr0", img_path, map_path, work_folder,
+                    log_file, factory, threading.Event(),
+                    is_new_drive=is_new_drive,
+                )
+
+    assert ok is True, "action must succeed"
+    assert len(captured_commands) == 2, (
+        f"Expected 2 passes; got {len(captured_commands)}"
+    )
+    pass2_cmd = captured_commands[1]
+    assert "-M" in pass2_cmd, (
+        f"Pass 2 must include -M for Drive 107a after its old run was cleared; got {pass2_cmd}"
     )

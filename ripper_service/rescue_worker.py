@@ -782,6 +782,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                         RescueRun.disc_id == disc.id,
                         RescueRun.action.in_(["ddrescue", "retry_bad_sectors"]),
                         RescueRun.id != run_id,
+                        RescueRun.cleared_at.is_(None),
                     )
                 ).all()
                 prior_drive_labels = {r.drive_label for r in prior_runs if r.drive_label}
@@ -1504,6 +1505,8 @@ def _action_ddrescue(
     use_retrim = is_new_drive and map_path.exists()
     if use_retrim:
         _write_log_line(log_file, "New drive for this disc: re-trying all failed areas (-M --retrim)")
+    else:
+        _write_log_line(log_file, "Drive already used for this disc: no retrim")
     pass2_label = "retrim + scrape -d -r0" if use_retrim else "scrape -d -r0"
     _write_log_line(log_file, f"\n=== ddrescue pass 2 ({pass2_label}) {device_path} -> {img_path} ===")
     cmd2 = [
