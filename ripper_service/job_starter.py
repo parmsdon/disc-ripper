@@ -317,7 +317,7 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
     # Determine if any rescue run is active so we can skip the rescue drive.
     _rescue_drive_id: int | None = None
     _has_active_rescue = False
-    if cfg.get("environment") == "dev" and cfg.get("drives"):
+    if cfg.get("drives"):
         rescue_device = cfg["drives"][0].get("device")
         if rescue_device:
             rescue_drive_row = session.scalar(

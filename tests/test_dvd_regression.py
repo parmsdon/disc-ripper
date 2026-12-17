@@ -93,6 +93,7 @@ Scenarios:
  91.  remap_compute_remaps_stale_row_delete       – stale catalogue row with no disc link staged for deletion
  92.  remap_stale_row_kept_when_linked            – stale row still linked after remap is not deleted
  93.  remap_apply_writes_csv_and_updates_disc     – apply_remaps writes rollback CSV and commits disc updates
+103.  rescue_process_runs_called_on_prod        – main.run() has no env==dev gate; process_rescue_runs works on prod
 104.  rescue_pills_reset_after_clear             – drive_history empty after clear; cleared_at stamped
 105.  rescue_new_run_after_clear_fresh           – only the new run appears in drive_history after clear
 106.  rescue_keep_best_uses_cleared_runs         – _should_replace_rescued works when runs have cleared_at
@@ -1297,6 +1298,42 @@ def test_rescue_tab_enabled_in_prod(flask_client):
     )
     data = resp.get_json()
     assert "enabled" in data, f"Response must have 'enabled' key; got {data}"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 103: process_rescue_runs is called on prod (no env==dev gate)
+# ---------------------------------------------------------------------------
+
+def test_rescue_process_runs_called_on_prod(db):
+    """main.run() must not gate process_rescue_runs on environment == 'dev'.
+    Before the fix the Rescue tab was greyed out on prod because the ripper
+    never called process_rescue_runs (and therefore never wrote the
+    ripper_rescue_dir setting that the API checks).
+
+    1. Verifies the dev-only guard is gone from the source of main.run().
+    2. Verifies process_rescue_runs handles environment='prod' without error.
+    """
+    import inspect
+    import unittest.mock
+    from ripper_service import main as _main
+    from ripper_service.rescue_worker import process_rescue_runs
+
+    # (1) Source check: main.run must not contain the former dev guard.
+    run_src = inspect.getsource(_main.run)
+    assert 'cfg.get("environment") == "dev"' not in run_src, (
+        'main.run() must not gate process_rescue_runs on environment == "dev"; '
+        "rescue must run on every environment"
+    )
+
+    # (2) process_rescue_runs must accept a prod cfg and complete without error
+    # when no rescue_dir is configured (graceful no-op on the rescue-dir path).
+    session, factory, drive_id, cfg, root = db
+    prod_cfg = {k: v for k, v in cfg.items()}
+    prod_cfg["environment"] = "prod"
+    prod_cfg["storage"] = {}  # no rescue_dir → function skips dir-dependent work
+
+    with factory() as sess:
+        process_rescue_runs(sess, prod_cfg, factory)  # must not raise
 
 
 # ---------------------------------------------------------------------------

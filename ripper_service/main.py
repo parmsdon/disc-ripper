@@ -778,9 +778,8 @@ def run(cfg: dict) -> None:
             with Session() as session:
                 start_eligible_rip_jobs(session, cfg, Session)
 
-            if cfg.get("environment") == "dev":
-                with Session() as session:
-                    process_rescue_runs(session, cfg, Session)
+            with Session() as session:
+                process_rescue_runs(session, cfg, Session)
 
             with Session() as session:
                 _set_setting(session, _SERVICE_HEARTBEAT_KEY, datetime.now(timezone.utc).isoformat())
