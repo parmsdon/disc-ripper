@@ -128,7 +128,7 @@ function DrivePills({ driveHistory, untriedDrives, currentDriveLabel }) {
   pills.sort((a, b) => a.sortKey - b.sortKey);
 
   return (
-    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14, marginLeft: 16, paddingTop: 3 }}>
+    <div style={{ display: "flex", flexWrap: "wrap", columnGap: 8, rowGap: 6, marginBottom: 14, marginLeft: 16, paddingTop: 3 }}>
       {pills.map((p) => <React.Fragment key={p.key}>{p.render()}</React.Fragment>)}
     </div>
   );
@@ -212,6 +212,11 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
             : null)
       : null;
 
+    // Remaining estimate: bytes still untried ÷ current read rate
+    const remainingMs = (isActive && readRate > 0 && untriedLeft != null && untriedLeft > 0)
+      ? (untriedLeft / readRate) * 1000
+      : null;
+
     // Time since rescued bytes last increased
     const staleSecs = rescuedAt ? (now - new Date(rescuedAt).getTime()) / 1000 : null;
     const staleAmber = staleSecs != null && staleSecs > 300;
@@ -263,6 +268,11 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
             : phaseName(phase, statusChar) && <span style={{ fontWeight: 600 }}>{phaseName(phase, statusChar)}</span>
           }
           {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
+          {elapsedMs != null && (
+            <span className="catalogue-dim">
+              Remaining: {remainingMs != null ? `~${fmtDuration(remainingMs)}` : "—"}
+            </span>
+          )}
           {readRate != null && isActive && (
             <span className="catalogue-dim">
               {readRate > 0 ? `${fmtBytesShort(readRate)}/s` : "0 B/s"}
