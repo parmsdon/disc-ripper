@@ -24,7 +24,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import select as sa_select
+from sqlalchemy import func as sa_func, select as sa_select
 from sqlalchemy.exc import OperationalError
 
 from common.config import get_store_path
@@ -193,11 +193,15 @@ def _update_rescue_settings(session, cfg: dict) -> None:
     env = cfg.get("environment", "dev")
     rescue_dir = cfg.get("storage", {}).get("rescue_dir") or ""
 
+    fs_total_value = ""
+    fs_free_value = ""
     if rescue_dir and os.path.isdir(rescue_dir):
         dir_value = rescue_dir
         try:
             st = os.statvfs(rescue_dir)
             free_value = str(round(st.f_bavail * st.f_frsize / 1e9, 1))
+            fs_total_value = str(st.f_blocks * st.f_frsize)
+            fs_free_value = str(st.f_bavail * st.f_frsize)
         except Exception:
             free_value = ""
     else:
@@ -240,9 +244,28 @@ def _update_rescue_settings(session, cfg: dict) -> None:
                         img_bytes_value = ""
                     break  # found the image; stop scanning drives
 
+    # Aggregate rescue folder sizes from the rescue_files table.
+    files_bytes_value = "0"
+    files_disc_count_value = "0"
+    try:
+        row = session.execute(
+            sa_select(
+                sa_func.coalesce(sa_func.sum(RescueFile.total_bytes), 0),
+                sa_func.count(sa_func.distinct(RescueFile.disc_id)),
+            ).where(RescueFile.env == env)
+        ).one()
+        files_bytes_value = str(int(row[0]))
+        files_disc_count_value = str(int(row[1]))
+    except Exception:
+        pass
+
     for key, value in [
         ("ripper_rescue_dir", dir_value),
         ("ripper_rescue_free_gb", free_value),
+        ("ripper_rescue_fs_total_bytes", fs_total_value),
+        ("ripper_rescue_fs_free_bytes", fs_free_value),
+        ("ripper_rescue_files_bytes", files_bytes_value),
+        ("ripper_rescue_files_disc_count", files_disc_count_value),
         ("ripper_rescue_img", img_value),
         ("ripper_rescue_img_bytes", img_bytes_value),
     ]:

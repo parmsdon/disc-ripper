@@ -114,6 +114,15 @@ def rescue_status():
     img_bytes_str = _setting("ripper_rescue_img_bytes")
     rescue_img_bytes = int(img_bytes_str) if img_bytes_str else None
 
+    _fs_total_str = _setting("ripper_rescue_fs_total_bytes")
+    _fs_free_str = _setting("ripper_rescue_fs_free_bytes")
+    _files_bytes_str = _setting("ripper_rescue_files_bytes")
+    _files_disc_str = _setting("ripper_rescue_files_disc_count")
+    rescue_dir_total_bytes = int(_fs_total_str) if _fs_total_str else None
+    rescue_dir_free_bytes = int(_fs_free_str) if _fs_free_str else None
+    rescue_files_total_bytes = int(_files_bytes_str) if _files_bytes_str else None
+    rescue_files_disc_count = int(_files_disc_str) if _files_disc_str else None
+
     # --- Eligibility checks in priority order (no early returns) ---
     eligible = False
     eligibility_reason = None
@@ -343,6 +352,23 @@ def rescue_status():
         )
     ]
 
+    # Best available estimate of the disc's total size (for the low-space warning).
+    # Use mapfile_total_bytes from the most recent ddrescue run with a value set.
+    rescue_disc_total_bytes = None
+    if disc:
+        size_run = session.scalars(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == disc.id,
+                RescueRun.action == "ddrescue",
+                RescueRun.mapfile_total_bytes.isnot(None),
+            )
+            .order_by(RescueRun.created_at.desc())
+            .limit(1)
+        ).first()
+        if size_run:
+            rescue_disc_total_bytes = size_run.mapfile_total_bytes
+
     # True when the disc has a raw_path in the DB but no ISO file on disk
     # (e.g. the ISO was deleted manually). Make ISO & Replace must be enabled
     # in this case so the disc can be rebuilt from the kept ddrescue image,
@@ -365,6 +391,11 @@ def rescue_status():
         "rescue_img_bytes": rescue_img_bytes,
         "rescue_dir": rescue_dir,
         "rescue_dir_free_gb": free_gb,
+        "rescue_dir_total_bytes": rescue_dir_total_bytes,
+        "rescue_dir_free_bytes": rescue_dir_free_bytes,
+        "rescue_files_total_bytes": rescue_files_total_bytes,
+        "rescue_files_disc_count": rescue_files_disc_count,
+        "rescue_disc_total_bytes": rescue_disc_total_bytes,
         "active_rescue_count": _active_rescue_count(session, env),
         "drive_history": drive_history,
         "untried_drives": untried_drives,

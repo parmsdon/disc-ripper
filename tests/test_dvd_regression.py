@@ -47,7 +47,9 @@ Scenarios:
  39.  rescue_makemkv_per_run_tmpdir        – _action_makemkv uses makemkv_tmp_<id>, cleans stale dirs, no -r
  40.  rescue_log_api_db_only_file_missing    – log endpoint serves DB-only when log file absent
  41.  rescue_log_api_db_only_no_rescue_dir  – log endpoint serves DB-only when rescue_dir not in cfg
- 42.  rescue_worker_updates_rescue_settings – _update_rescue_settings writes ripper state to Settings
+ 42.  rescue_worker_updates_rescue_settings – _update_rescue_settings writes dir, free_gb, fs bytes, files bytes/count
+110.  rescue_status_storage_fields          – /api/rescue/status includes rescue_dir_total/free_bytes, files_total_bytes, disc_count
+111.  audit_rescue_storage_field            – /api/audit includes rescue.storage with total/free/files fields
  43.  rescue_clear_files_enqueues_run       – API endpoint creates RescueRun(action=clear_files)
  44.  rescue_clear_files_refused_while_active – 409 when another run is pending/running
  45.  rescue_action_clear_files_removes_folder – _action_clear_files deletes folder and logs content
@@ -1710,9 +1712,11 @@ def test_rescue_log_api_db_only_no_rescue_dir(flask_client):
 
 def test_rescue_worker_updates_rescue_settings(db):
     """_update_rescue_settings must write ripper_rescue_dir, ripper_rescue_free_gb,
-    and ripper_rescue_img Settings from the ripper's perspective:
-    - dir configured and exists → ripper_rescue_dir = path, free_gb non-empty
-    - dir not configured → ripper_rescue_dir = "", free_gb = ""
+    ripper_rescue_fs_total_bytes, ripper_rescue_fs_free_bytes,
+    ripper_rescue_files_bytes, ripper_rescue_files_disc_count Settings:
+    - dir configured and exists → dir = path, free_gb non-empty, total/free bytes non-empty
+    - dir not configured → dir = "", free_gb = "", total_bytes = "", free_bytes = ""
+    - files_bytes and files_disc_count always written (0 when no rows)
     """
     from ripper_service.rescue_worker import _update_rescue_settings
 
@@ -1727,13 +1731,10 @@ def test_rescue_worker_updates_rescue_settings(db):
 
         dir_setting = session.get(Setting, "ripper_rescue_dir")
         assert dir_setting is not None, "ripper_rescue_dir Setting must be written"
-        assert dir_setting.value == rescue_dir, (
-            f"ripper_rescue_dir must equal the configured path; got {dir_setting.value!r}"
-        )
+        assert dir_setting.value == rescue_dir
 
         free_setting = session.get(Setting, "ripper_rescue_free_gb")
-        assert free_setting is not None, "ripper_rescue_free_gb Setting must be written"
-        assert free_setting.value, "ripper_rescue_free_gb must be non-empty when dir exists"
+        assert free_setting is not None and free_setting.value
         try:
             float(free_setting.value)
         except ValueError:
@@ -1741,20 +1742,45 @@ def test_rescue_worker_updates_rescue_settings(db):
                 f"ripper_rescue_free_gb must be a numeric string; got {free_setting.value!r}"
             )
 
+        total_bytes_setting = session.get(Setting, "ripper_rescue_fs_total_bytes")
+        assert total_bytes_setting is not None and total_bytes_setting.value, (
+            "ripper_rescue_fs_total_bytes must be non-empty when dir exists"
+        )
+        assert int(total_bytes_setting.value) > 0, "fs total bytes must be > 0"
+
+        free_bytes_setting = session.get(Setting, "ripper_rescue_fs_free_bytes")
+        assert free_bytes_setting is not None and free_bytes_setting.value, (
+            "ripper_rescue_fs_free_bytes must be non-empty when dir exists"
+        )
+        assert int(free_bytes_setting.value) >= 0
+
+        files_bytes_setting = session.get(Setting, "ripper_rescue_files_bytes")
+        assert files_bytes_setting is not None, "ripper_rescue_files_bytes must always be written"
+        assert files_bytes_setting.value.isdigit(), (
+            f"ripper_rescue_files_bytes must be a digit string; got {files_bytes_setting.value!r}"
+        )
+
+        disc_count_setting = session.get(Setting, "ripper_rescue_files_disc_count")
+        assert disc_count_setting is not None, "ripper_rescue_files_disc_count must always be written"
+        assert disc_count_setting.value.isdigit()
+
     # Dir no longer exists; call again with original cfg (no rescue_dir).
     no_dir_cfg = dict(cfg)
     no_dir_cfg["storage"] = {k: v for k, v in cfg["storage"].items() if k != "rescue_dir"}
     _update_rescue_settings(session, no_dir_cfg)
 
     dir_setting2 = session.get(Setting, "ripper_rescue_dir")
-    assert dir_setting2 is not None
-    assert dir_setting2.value == "", (
+    assert dir_setting2 is not None and dir_setting2.value == "", (
         f"ripper_rescue_dir must be '' when rescue_dir not configured; got {dir_setting2.value!r}"
     )
     free_setting2 = session.get(Setting, "ripper_rescue_free_gb")
     assert free_setting2.value == "", (
         f"ripper_rescue_free_gb must be '' when dir not configured; got {free_setting2.value!r}"
     )
+    total_bytes2 = session.get(Setting, "ripper_rescue_fs_total_bytes")
+    assert total_bytes2.value == "", "ripper_rescue_fs_total_bytes must be '' when dir not configured"
+    free_bytes2 = session.get(Setting, "ripper_rescue_fs_free_bytes")
+    assert free_bytes2.value == "", "ripper_rescue_fs_free_bytes must be '' when dir not configured"
 
 
 # ---------------------------------------------------------------------------
@@ -5383,4 +5409,143 @@ def test_rescue_make_iso_disabled_when_matches_installed(flask_client):
     # The UI comparison: rescue == installed → not strictly better → Make ISO disabled.
     assert not (data["rescue_unreadable_bytes"] < data["installed_rescue_unreadable_bytes"]), (
         "Make ISO must be disabled when rescue equals installed_rescue_unreadable_bytes"
+    )
+
+# ---------------------------------------------------------------------------
+# Scenario 110: rescue status includes storage fields
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_storage_fields(flask_client):
+    """/api/rescue/status must include rescue_dir_total_bytes, rescue_dir_free_bytes,
+    rescue_files_total_bytes, rescue_files_disc_count, and rescue_disc_total_bytes
+    when the ripper has written them.  Values come from Settings written by
+    _update_rescue_settings; the endpoint only reads and passes them through.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    dev_drive = Drive(device_path="/dev/sr_rescue_110", label="Rescue Drive 110",
+                      active=True, env="dev")
+    session.add(dev_drive)
+    session.flush()
+    disc = make_disc(session, dev_drive.id, fingerprint="fp-110", status=DiscStatus.error)
+    disc.rip_quality = "dirty"
+
+    # Seed a completed ddrescue run with mapfile_total_bytes.
+    rr = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        mapfile_total_bytes=4_700_000_000,
+        ddrescue_unreadable_bytes=1_000_000,
+        created_at=naive_utcnow(), completed_at=naive_utcnow(),
+    )
+    session.add(rr)
+
+    # Seed a RescueFile for this disc.
+    rf = RescueFile(disc_id=disc.id, env="dev", folder=f"{disc.id}-fp-110",
+                    image_bytes=4_700_000_000, total_bytes=4_750_000_000,
+                    updated_at=naive_utcnow())
+    session.add(rf)
+    session.flush()
+
+    # Write the Settings that _update_rescue_settings would have written.
+    settings_to_seed = [
+        ("ripping_enabled", "false"),
+        ("ripper_rescue_dir", "/tmp/rescue_110"),
+        ("ripper_rescue_free_gb", "50"),
+        ("ripper_rescue_fs_total_bytes", "120000000000"),
+        ("ripper_rescue_fs_free_bytes", "60000000000"),
+        ("ripper_rescue_files_bytes", "4750000000"),
+        ("ripper_rescue_files_disc_count", "1"),
+        ("ripper_rescue_img", f"/tmp/rescue_110/{disc.id}-fp-110/{disc.id}.img"),
+        ("ripper_rescue_img_bytes", "4700000000"),
+    ]
+    for key, val in settings_to_seed:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert data.get("rescue_dir_total_bytes") == 120_000_000_000, (
+        f"rescue_dir_total_bytes mismatch: {data.get('rescue_dir_total_bytes')!r}"
+    )
+    assert data.get("rescue_dir_free_bytes") == 60_000_000_000, (
+        f"rescue_dir_free_bytes mismatch: {data.get('rescue_dir_free_bytes')!r}"
+    )
+    assert data.get("rescue_files_total_bytes") == 4_750_000_000, (
+        f"rescue_files_total_bytes mismatch: {data.get('rescue_files_total_bytes')!r}"
+    )
+    assert data.get("rescue_files_disc_count") == 1, (
+        f"rescue_files_disc_count mismatch: {data.get('rescue_files_disc_count')!r}"
+    )
+    assert data.get("rescue_disc_total_bytes") == 4_700_000_000, (
+        f"rescue_disc_total_bytes must come from mapfile_total_bytes of latest ddrescue run; "
+        f"got {data.get('rescue_disc_total_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 111: audit includes rescue.storage
+# ---------------------------------------------------------------------------
+
+def test_audit_rescue_storage_field(flask_client):
+    """/api/audit must include rescue.storage with total_bytes, free_bytes,
+    files_total_bytes, and files_disc_count read from Settings.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    # Write storage Settings.
+    storage_settings = [
+        ("ripper_rescue_fs_total_bytes", "200000000000"),
+        ("ripper_rescue_fs_free_bytes", "150000000000"),
+        ("ripper_rescue_files_bytes", "9000000000"),
+        ("ripper_rescue_files_disc_count", "2"),
+    ]
+    for key, val in storage_settings:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    storage = data.get("rescue", {}).get("storage")
+    assert storage is not None, "rescue.storage must be present in audit response"
+    assert storage.get("total_bytes") == 200_000_000_000, (
+        f"rescue.storage.total_bytes mismatch: {storage.get('total_bytes')!r}"
+    )
+    assert storage.get("free_bytes") == 150_000_000_000, (
+        f"rescue.storage.free_bytes mismatch: {storage.get('free_bytes')!r}"
+    )
+    assert storage.get("files_total_bytes") == 9_000_000_000, (
+        f"rescue.storage.files_total_bytes mismatch: {storage.get('files_total_bytes')!r}"
+    )
+    assert storage.get("files_disc_count") == 2, (
+        f"rescue.storage.files_disc_count mismatch: {storage.get('files_disc_count')!r}"
     )

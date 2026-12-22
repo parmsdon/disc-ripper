@@ -731,8 +731,24 @@ def run_audit():
         })
     catalog_dup_needs_review.sort(key=lambda g: g["group_key"])
 
-    # ── Rescue: orphaned folders and stale rescue files ──────────────────────
+    # ── Rescue: storage stats from ripper-written Settings ───────────────────
+    def _setting(key):
+        s = session.get(Setting, key)
+        return s.value if s else ""
+
     _env = cfg.get("environment", "dev")
+    _fs_total_str = _setting("ripper_rescue_fs_total_bytes")
+    _fs_free_str = _setting("ripper_rescue_fs_free_bytes")
+    _files_bytes_str = _setting("ripper_rescue_files_bytes")
+    _files_disc_str = _setting("ripper_rescue_files_disc_count")
+    rescue_storage = {
+        "total_bytes": int(_fs_total_str) if _fs_total_str else None,
+        "free_bytes": int(_fs_free_str) if _fs_free_str else None,
+        "files_total_bytes": int(_files_bytes_str) if _files_bytes_str else None,
+        "files_disc_count": int(_files_disc_str) if _files_disc_str else None,
+    }
+
+    # ── Rescue: orphaned folders and stale rescue files ──────────────────────
     rescue_orphaned_folders = []
     rescue_stale_files = []
     for rf in session.scalars(
@@ -814,6 +830,7 @@ def run_audit():
         "rescue": {
             "orphaned_folders": rescue_orphaned_folders,
             "stale_files": rescue_stale_files,
+            "storage": rescue_storage,
         },
         "summary": {
             "total_issues": dvd_issues + cd_issues + job_issues + catalog_issues + rescue_issues,

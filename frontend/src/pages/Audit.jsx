@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import CdIdentifyPanel from "./CdIdentifyPanel.jsx";
 import ConfirmDialog from "../components/ConfirmDialog";
+import RescueStorageBar from "../components/RescueStorageBar";
 
 function IssueTable({ columns, rows }) {
   return (
@@ -642,8 +643,23 @@ export default function Audit() {
         </CheckRow>
 
         {/* ── Rescue ── */}
-        <CheckRow groupLabel="Rescue" name="Orphaned rescue folders"
-          groupStart count={rescue?.orphaned_folders?.length}
+        {rescue?.storage?.total_bytes != null && (
+          <div className="audit-check-card audit-check-card--group-start">
+            <div className="audit-check-row">
+              <div className="audit-check-group">Rescue</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <RescueStorageBar
+                  totalBytes={rescue.storage.total_bytes}
+                  freeBytes={rescue.storage.free_bytes}
+                  filesTotalBytes={rescue.storage.files_total_bytes}
+                  filesDiscCount={rescue.storage.files_disc_count}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+        <CheckRow groupLabel={rescue?.storage?.total_bytes != null ? "" : "Rescue"} name="Orphaned rescue folders"
+          groupStart={rescue?.storage?.total_bytes == null} count={rescue?.orphaned_folders?.length}
           open={o("rescue-orphans")} onToggle={tog("rescue-orphans")}
           issueLabel="folder">
           <IssueTable columns={["Folder", "Size", "Action"]}

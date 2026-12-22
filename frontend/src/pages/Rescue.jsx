@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import ConfirmDialog from "../components/ConfirmDialog";
+import RescueStorageBar from "../components/RescueStorageBar";
 
 const POLL_MS = 1500;
 const LOG_POLL_MS = 1500;
@@ -545,6 +546,9 @@ export default function Rescue() {
   const {
     enabled, disc, current_run, img_exists, rescue_img_bytes, rescue_dir,
     rescue_dir_free_gb: free_gb,
+    rescue_dir_total_bytes, rescue_dir_free_bytes,
+    rescue_files_total_bytes, rescue_files_disc_count,
+    rescue_disc_total_bytes,
     existing_rip_unreadable_bytes, existing_rip_method,
     installed_rescue_unreadable_bytes,
     drive_history, untried_drives, current_drive_label,
@@ -615,6 +619,18 @@ export default function Rescue() {
         </div>
       )}
 
+      {/* Storage bar */}
+      {rescue_dir_total_bytes != null && (
+        <div style={{ marginBottom: 6, marginLeft: 16 }}>
+          <RescueStorageBar
+            totalBytes={rescue_dir_total_bytes}
+            freeBytes={rescue_dir_free_bytes}
+            filesTotalBytes={rescue_files_total_bytes}
+            filesDiscCount={rescue_files_disc_count}
+          />
+        </div>
+      )}
+
       {/* Drive pills */}
       <DrivePills driveHistory={drive_history} untriedDrives={untried_drives} currentDriveLabel={current_drive_label} />
 
@@ -663,10 +679,11 @@ export default function Rescue() {
         />
       )}
 
-      {/* Warnings */}
-      {enabled && free_gb != null && free_gb < 10 && (
-        <div style={{ border: "1px solid var(--warning-border, #c80)", borderRadius: 6, padding: "8px 12px", marginBottom: 12, fontSize: 13, color: "var(--warning-text, #850)" }}>
-          ⚠ Low disk space: {free_gb} GB free in rescue folder.
+      {/* Low-space warning before ddrescue */}
+      {enabled && rescue_dir_free_bytes != null && rescue_disc_total_bytes != null &&
+        rescue_dir_free_bytes < rescue_disc_total_bytes + 1_073_741_824 && (
+        <div style={{ border: "1px solid var(--warn)", borderRadius: 6, padding: "8px 12px", marginBottom: 12, fontSize: 13, color: "var(--warn)" }}>
+          ⚠ Low rescue disk space: {fmtBytesShort(rescue_dir_free_bytes)} free, disc needs ~{fmtBytesShort(rescue_disc_total_bytes + 1_073_741_824)}.
         </div>
       )}
       {/* Run section: heading, progress panel, output pane — indented to match disc details */}
