@@ -353,7 +353,10 @@ def rescue_status():
     ]
 
     # Best available estimate of the disc's total size (for the low-space warning).
-    # Use mapfile_total_bytes from the most recent ddrescue run with a value set.
+    # Priority: (1) mapfile_total_bytes from any prior ddrescue run; (2) size of
+    # the existing raw ISO on disk; (3) 8.5 GB (dual-layer DVD maximum).
+    # Always set when disc is present so the warning fires on the very first rescue.
+    _DVD_MAX_BYTES = 8_543_666_176  # 8.5 GB dual-layer DVD
     rescue_disc_total_bytes = None
     if disc:
         size_run = session.scalars(
@@ -380,7 +383,18 @@ def rescue_status():
         datastore_root = cfg_app.get("storage", {}).get("datastore_root", "")
         if datastore_root:
             raw_dir = _Path(datastore_root) / disc.raw_path
-            disc_iso_missing = not any(raw_dir.glob("*.iso")) if raw_dir.is_dir() else True
+            iso_files = list(raw_dir.glob("*.iso")) if raw_dir.is_dir() else []
+            disc_iso_missing = not iso_files
+            # Fallback disc size from ISO if ddrescue hasn't run yet.
+            if rescue_disc_total_bytes is None and iso_files:
+                try:
+                    rescue_disc_total_bytes = iso_files[0].stat().st_size
+                except OSError:
+                    pass
+
+    # Last fallback: 8.5 GB when disc is present but size is still unknown.
+    if disc and rescue_disc_total_bytes is None:
+        rescue_disc_total_bytes = _DVD_MAX_BYTES
 
     return jsonify({
         "enabled": enabled,
