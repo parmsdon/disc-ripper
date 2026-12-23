@@ -54,6 +54,7 @@ FIND_CANDIDATES_SQL = text("""
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dry-run", action="store_true", default=True, help="Print changes without writing (default)")
     parser.add_argument("--apply", action="store_true", help="Apply the fixes (default is dry run)")
     args = parser.parse_args()
 

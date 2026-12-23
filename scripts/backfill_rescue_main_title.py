@@ -27,7 +27,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from common.config import get_db_url, get_store_path, load_config
+from common.config import get_db_url, load_config
 from common.models import Disc, RescueFile, RescueRun
 from ripper_service.rescue_worker import _analyze_main_title_loss
 
@@ -50,6 +50,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Backfill rescue_runs.main_title_unreadable_bytes from map/img files"
     )
+    parser.add_argument("--dry-run", action="store_true", default=True, help="Print changes without writing (default)")
     parser.add_argument("--apply", action="store_true", help="Write to DB (default is dry-run)")
     args = parser.parse_args()
     dry_run = not args.apply
@@ -64,7 +65,7 @@ def main() -> None:
         print(f"NOTE: rescue_dir {rescue_dir} does not exist — no rescue files to analyze. 0 runs updated.")
         return
 
-    datastore_root = Path(get_store_path(cfg))
+    datastore_root = Path(cfg["storage"]["datastore_root"])
 
     engine = create_engine(get_db_url(cfg))
     Session = sessionmaker(bind=engine)

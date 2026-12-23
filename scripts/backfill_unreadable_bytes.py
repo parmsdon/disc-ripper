@@ -105,6 +105,7 @@ def _compute_main_title_loss(log: str, iso_path: str) -> "int | None":
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Backfill rip_jobs.unreadable_bytes from dvdbackup logs")
+    parser.add_argument("--dry-run", action="store_true", default=True, help="Print changes without writing (default)")
     parser.add_argument("--apply", action="store_true", help="Write to DB (default is dry-run)")
     parser.add_argument("--main-title", action="store_true",
                         help="Also backfill main_title_unreadable_bytes for dirty rip jobs")

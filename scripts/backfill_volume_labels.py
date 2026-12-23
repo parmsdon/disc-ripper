@@ -72,6 +72,7 @@ def label_from_iso(iso_path: Path) -> tuple[str | None, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Backfill volume_label for DVD discs")
+    parser.add_argument("--dry-run", action="store_true", default=True, help="Print changes without writing (default)")
     parser.add_argument("--apply", action="store_true",
                         help="Write to database (default: dry-run)")
     args = parser.parse_args()

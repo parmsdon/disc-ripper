@@ -19,15 +19,15 @@ PYTHON = sys.executable
 # (script_name, extra_args)
 # Each entry must exit 0 and must NOT write any data (dry-run mode).
 _DRY_RUN_SCRIPTS = [
-    ("fix_cancelled_discs.py",        []),           # default is dry-run
-    ("backfill_volume_labels.py",     []),           # default is dry-run
-    ("backfill_dvd_ids.py",           ["--dry-run"]),
-    ("backfill_rip_job_outcomes.py",  ["--dry-run"]),
-    ("backfill_unreadable_bytes.py",      []),           # default is dry-run; use --apply to write
-    ("backfill_rescue_unreadable.py",    ["--dry-run"]),
-    ("backfill_rescue_main_title.py",    []),           # default is dry-run; use --apply to write
-    ("bulk_import.py",                ["--dry-run"]),
-    ("generate_library.py",           ["--dry-run"]),
+    ("fix_cancelled_discs.py",          ["--dry-run"]),
+    ("backfill_volume_labels.py",       ["--dry-run"]),
+    ("backfill_dvd_ids.py",             ["--dry-run"]),
+    ("backfill_rip_job_outcomes.py",    ["--dry-run"]),
+    ("backfill_unreadable_bytes.py",    ["--dry-run"]),
+    ("backfill_rescue_unreadable.py",   ["--dry-run"]),
+    ("backfill_rescue_main_title.py",   ["--dry-run"]),
+    ("bulk_import.py",                  ["--dry-run"]),
+    ("generate_library.py",             ["--dry-run"]),
 ]
 
 
