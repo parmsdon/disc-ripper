@@ -678,8 +678,8 @@ def _fail_job_both(
 def _compute_main_title_loss_dvdbackup(dvdbackup_log: str, scratch_dir: str, disc_label: str) -> "int | None":
     """Compute bytes of main feature lost in a dirty dvdbackup rip.
 
-    Parses dvdbackup error lines "Error reading VTS_XX_Y.VOB at block N count M"
-    (count sectors × 2048 bytes each) and sums those that fall in the main
+    Parses dvdbackup error lines ('Error reading … VTS_XX_Y.VOB' on one line,
+    'padding N blocks' on the next) and sums those that fall in the main
     feature (the VTS with the largest total VOB size in scratch_dir).
 
     Returns:
@@ -710,24 +710,21 @@ def _compute_main_title_loss_dvdbackup(dvdbackup_log: str, scratch_dir: str, dis
 
     main_vts = max(vts_sizes, key=vts_sizes.get)
 
-    # Parse dvdbackup log for error lines referencing main VTS VOBs.
-    # Format: "Error reading VTS_XX_Y.VOB at block N count M"
-    _ERR_RE = re.compile(
-        r"Error reading VTS_(\d+)_\d+\.VOB\b.*?\bcount\s+(\d+)",
-        re.IGNORECASE,
-    )
+    # Parse dvdbackup log: 'Error reading … VTS_XX_Y.VOB' and 'padding N blocks'
+    # appear on separate consecutive lines (not 'count N' on the same line).
+    # Track the last-seen VTS and attribute padding blocks to it.
+    _vts_re = re.compile(r"Error reading.*?VTS_(\d+)_\d+\.VOB", re.IGNORECASE)
+    _pad_re = re.compile(r"padding\s+(\d+)\s+blocks", re.IGNORECASE)
+    current_vts: "int | None" = None
     total_lost = 0
     for line in dvdbackup_log.splitlines():
-        m = _ERR_RE.search(line)
-        if not m:
-            continue
-        try:
-            vts_num = int(m.group(1))
-            count = int(m.group(2))
-        except ValueError:
-            continue
-        if vts_num == main_vts:
-            total_lost += count * 2048
+        vts_m = _vts_re.search(line)
+        if vts_m:
+            current_vts = int(vts_m.group(1))
+        pad_m = _pad_re.search(line)
+        if pad_m and current_vts is not None:
+            if current_vts == main_vts:
+                total_lost += int(pad_m.group(1)) * 2048
 
     return total_lost
 
