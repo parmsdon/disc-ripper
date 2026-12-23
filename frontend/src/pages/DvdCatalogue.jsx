@@ -17,7 +17,8 @@ function QualityBadge({ row }) {
 
   const { disc_status: status, disc_rip_method: method, disc_rip_quality: quality,
           disc_rip_reason: reason, disc_imported: imported,
-          disc_unreadable_bytes: unreadableBytesRaw } = row;
+          disc_unreadable_bytes: unreadableBytesRaw,
+          disc_main_title_unreadable_bytes: mainTitleUnreadableRaw } = row;
 
   const unreadableBytes = unreadableBytesRaw != null && unreadableBytesRaw > 0 ? unreadableBytesRaw : null;
   function fmtBytesShort(b) {
@@ -28,6 +29,12 @@ function QualityBadge({ row }) {
     return `${b} B`;
   }
   const lostSuffix = unreadableBytes ? ` · ${fmtBytesShort(unreadableBytes)} lost` : "";
+  // Main-title annotation suffix: only shown when there are lost bytes and analysis ran
+  const mainTitleSuffix = unreadableBytes && mainTitleUnreadableRaw != null
+    ? (mainTitleUnreadableRaw > 0
+        ? ` · ${fmtBytesShort(mainTitleUnreadableRaw)} in main title`
+        : " · main title intact")
+    : "";
 
   if (imported) {
     return <span className="quality-badge legacy">◇ Legacy</span>;
@@ -53,7 +60,7 @@ function QualityBadge({ row }) {
         </span>
       );
     }
-    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · {reRipLabel}{lostSuffix}</span>;
+    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · {reRipLabel}{lostSuffix}{mainTitleSuffix}</span>;
     if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · {reRipLabel}</span>;
     return <span className="quality-badge pending">◌ Pending</span>;
   }
@@ -83,12 +90,12 @@ function QualityBadge({ row }) {
   if (quality === "rescued") {
     return (
       <span className="quality-badge rescued">
-        ✦ Rescued · ddrescue{lostSuffix}
+        ✦ Rescued · ddrescue{lostSuffix}{mainTitleSuffix}
       </span>
     );
   }
   if (quality === "dirty") {
-    return <span className="quality-badge dirty">⚠ Dirty · dvdbackup{lostSuffix}</span>;
+    return <span className="quality-badge dirty">⚠ Dirty · dvdbackup{lostSuffix}{mainTitleSuffix}</span>;
   }
   if (quality === "clean") {
     return <span className="quality-badge clean">✓ Clean · dvdbackup</span>;

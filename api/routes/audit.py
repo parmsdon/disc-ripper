@@ -14,7 +14,7 @@ from common.catalog_dups import compute_dup_roles, normalise_catalog_title
 from common.encode_queue import create_encode_jobs
 from common.models import (
     Catalog, Disc, DiscType, DiscStatus, Drive, RipJob, EncodeJob, EncodeProfile, JobStatus,
-    RescueFile, Setting,
+    RescueFile, RescueRun, Setting,
 )
 
 audit_bp = Blueprint("audit", __name__)
@@ -748,6 +748,47 @@ def run_audit():
         "files_disc_count": int(_files_disc_str) if _files_disc_str else None,
     }
 
+    # ── Rescue: all discs with rescue files (item 8) ─────────────────────────
+    rescue_files_with_discs = []
+    for rf in session.scalars(
+        select(RescueFile).where(RescueFile.env == _env, RescueFile.disc_id.isnot(None))
+        .order_by(RescueFile.disc_id)
+    ).all():
+        rf_disc = session.get(Disc, rf.disc_id)
+        if rf_disc is None:
+            continue
+        # Find the most recent completed run for this disc (any action).
+        last_run = session.scalars(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == rf.disc_id,
+                RescueRun.status.in_(["done", "failed", "cancelled", "interrupted"]),
+            )
+            .order_by(RescueRun.completed_at.desc())
+            .limit(1)
+        ).first()
+        # Check if a run is currently active (don't allow clear while active).
+        active_run = session.scalar(
+            select(RescueRun.id).where(
+                RescueRun.disc_id == rf.disc_id,
+                RescueRun.status.in_(["pending", "running"]),
+            )
+        )
+        rescue_files_with_discs.append({
+            "rf_id": rf.id,
+            "disc_id": rf.disc_id,
+            "disc_title": _disc_title(rf_disc),
+            "disc_quality": rf_disc.rip_quality,
+            "disc_status": rf_disc.status,
+            "total_bytes": rf.total_bytes,
+            "image_bytes": rf.image_bytes,
+            "folder": rf.folder,
+            "last_run_at": last_run.completed_at.isoformat() if last_run and last_run.completed_at else None,
+            "last_run_action": last_run.action if last_run else None,
+            "last_run_status": last_run.status if last_run else None,
+            "run_in_progress": active_run is not None,
+        })
+
     # ── Rescue: orphaned folders and stale rescue files ──────────────────────
     rescue_orphaned_folders = []
     rescue_stale_files = []
@@ -831,6 +872,7 @@ def run_audit():
             "orphaned_folders": rescue_orphaned_folders,
             "stale_files": rescue_stale_files,
             "storage": rescue_storage,
+            "files_with_discs": rescue_files_with_discs,
         },
         "summary": {
             "total_issues": dvd_issues + cd_issues + job_issues + catalog_issues + rescue_issues,

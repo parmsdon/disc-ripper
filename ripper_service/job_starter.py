@@ -675,6 +675,63 @@ def _fail_job_both(
     )
 
 
+def _compute_main_title_loss_dvdbackup(dvdbackup_log: str, scratch_dir: str, disc_label: str) -> "int | None":
+    """Compute bytes of main feature lost in a dirty dvdbackup rip.
+
+    Parses dvdbackup error lines "Error reading VTS_XX_Y.VOB at block N count M"
+    (count sectors × 2048 bytes each) and sums those that fall in the main
+    feature (the VTS with the largest total VOB size in scratch_dir).
+
+    Returns:
+        None  — could not determine (no scratch dir, missing files, parse error)
+        0     — main title intact
+        N > 0 — N bytes of main feature affected
+    """
+    video_ts_dir = Path(scratch_dir) / disc_label / "VIDEO_TS"
+    if not video_ts_dir.is_dir():
+        video_ts_dir = Path(scratch_dir) / "VIDEO_TS"
+    if not video_ts_dir.is_dir():
+        return None
+
+    # Build VTS → total VOB size map from scratch dir.
+    vts_sizes: dict[int, int] = {}
+    for f in video_ts_dir.glob("VTS_*_*.VOB"):
+        m = re.match(r"VTS_(\d+)_\d+\.VOB$", f.name, re.IGNORECASE)
+        if not m:
+            continue
+        vts_num = int(m.group(1))
+        try:
+            vts_sizes[vts_num] = vts_sizes.get(vts_num, 0) + f.stat().st_size
+        except OSError:
+            pass
+
+    if not vts_sizes:
+        return None
+
+    main_vts = max(vts_sizes, key=vts_sizes.get)
+
+    # Parse dvdbackup log for error lines referencing main VTS VOBs.
+    # Format: "Error reading VTS_XX_Y.VOB at block N count M"
+    _ERR_RE = re.compile(
+        r"Error reading VTS_(\d+)_\d+\.VOB\b.*?\bcount\s+(\d+)",
+        re.IGNORECASE,
+    )
+    total_lost = 0
+    for line in dvdbackup_log.splitlines():
+        m = _ERR_RE.search(line)
+        if not m:
+            continue
+        try:
+            vts_num = int(m.group(1))
+            count = int(m.group(2))
+        except ValueError:
+            continue
+        if vts_num == main_vts:
+            total_lost += count * 2048
+
+    return total_lost
+
+
 def _run_job(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mode, session_factory, label, cfg, inject_dirty) -> None:
     try:
         _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mode, session_factory, label, cfg, inject_dirty)
@@ -927,6 +984,34 @@ def _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mo
     if mkiso_result["success"]:
         _finish_success(rip_job_id, label, disc_id, iso_dir, cfg, scratch_dir, session_factory, dirty,
             dvdbackup_outcome="dirty" if dirty else "clean")
+    elif makemkv_fallback:
+        # dvdbackup succeeded but mkisofs failed (e.g. VTS_02_0.IFO corrupted by
+        # structure protection). Fall back to MakeMKV backup from disc directly.
+        mkiso_err = _extract_error_message(mkiso_result.get("log") or "")
+        write_log_event(session_factory, "makemkv_fallback", drive_label=label,
+            disc_id=disc_id,
+            detail=f"mkisofs failed after dvdbackup ({mkiso_err[:200] if mkiso_err else 'rc=' + str(mkiso_result.get('return_code'))})")
+        _append_to_log(
+            rip_job_id,
+            f"[mkisofs] Failed (rc={mkiso_result.get('return_code')})\n[MakeMKV] Falling back to MakeMKV",
+            session_factory,
+        )
+        _set_rip_reason(rip_job_id, "dvdbackup_failed", session_factory)
+        _cleanup_scratch_dir(scratch_dir)
+        makemkv_start = naive_utcnow()
+        result_mkv = run_makemkv(device_path, iso_path, rip_job_id, session_factory)
+        if active_jobs.was_rolled_back(rip_job_id):
+            active_jobs.unregister(rip_job_id)
+            return
+        if result_mkv["success"]:
+            _finish_success_makemkv(rip_job_id, label, disc_id, iso_dir, cfg, scratch_dir, session_factory,
+                dirty=result_mkv.get("dirty", False),
+                dvdbackup_outcome="dirty" if dirty else "clean",
+                makemkv_start=makemkv_start)
+        else:
+            _fail_job_both(rip_job_id, label, f"mkisofs failed (rc={mkiso_result.get('return_code')})", result_mkv,
+                scratch_dir, session_factory, disc_id=disc_id, datastore_root=cfg["storage"]["datastore_root"],
+                dvdbackup_outcome="dirty" if dirty else "clean", makemkv_start=makemkv_start)
     else:
         _fail_job(rip_job_id, label, mkiso_result, scratch_dir, session_factory,
             datastore_root=cfg["storage"]["datastore_root"],
@@ -1038,6 +1123,11 @@ def _finish_success(
         except OSError:
             pass
         rip_job.unreadable_bytes = new_unreadable
+        if dirty and rip_job.log:
+            disc_label_for_analysis = disc.volume_label or f"disc_{disc_id}"
+            rip_job.main_title_unreadable_bytes = _compute_main_title_loss_dvdbackup(
+                rip_job.log, scratch_dir, disc_label_for_analysis,
+            )
 
         session.commit()
         logger.info(

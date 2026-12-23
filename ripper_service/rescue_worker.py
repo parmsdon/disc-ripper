@@ -19,6 +19,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import threading
 import time
 from datetime import datetime
@@ -925,6 +926,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                         run_id, device_path, img_path, map_path, work_folder,
                         log_file, session_factory, cancelled,
                         is_new_drive=is_new_drive,
+                        cfg=cfg,
                     )
                     final_status = "done" if ok else "failed"
                     if ok and img_path.exists():
@@ -939,6 +941,7 @@ def _run_action(run_id: int, cfg: dict, session_factory, cancelled: threading.Ev
                     ok = _action_make_iso_and_replace(
                         run_id, disc.id, work_folder, img_path, map_path,
                         disc, catalog, log_file, session_factory, cancelled, cfg,
+                        device_path=device_path,
                     )
                     final_status = "done" if ok else "failed"
 
@@ -1191,7 +1194,7 @@ def _action_dvdbackup_from_image(
     log_file,
     session_factory,
     cancelled: threading.Event,
-) -> tuple[bool, "Path | None", bool]:
+) -> tuple[bool, "Path | None", bool, bool]:
     """Decrypt ddrescue .img via dvdbackup, then pack with mkisofs.
 
     Steps inside this call:
@@ -1199,7 +1202,9 @@ def _action_dvdbackup_from_image(
       b. mkisofs -dvd-video -V <label> -o <iso_path> <tmp_dir/<label>>
       c. Fingerprint check (informational only).
 
-    Returns (success, iso_path_on_success, fp_mismatch).
+    Returns (success, iso_path_on_success, fp_mismatch, mkisofs_failed).
+    mkisofs_failed=True means dvdbackup succeeded but mkisofs failed — the
+    caller can then try a MakeMKV fallback instead of a plain failure.
     """
     from ripper_service.rip_worker import sanitize_volume_label
 
@@ -1230,10 +1235,10 @@ def _action_dvdbackup_from_image(
         cwd=str(work_folder),
     )
     if was_cancelled:
-        return False, None, False
+        return False, None, False, False
     if rc != 0:
         _write_log_line(log_file, f"ERROR: dvdbackup failed (rc={rc})")
-        return False, None, False
+        return False, None, False, False
 
     # dvdbackup -n <label> writes to tmp_dir/<label>/; fall back to tmp_dir root.
     source_dir = tmp_dir / disc_label
@@ -1254,13 +1259,13 @@ def _action_dvdbackup_from_image(
         output_bytes_path=iso_path,
     )
     if was_cancelled2:
-        return False, None, False
+        return False, None, False, False
     if rc2 != 0:
         _write_log_line(log_file, f"ERROR: mkisofs failed (rc={rc2})")
-        return False, None, False
+        return False, None, False, True  # dvdbackup ok, mkisofs failed
     if not iso_path.exists() or iso_path.stat().st_size == 0:
         _write_log_line(log_file, "ERROR: mkisofs produced no output file")
-        return False, None, False
+        return False, None, False, True  # dvdbackup ok, mkisofs failed
 
     _update_output_bytes(run_id, iso_path, session_factory)
 
@@ -1293,7 +1298,7 @@ def _action_dvdbackup_from_image(
         except Exception as exc:
             _write_log_line(log_file, f"Warning: fingerprint check failed: {exc}")
 
-    return True, iso_path, fp_mismatch
+    return True, iso_path, fp_mismatch, False
 
 
 def _action_make_iso_and_replace(
@@ -1308,11 +1313,13 @@ def _action_make_iso_and_replace(
     session_factory,
     cancelled: threading.Event,
     cfg: dict,
+    device_path: str | None = None,
 ) -> bool:
     """Decrypt ddrescue image → ISO via dvdbackup+mkisofs, then replace the existing rip.
 
     Steps:
       1. Decrypt image (dvdbackup) and pack ISO (mkisofs).
+         If mkisofs fails and device_path is set, falls back to MakeMKV from disc.
       2. Write ddrescue_unreadable_bytes from mapfile; determine quality.
       3. Copy new ISO to dvd_store/raw/<disc_id>/ on the datastore.
       4. Invalidate existing encode jobs, delete old ISO, update Disc fields,
@@ -1347,23 +1354,48 @@ def _action_make_iso_and_replace(
             pass
 
     _write_log_line(log_file, "Step 1/5: Decrypting and building ISO (dvdbackup + mkisofs)…")
-    ok, iso_path_result, fp_mismatch = _action_dvdbackup_from_image(
+    ok, iso_path_result, fp_mismatch, mkisofs_failed = _action_dvdbackup_from_image(
         run_id, disc_id, img_path, work_folder, iso_path,
         disc, log_file, session_factory, cancelled,
     )
+    use_makemkv_method = False
     if not ok:
-        return False
-    _write_log_line(log_file, "Step 1/5: Done.")
+        if mkisofs_failed and device_path:
+            # dvdbackup succeeded but mkisofs failed (e.g. structure-protected disc).
+            # Fall back to MakeMKV backup from the drive.
+            _write_log_line(
+                log_file,
+                "Step 1/5: mkisofs failed — trying MakeMKV backup from disc…",
+            )
+            _refresh_db_log(run_id, Path(log_file.name), session_factory)
+            ok, iso_path_result, fp_mismatch = _action_makemkv(
+                run_id, "disc", device_path, iso_path, work_folder,
+                disc, log_file, session_factory, cancelled, cfg,
+            )
+            if not ok:
+                return False
+            use_makemkv_method = True
+            _write_log_line(log_file, "Step 1/5: MakeMKV backup complete.")
+        else:
+            return False
+    else:
+        _write_log_line(log_file, "Step 1/5: Done.")
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
-    # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
-    unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
-    rip_quality = "clean" if unreadable == 0 else "rescued"
-    if unreadable is None:
-        _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
-        rip_quality = "rescued"
-    _write_log_line(log_file, f"  ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
+    # MakeMKV fallback: ISO came directly from disc with no unread ddrescue sectors.
+    if use_makemkv_method:
+        rip_quality = "clean"
+        unreadable = 0
+        _write_log_line(log_file, "  MakeMKV direct backup — rip_quality=clean, unreadable=0")
+    else:
+        # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
+        unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+        rip_quality = "clean" if unreadable == 0 else "rescued"
+        if unreadable is None:
+            _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
+            rip_quality = "rescued"
+        _write_log_line(log_file, f"  ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
     _write_log_line(log_file, "Step 2/5: Done.")
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
@@ -1435,6 +1467,11 @@ def _action_make_iso_and_replace(
     _write_log_line(log_file, "Step 3/5: Done.")
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
+    # Analyze main-title loss using mapfile + installed ISO.
+    # For MakeMKV fallback, map_path may be absent — analysis skips gracefully.
+    _write_main_title_unreadable(run_id, map_path, dest_iso, session_factory, log_file)
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
+
     _write_log_line(log_file, "Step 4/5: Updating disc record and queuing encodes…")
     sess = session_factory()
     try:
@@ -1446,7 +1483,7 @@ def _action_make_iso_and_replace(
         relative_path = str(dest_dir.relative_to(Path(datastore_root)))
         disc_row.raw_path = relative_path
         disc_row.rip_quality = rip_quality
-        disc_row.rip_method = "ddrescue"
+        disc_row.rip_method = "makemkv" if use_makemkv_method else "ddrescue"
         disc_row.status = DiscStatus.ripped
         disc_row.error_message = None
         disc_row.needs_rerip = False
@@ -1604,6 +1641,9 @@ def _run_css_unlock_summary(
             m = re.match(r'^CINFO:28,0,"(.*)"', line)
             if m:
                 vol_label = m.group(1)
+    # MakeMKV reports "UNDEFINED" for some discs; fall back to volume label.
+    if disc_name.upper() == "UNDEFINED":
+        disc_name = ""
     display_name = disc_name or vol_label
 
     if result.returncode != 0:
@@ -1620,6 +1660,77 @@ def _run_css_unlock_summary(
     return True
 
 
+def _stream_subprocess_with_stall(
+    run_id: int,
+    cmd: list,
+    log_file,
+    session_factory,
+    cancelled: threading.Event,
+    img_path: Path,
+    map_path: Path,
+    stall_minutes: int,
+) -> tuple[int, bool, bool]:
+    """Run _stream_subprocess with an auto-stop stall monitor.
+
+    If rescued bytes from the mapfile do not increase for stall_minutes, the
+    monitor sends SIGINT to ddrescue (which saves the mapfile cleanly), logs
+    a "Stopped" line, and sets the stall flag.
+
+    Returns (returncode, was_cancelled, stall_stopped).
+    stall_stopped=True means the run was stopped due to the stall timeout
+    (not an error — treat the pass as done so the caller continues).
+    """
+    stall_triggered = threading.Event()
+    monitor_stop = threading.Event()
+
+    def _monitor():
+        last_rescued: int | None = None
+        last_increase_time = time.time()
+        while not monitor_stop.is_set():
+            monitor_stop.wait(60)  # poll every 60 seconds
+            if monitor_stop.is_set():
+                break
+            info = _parse_mapfile(map_path)
+            if info is None:
+                continue
+            current = info["rescued_bytes"]
+            if last_rescued is None or current > last_rescued:
+                last_rescued = current
+                last_increase_time = time.time()
+            else:
+                elapsed = time.time() - last_increase_time
+                if elapsed >= stall_minutes * 60:
+                    with _active_lock:
+                        entry = _active.get(run_id)
+                        proc = entry["proc"] if entry else None
+                    if proc and proc.poll() is None:
+                        _write_log_line(
+                            log_file,
+                            f"\nStopped: no successful read for {stall_minutes} min",
+                        )
+                        try:
+                            proc.send_signal(signal.SIGINT)
+                        except Exception as exc:
+                            logger.warning(
+                                "Stall monitor (run %s): SIGINT failed: %s", run_id, exc
+                            )
+                    stall_triggered.set()
+                    break
+
+    t = threading.Thread(target=_monitor, daemon=True)
+    t.start()
+    try:
+        rc, was_cancelled = _stream_subprocess(
+            run_id, cmd, log_file, session_factory, cancelled,
+            output_bytes_path=img_path, map_path=map_path,
+        )
+    finally:
+        monitor_stop.set()
+        t.join(timeout=5)
+
+    return rc, was_cancelled, stall_triggered.is_set()
+
+
 def _action_ddrescue(
     run_id: int,
     device_path: str,
@@ -1630,6 +1741,7 @@ def _action_ddrescue(
     session_factory,
     cancelled: threading.Event,
     is_new_drive: bool = False,
+    cfg: dict | None = None,
 ) -> bool:
     """CSS unlock + two-pass ddrescue (fast copy + scrape, no retries).
 
@@ -1646,7 +1758,13 @@ def _action_ddrescue(
     --mapfile-interval=10 keeps the mapfile fresh for the progress panel.
     ddrescue_unreadable_bytes is written on success, failure, AND cancellation
     so drive pills always show the real figure.
+
+    cfg: when provided, reads rescue.stall_stop_minutes (default 30) to auto-
+    stop ddrescue if no bytes are recovered within that period.
     """
+    stall_minutes = int(
+        (cfg or {}).get("rescue", {}).get("stall_stop_minutes", 30)
+    )
     # CSS unlock via MakeMKV drive info scan (output captured; only a summary
     # line goes to the display log — full robot output in a side file).
     disc_idx = None
@@ -1683,28 +1801,36 @@ def _action_ddrescue(
     finally:
         _sess.close()
 
+    # Snapshot whether the mapfile already exists before pass 1 overwrites/creates
+    # it. -M (--retrim) should only be used when failed areas in the mapfile came
+    # from a prior run in a different drive — not when pass 1 just created the file.
+    mapfile_preexisted = map_path.exists()
+
     _write_log_line(log_file, f"\n=== ddrescue pass 1 (fast copy) {device_path} -> {img_path} ===")
     cmd1 = [
         "ddrescue", "-b", "2048", "-n", "--mapfile-interval=10",
         str(device_path), str(img_path), str(map_path),
     ]
-    rc1, was_cancelled = _stream_subprocess(
+    rc1, was_cancelled, stall1 = _stream_subprocess_with_stall(
         run_id, cmd1, log_file, session_factory, cancelled,
-        output_bytes_path=img_path, map_path=map_path,
+        img_path, map_path, stall_minutes,
     )
     if was_cancelled:
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
     _run_ddrescuelog_summary(map_path, log_file)
-    if rc1 != 0:
+    if stall1:
+        _write_log_line(log_file, "Pass 1 stall-stopped — continuing to pass 2.")
+    elif rc1 != 0:
         _write_log_line(log_file, f"\nERROR: ddrescue pass 1 failed (rc={rc1})")
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
 
     # -M (--retrim) re-marks all '-' (confirmed-bad) sectors as non-scraped so
     # the new drive gets a chance to read areas the previous drive gave up on.
-    # Only add it when a mapfile already exists (prior-run data to re-examine).
-    use_retrim = is_new_drive and map_path.exists()
+    # Only use it when the mapfile existed BEFORE pass 1 (meaning it contains
+    # failure data from a prior run) AND this is a different drive than last time.
+    use_retrim = is_new_drive and mapfile_preexisted
     if use_retrim:
         _write_log_line(log_file, "New drive for this disc: re-trying all failed areas (-M --retrim)")
     else:
@@ -1717,22 +1843,162 @@ def _action_ddrescue(
         "--mapfile-interval=10",
         str(device_path), str(img_path), str(map_path),
     ]
-    rc2, was_cancelled2 = _stream_subprocess(
+    rc2, was_cancelled2, stall2 = _stream_subprocess_with_stall(
         run_id, cmd2, log_file, session_factory, cancelled,
-        output_bytes_path=img_path, map_path=map_path,
+        img_path, map_path, stall_minutes,
     )
     if was_cancelled2:
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
     _run_ddrescuelog_summary(map_path, log_file)
-    if rc2 != 0:
+    if stall2:
+        _write_log_line(log_file, "Pass 2 stall-stopped — ddrescue run complete.")
+    elif rc2 != 0:
         _write_log_line(log_file, f"\nERROR: ddrescue pass 2 failed (rc={rc2})")
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
         return False
 
     _write_log_line(log_file, f"ddrescue completed successfully (pass 1 rc={rc1}, pass 2 rc={rc2})")
     _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+    _write_main_title_unreadable(run_id, map_path, img_path, session_factory, log_file)
     return True
+
+
+def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
+    """Compute unread bytes inside the disc's main feature (largest VTS).
+
+    Returns:
+        None  — analysis failed (tool not available, image unreadable, etc.)
+        0     — main title intact (zero unread bytes in main feature)
+        N > 0 — N bytes of main feature are unread
+    """
+    import subprocess
+
+    # --- Step 1: unread extents from ddrescue mapfile ---
+    if not map_path.exists():
+        return None
+    try:
+        result = subprocess.run(
+            ["ddrescuelog", "-l-/", "-b", "2048", str(map_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            return None
+    except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
+        return None
+
+    unread_extents: list[tuple[int, int]] = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            pos = int(parts[0], 16) if parts[0].startswith("0x") else int(parts[0])
+            size_v = int(parts[1], 16) if parts[1].startswith("0x") else int(parts[1])
+            unread_extents.append((pos, pos + size_v))
+        except ValueError:
+            continue
+
+    if not unread_extents:
+        return 0  # no unread bytes at all
+
+    # --- Step 2: VOB extents from isoinfo ---
+    if not img_path.exists():
+        return None
+    try:
+        result = subprocess.run(
+            ["isoinfo", "-l", "-i", str(img_path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        if result.returncode != 0:
+            return None
+    except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
+        return None
+
+    # Parse: "   -r-xr-xr-x 1 0 0 SIZE DATE [LBA 00]  VTS_01_1.VOB;1"
+    # LBA is in bracket, size is decimal before date.
+    vob_extents: dict[int, list[tuple[int, int]]] = {}
+    for line in result.stdout.splitlines():
+        fname_m = re.search(r"VTS_(\d+)_\d+\.VOB", line, re.IGNORECASE)
+        if not fname_m:
+            continue
+        lba_m = re.search(r"\[\s*(\d+)\s+\w+\s*\]", line)
+        if not lba_m:
+            continue
+        # Find size: largest decimal number before date keywords
+        size_m = re.search(
+            r"\s(\d{4,})\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{4}-\d{2}-\d{2})",
+            line,
+        )
+        if not size_m:
+            continue
+        try:
+            vts_num = int(fname_m.group(1))
+            lba = int(lba_m.group(1))
+            vob_size = int(size_m.group(1))
+        except ValueError:
+            continue
+        start_byte = lba * 2048
+        end_byte = start_byte + vob_size
+        if vts_num not in vob_extents:
+            vob_extents[vts_num] = []
+        vob_extents[vts_num].append((start_byte, end_byte))
+
+    if not vob_extents:
+        return None
+
+    # --- Step 3: find main title (largest total VOB size) ---
+    vts_sizes = {
+        vts: sum(e - s for s, e in extents)
+        for vts, extents in vob_extents.items()
+    }
+    main_vts = max(vts_sizes, key=vts_sizes.get)
+    main_extents = vob_extents[main_vts]
+
+    # --- Step 4: intersect ---
+    total_lost = 0
+    for unread_start, unread_end in unread_extents:
+        for vob_start, vob_end in main_extents:
+            overlap_start = max(unread_start, vob_start)
+            overlap_end = min(unread_end, vob_end)
+            if overlap_start < overlap_end:
+                total_lost += overlap_end - overlap_start
+
+    return total_lost
+
+
+def _write_main_title_unreadable(
+    run_id: int,
+    map_path: Path,
+    img_path: Path,
+    session_factory,
+    log_file,
+) -> "int | None":
+    """Compute and persist main_title_unreadable_bytes for a rescue run."""
+    result = _analyze_main_title_loss(map_path, img_path)
+    if result is None:
+        _write_log_line(log_file, "(main-title analysis skipped — tool not available or image unreadable)")
+        return None
+
+    if result == 0:
+        _write_log_line(log_file, "Main title: intact (0 unread bytes in main feature)")
+    else:
+        _write_log_line(log_file, f"Main title: {result:,} unread bytes in main feature")
+
+    sess = session_factory()
+    try:
+        run = sess.get(RescueRun, run_id)
+        if run:
+            run.main_title_unreadable_bytes = result
+            sess.commit()
+    except Exception:
+        logger.warning("Could not write main_title_unreadable_bytes for run %s", run_id, exc_info=True)
+    finally:
+        sess.close()
+    return result
 
 
 def _build_iso_name(disc, catalog) -> str:

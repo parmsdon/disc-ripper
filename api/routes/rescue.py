@@ -211,6 +211,7 @@ def rescue_status():
                 "log": run.log or "",
                 "cancel_requested": run.cancel_requested,
                 "ddrescue_unreadable_bytes": run.ddrescue_unreadable_bytes,
+                "main_title_unreadable_bytes": run.main_title_unreadable_bytes,
                 "mapfile_total_bytes": run.mapfile_total_bytes,
                 "mapfile_rescued_bytes": run.mapfile_rescued_bytes,
                 "mapfile_bad_bytes": run.mapfile_bad_bytes,
@@ -273,6 +274,7 @@ def rescue_status():
                 if _ddr:
                     installed_rescue_unreadable_bytes = _ddr.ddrescue_unreadable_bytes
 
+        existing_main_title_unreadable_bytes = last_rip.main_title_unreadable_bytes if last_rip else None
         disc_data = {
             "id": disc.id,
             "temp_name": disc.temp_name,
@@ -282,6 +284,7 @@ def rescue_status():
             "status": disc.status.value,
             "unreadable_bytes": existing_rip_unreadable_bytes,
             "rip_method": existing_rip_method,
+            "main_title_unreadable_bytes": existing_main_title_unreadable_bytes,
         }
 
     # Drive history: per-drive most-recent ddrescue run with unreadable_bytes.
@@ -632,3 +635,47 @@ def rescue_clear_orphan(rf_id: int):
     session.commit()
     logger.info("Rescue orphan clear queued (folder=%s, run %s, env=%s)", rf.folder, run.id, env)
     return jsonify({"run_id": run.id, "status": "pending"}), 202
+
+
+@rescue_bp.route("/clear-all", methods=["POST"])
+def rescue_clear_all():
+    """Queue clear_files runs for every disc with rescue files (skips any with
+    an active run).  Returns the list of queued run_ids.
+    Refused if any disc has an active run."""
+    cfg = current_app.config["DISCRIPPER_CFG"]
+    env = cfg.get("environment", "dev")
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+
+    rescue_files = session.scalars(
+        select(RescueFile).where(RescueFile.env == env, RescueFile.disc_id.isnot(None))
+    ).all()
+    if not rescue_files:
+        return jsonify({"queued": [], "skipped": []}), 200
+
+    queued = []
+    skipped = []
+    for rf in rescue_files:
+        active = session.scalar(
+            select(func.count(RescueRun.id)).where(
+                RescueRun.disc_id == rf.disc_id,
+                RescueRun.status.in_(["pending", "running"]),
+            )
+        )
+        if active:
+            skipped.append(rf.disc_id)
+            continue
+        run = RescueRun(
+            disc_id=rf.disc_id,
+            drive_label=None,
+            action="clear_files",
+            status="pending",
+            env=env,
+            created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+        queued.append({"disc_id": rf.disc_id, "run_id": run.id})
+    session.commit()
+    logger.info("Rescue clear-all: queued %d, skipped %d (env=%s)", len(queued), len(skipped), env)
+    return jsonify({"queued": queued, "skipped": skipped}), 202

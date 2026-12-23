@@ -371,6 +371,9 @@ class RipJob(Base):
     # Sum of zero-filled bytes in the ISO (dvdbackup: padding N blocks × 2048;
     # MakeMKV: from failed-read log lines where measurable; NULL = unknown).
     unreadable_bytes  = Column(BigInteger, nullable=True)
+    # Subset of unreadable_bytes that fall inside the main-feature title set
+    # (largest total VOB size). NULL = analysis not done or failed; 0 = intact.
+    main_title_unreadable_bytes = Column(BigInteger, nullable=True)
 
     disc = relationship("Disc", back_populates="rip_jobs")
     drive = relationship("Drive", back_populates="rip_jobs")
@@ -472,6 +475,12 @@ class RescueRun(Base):
     # Rescued bytes from the mapfile at the START of this run (before pass 1).
     # Computed delta = mapfile_rescued_bytes - rescued_bytes_start = "this run's gain".
     rescued_bytes_start = Column(BigInteger, nullable=True)
+
+    # Bytes of unread sectors that fall inside the main-feature title set.
+    # Determined after each ddrescue pass and each make_iso_and_replace by
+    # intersecting the ddrescue mapfile unread extents with VOB extents from isoinfo.
+    # NULL = not yet analyzed or analysis failed; 0 = main title intact.
+    main_title_unreadable_bytes = Column(BigInteger, nullable=True)
 
     # For delete-disc clear_files: folder path relative to rescue_dir when the
     # disc row is deleted before the worker executes the run.

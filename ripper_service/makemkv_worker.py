@@ -61,12 +61,18 @@ def detect_dirty_makemkv(log_text: str) -> bool:
     return False
 
 
+_FIND_INDEX_RETRIES = 3
+_FIND_INDEX_RETRY_DELAY = 5  # seconds between retries
+
+
 def find_disc_index(device_path: str) -> int | None:
     """
     Return the makemkvcon drive index for device_path (realpath resolved).
     Runs "makemkvcon -r info disc:9999" and parses DRV lines.
     DRV format: DRV:<idx>,<type>,<flags>,<drive_flag>,"<label>","<vol_id>","<device>"
-    Returns None on any error or if the device is not found.
+    Retries up to _FIND_INDEX_RETRIES times with _FIND_INDEX_RETRY_DELAY sleep
+    to handle timing races where the drive isn't listed yet.
+    Returns None on any error or if the device is not found after all retries.
     """
     try:
         real_dev = subprocess.check_output(
@@ -76,42 +82,55 @@ def find_disc_index(device_path: str) -> int | None:
         logger.warning("find_disc_index: realpath(%s) failed: %s", device_path, exc)
         return None
 
-    try:
-        result = subprocess.run(
-            ["makemkvcon", "-r", "info", "disc:9999"],
-            capture_output=True, text=True, timeout=_FIND_INDEX_TIMEOUT,
-        )
-        output = result.stdout + result.stderr
-    except FileNotFoundError:
-        logger.error("makemkvcon not found — is MakeMKV installed?")
-        return None
-    except subprocess.TimeoutExpired:
-        logger.error("makemkvcon info timed out after %ds", _FIND_INDEX_TIMEOUT)
-        return None
-    except Exception as exc:
-        logger.error("makemkvcon info failed: %s", exc)
-        return None
+    for attempt in range(1, _FIND_INDEX_RETRIES + 1):
+        try:
+            result = subprocess.run(
+                ["makemkvcon", "-r", "info", "disc:9999"],
+                capture_output=True, text=True, timeout=_FIND_INDEX_TIMEOUT,
+            )
+            output = result.stdout + result.stderr
+        except FileNotFoundError:
+            logger.error("makemkvcon not found — is MakeMKV installed?")
+            return None
+        except subprocess.TimeoutExpired:
+            logger.error("makemkvcon info timed out after %ds (attempt %d/%d)",
+                         _FIND_INDEX_TIMEOUT, attempt, _FIND_INDEX_RETRIES)
+            if attempt < _FIND_INDEX_RETRIES:
+                time.sleep(_FIND_INDEX_RETRY_DELAY)
+                continue
+            return None
+        except Exception as exc:
+            logger.error("makemkvcon info failed: %s", exc)
+            return None
 
-    for line in output.splitlines():
-        if not line.startswith("DRV:"):
-            continue
-        # DRV:<idx>,<type>,<flags>,<drive_flag>,"<label>","<vol_id>","<device>"
-        # Split on comma, strip quotes from string fields.
-        parts = line[4:].split(",")
-        if len(parts) < 7:
-            continue
-        idx_str = parts[0]
-        dev_field = parts[6].strip().strip('"')
-        if dev_field == real_dev:
-            try:
-                return int(idx_str)
-            except ValueError:
-                logger.warning("Could not parse DRV index from %r", line)
-                return None
+        for line in output.splitlines():
+            if not line.startswith("DRV:"):
+                continue
+            # DRV:<idx>,<type>,<flags>,<drive_flag>,"<label>","<vol_id>","<device>"
+            # Split on comma, strip quotes from string fields.
+            parts = line[4:].split(",")
+            if len(parts) < 7:
+                continue
+            idx_str = parts[0]
+            dev_field = parts[6].strip().strip('"')
+            if dev_field == real_dev:
+                try:
+                    return int(idx_str)
+                except ValueError:
+                    logger.warning("Could not parse DRV index from %r", line)
+                    return None
+
+        if attempt < _FIND_INDEX_RETRIES:
+            logger.warning(
+                "find_disc_index: device %s (real: %s) not found in DRV output "
+                "(attempt %d/%d); retrying in %ds",
+                device_path, real_dev, attempt, _FIND_INDEX_RETRIES, _FIND_INDEX_RETRY_DELAY,
+            )
+            time.sleep(_FIND_INDEX_RETRY_DELAY)
 
     logger.warning(
-        "find_disc_index: device %s (real: %s) not found in DRV output",
-        device_path, real_dev,
+        "find_disc_index: device %s (real: %s) not found in DRV output after %d attempts",
+        device_path, real_dev, _FIND_INDEX_RETRIES,
     )
     return None
 

@@ -258,20 +258,25 @@ def dvd_catalogue():
         partition_by=RipJob.disc_id,
         order_by=RipJob.created_at.desc(),
     ).label("rn")
-    _rj_sub = select(RipJob.disc_id, RipJob.unreadable_bytes, _rj_rn).where(
+    _rj_sub = select(
+        RipJob.disc_id, RipJob.unreadable_bytes, RipJob.main_title_unreadable_bytes, _rj_rn,
+    ).where(
         RipJob.status.in_([JobStatus.done, JobStatus.error]),
         RipJob.disc_id.isnot(None),
     ).subquery()
-    _disc_unreadable: dict = dict(session.execute(
-        select(_rj_sub.c.disc_id, _rj_sub.c.unreadable_bytes)
+    _rj_rows = session.execute(
+        select(_rj_sub.c.disc_id, _rj_sub.c.unreadable_bytes, _rj_sub.c.main_title_unreadable_bytes)
         .where(_rj_sub.c.rn == 1)
-    ).all())
+    ).all()
+    _disc_unreadable: dict = {r.disc_id: r.unreadable_bytes for r in _rj_rows}
+    _disc_main_title_unreadable: dict = {r.disc_id: r.main_title_unreadable_bytes for r in _rj_rows}
 
     # For rescued discs: find the ddrescue run that fed the installed ISO.
     # Same logic as _should_replace_rescued in job_starter.py:
     # most-recent done make_iso_and_replace run, then the most-recent ddrescue
     # run created before that make_iso run.
     _rescue_unreadable: dict = {}
+    _rescue_main_title_unreadable: dict = {}
     _make_iso_rows = session.execute(
         select(RescueRun.disc_id, func.max(RescueRun.created_at).label("mi_at"))
         .where(
@@ -295,6 +300,7 @@ def dvd_catalogue():
         ).first()
         if _rescue_run is not None:
             _rescue_unreadable[_mi_row.disc_id] = _rescue_run.ddrescue_unreadable_bytes
+            _rescue_main_title_unreadable[_mi_row.disc_id] = _rescue_run.main_title_unreadable_bytes
 
     def _disc_fields(disc):
         rf = _rescue_files.get(disc.id)
@@ -313,6 +319,11 @@ def dvd_catalogue():
                 _rescue_unreadable.get(disc.id)
                 if disc.rip_quality == "rescued"
                 else _disc_unreadable.get(disc.id)
+            ),
+            "disc_main_title_unreadable_bytes": (
+                _rescue_main_title_unreadable.get(disc.id)
+                if disc.rip_quality == "rescued"
+                else _disc_main_title_unreadable.get(disc.id)
             ),
             "disc_rescue_file": {
                 "id": rf.id,
@@ -384,7 +395,8 @@ def dvd_catalogue():
                 "disc_volume_label": None, "disc_ripped_at": None,
                 "disc_rip_quality": None, "disc_status": None,
                 "disc_rip_method": None, "disc_rip_reason": None, "disc_imported": False,
-                "disc_unreadable_bytes": None, "disc_rescue_file": None,
+                "disc_unreadable_bytes": None, "disc_main_title_unreadable_bytes": None,
+                "disc_rescue_file": None,
             })
 
     # ── unmatched_rip rows: DVD discs with no catalog entry ───────────────────

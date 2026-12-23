@@ -179,7 +179,7 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     mapfile_updated_at: updatedAt,
     mapfile_rescued_at: rescuedAt,
     completed_at: completedAt,
-    output_bytes, ddrescue_unreadable_bytes,
+    output_bytes, ddrescue_unreadable_bytes, main_title_unreadable_bytes,
     rescued_bytes_start: rescuedStart,
     action, status,
   } = run;
@@ -324,9 +324,19 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
         {comparisonEl && <div style={{ marginTop: 4 }}>{comparisonEl}</div>}
         {isDone && ddrescue_unreadable_bytes != null && (
           <div style={{ marginTop: 4, fontWeight: 600, color: ddrescue_unreadable_bytes > 0 ? "var(--error)" : "var(--good)" }}>
-            {ddrescue_unreadable_bytes > 0
-              ? `${fmtBytesShort(ddrescue_unreadable_bytes)} unread so far (try another drive)`
-              : "Fully recovered — no bad sectors"}
+            {ddrescue_unreadable_bytes > 0 ? (
+              <>
+                {`Unread: ${fmtBytesShort(ddrescue_unreadable_bytes)}`}
+                {main_title_unreadable_bytes != null && (
+                  <span style={{ fontWeight: 400, color: main_title_unreadable_bytes > 0 ? "var(--error)" : "var(--text)" }}>
+                    {main_title_unreadable_bytes > 0
+                      ? ` · ${fmtBytesShort(main_title_unreadable_bytes)} in main title`
+                      : " · main title intact"}
+                  </span>
+                )}
+                {main_title_unreadable_bytes == null && <span className="catalogue-dim"> · (try another drive)</span>}
+              </>
+            ) : "Fully recovered — no bad sectors"}
           </div>
         )}
       </div>

@@ -131,6 +131,12 @@ export default function Audit() {
   const clearingRescueOrphanIdsRef = useRef(new Set());
   const [clearingRescueStaleIds,  setClearingRescueStaleIds]  = useState(new Set());
   const clearingRescueStaleIdsRef  = useRef(new Set());
+  // Rescue files list (item 8) state
+  const [confirmRescueFile,   setConfirmRescueFile]   = useState(null); // disc_id | null
+  const [confirmClearAll,     setConfirmClearAll]      = useState(false);
+  const [clearingRescueFileIds, setClearingRescueFileIds] = useState(new Set());
+  const clearingRescueFileIdsRef = useRef(new Set());
+  const [clearingAllRescue,   setClearingAllRescue]    = useState(false);
 
   function computeOpen(d) {
     const keys = new Set();
@@ -154,6 +160,7 @@ export default function Audit() {
     if (d.catalog?.duplicate_needs_review?.length > 0) keys.add("catalog-dups");
     if (d.rescue?.orphaned_folders?.length > 0)        keys.add("rescue-orphans");
     if (d.rescue?.stale_files?.length > 0)             keys.add("rescue-stale");
+    if (d.rescue?.files_with_discs?.length > 0)        keys.add("rescue-files");
     return keys;
   }
 
@@ -169,7 +176,7 @@ export default function Audit() {
   useEffect(() => { runAudit(); }, [runAudit]);
 
   // Poll audit while any rescue clears are in-flight.
-  const _totalClearing = clearingRescueOrphanIds.size + clearingRescueStaleIds.size;
+  const _totalClearing = clearingRescueOrphanIds.size + clearingRescueStaleIds.size + clearingRescueFileIds.size + (clearingAllRescue ? 1 : 0);
   useEffect(() => {
     if (_totalClearing === 0) return;
     const id = setInterval(() => runAudit(), 2000);
@@ -197,7 +204,22 @@ export default function Audit() {
       clearingRescueStaleIdsRef.current = next;
       setClearingRescueStaleIds(next);
     }
-  }, [data]);
+    const clearingF = clearingRescueFileIdsRef.current;
+    if (clearingF.size > 0) {
+      const curFileIds = new Set((data?.rescue?.files_with_discs ?? []).map((r) => r.disc_id));
+      const doneF = [...clearingF].filter((id) => !curFileIds.has(id));
+      if (doneF.length > 0) {
+        const next = new Set(clearingF);
+        doneF.forEach((id) => next.delete(id));
+        clearingRescueFileIdsRef.current = next;
+        setClearingRescueFileIds(next);
+      }
+    }
+    if (clearingAllRescue) {
+      const stillAny = (data?.rescue?.files_with_discs ?? []).length > 0;
+      if (!stillAny) setClearingAllRescue(false);
+    }
+  }, [data, clearingAllRescue]);
 
   function toggle(key) {
     setOpenChecks((prev) => {
@@ -239,6 +261,27 @@ export default function Audit() {
         clearingRescueStaleIdsRef.current = without;
         setClearingRescueStaleIds(without);
       });
+  }
+
+  function handleRescueFileConfirmed() {
+    const discId = confirmRescueFile;
+    setConfirmRescueFile(null);
+    const withId = new Set(clearingRescueFileIdsRef.current);
+    withId.add(discId);
+    clearingRescueFileIdsRef.current = withId;
+    setClearingRescueFileIds(withId);
+    api.rescueClearForDisc(discId).catch(() => {
+      const without = new Set(clearingRescueFileIdsRef.current);
+      without.delete(discId);
+      clearingRescueFileIdsRef.current = without;
+      setClearingRescueFileIds(without);
+    });
+  }
+
+  function handleClearAllConfirmed() {
+    setConfirmClearAll(false);
+    setClearingAllRescue(true);
+    api.rescueClearAll().catch(() => setClearingAllRescue(false));
   }
 
   async function handleDvdJobs()      { await dvdJobs.run();      runAudit(); }
@@ -688,6 +731,39 @@ export default function Audit() {
             ])} />
         </CheckRow>
 
+        <CheckRow groupLabel="" name="All discs with rescue files"
+          count={rescue?.files_with_discs?.length}
+          open={o("rescue-files")} onToggle={tog("rescue-files")}
+          issueLabel="disc"
+          action={rescue?.files_with_discs?.length > 0 && (
+            <button
+              className="catalogue-delete-btn"
+              style={{ marginBottom: 6 }}
+              disabled={clearingAllRescue}
+              onClick={() => setConfirmClearAll(true)}
+            >
+              {clearingAllRescue ? "Clearing…" : `Clear all rescue files (${fmtBytes((rescue?.files_with_discs ?? []).reduce((s, r) => s + (r.total_bytes ?? 0), 0))})`}
+            </button>
+          )}>
+          <IssueTable columns={["Disc", "Quality", "Size", "Last run", "Action"]}
+            rows={(rescue?.files_with_discs ?? []).map((r) => [
+              `#${r.disc_id} ${r.disc_title}`,
+              r.disc_quality || "—",
+              fmtBytes(r.total_bytes),
+              r.last_run_at
+                ? new Date(r.last_run_at + (r.last_run_at.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {
+                    day: "numeric", month: "short", year: "numeric",
+                    hour: "2-digit", minute: "2-digit",
+                  })
+                : "—",
+              r.run_in_progress
+                ? <span key="a" style={{ opacity: 0.6, fontSize: 12 }}>run in progress</span>
+                : clearingRescueFileIds.has(r.disc_id)
+                  ? <span key="a" className="catalogue-clearing" style={{ opacity: 0.6, fontSize: 12 }}>clearing…</span>
+                  : <button key="a" className="catalogue-delete-btn" onClick={() => setConfirmRescueFile(r.disc_id)}>Clear</button>,
+            ])} />
+        </CheckRow>
+
         {/* ── Import (informational) ── */}
         {imp && (
           <div className="audit-check-card audit-check-card--group-start">
@@ -748,6 +824,36 @@ export default function Audit() {
             destructive
             onConfirm={handleRescueStaleConfirmed}
             onCancel={() => setConfirmRescueStale(null)}
+          />
+        );
+      })()}
+
+      {confirmRescueFile !== null && (() => {
+        const r = rescue?.files_with_discs?.find((x) => x.disc_id === confirmRescueFile);
+        return (
+          <ConfirmDialog
+            title="Clear rescue files"
+            message={`Delete rescue files for #${r?.disc_id} ${r?.disc_title ?? ""}${r?.total_bytes != null ? ` (${fmtBytes(r.total_bytes)})` : ""}? Rescue progress will be lost.`}
+            confirmLabel="Delete"
+            destructive
+            onConfirm={handleRescueFileConfirmed}
+            onCancel={() => setConfirmRescueFile(null)}
+          />
+        );
+      })()}
+
+      {confirmClearAll && (() => {
+        const total = (rescue?.files_with_discs ?? []).reduce((s, r) => s + (r.total_bytes ?? 0), 0);
+        const count = (rescue?.files_with_discs ?? []).length;
+        const inProgress = (rescue?.files_with_discs ?? []).filter((r) => r.run_in_progress).length;
+        return (
+          <ConfirmDialog
+            title="Clear all rescue files"
+            message={`Delete rescue files for all ${count} disc${count !== 1 ? "s" : ""} (${fmtBytes(total)} total)?${inProgress > 0 ? ` ${inProgress} disc${inProgress !== 1 ? "s" : ""} with an active run will be skipped.` : ""} Rescue progress will be lost.`}
+            confirmLabel="Delete all"
+            destructive
+            onConfirm={handleClearAllConfirmed}
+            onCancel={() => setConfirmClearAll(false)}
           />
         );
       })()}
