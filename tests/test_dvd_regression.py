@@ -5973,3 +5973,377 @@ def test_keep_best_clean_replaces_dirty(db, _encode_profile_id):
         f"installed_rip_job_id must point to new clean job; "
         f"got {disc_after.installed_rip_job_id!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 119: rescue status returns rescue_main_title_unreadable_bytes from best run
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_rescue_main_title_unreadable_bytes(flask_client):
+    """/api/rescue/status must return rescue_main_title_unreadable_bytes from
+    the best completed ddrescue run (the one with the fewest unreadable bytes),
+    and rescue_latest_ddrescue with mapfile data from the most recent non-cleared run.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test119", label="Drive 119", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-119", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    t0 = naive_utcnow()
+    t1 = naive_utcnow()
+
+    # First ddrescue run: more bytes, main-title 50 MB.
+    run1 = RescueRun(
+        disc_id=disc.id, drive_label="Drive 119",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=200_000_000,
+        main_title_unreadable_bytes=50_000_000,
+        mapfile_total_bytes=4_700_000_000,
+        mapfile_rescued_bytes=4_500_000_000,
+        mapfile_bad_bytes=200_000_000,
+        created_at=t0,
+    )
+    session.add(run1)
+    session.flush()
+
+    # Second ddrescue run: fewer bytes (better), main-title 30 MB — this is best.
+    run2 = RescueRun(
+        disc_id=disc.id, drive_label="Drive 119b",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=140_000_000,
+        main_title_unreadable_bytes=30_000_000,
+        mapfile_total_bytes=4_700_000_000,
+        mapfile_rescued_bytes=4_560_000_000,
+        mapfile_bad_bytes=140_000_000,
+        created_at=t1,
+    )
+    session.add(run2)
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test119"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert data.get("rescue_unreadable_bytes") == 140_000_000, (
+        f"rescue_unreadable_bytes must be from the best run; got {data.get('rescue_unreadable_bytes')!r}"
+    )
+    assert data.get("rescue_main_title_unreadable_bytes") == 30_000_000, (
+        f"rescue_main_title_unreadable_bytes must be from the best run (140 MB, MT 30 MB); "
+        f"got {data.get('rescue_main_title_unreadable_bytes')!r}"
+    )
+    latest = data.get("rescue_latest_ddrescue")
+    assert latest is not None, "rescue_latest_ddrescue must be present"
+    assert latest["id"] == run2.id, (
+        f"rescue_latest_ddrescue must be the most recent run (run2); got id={latest.get('id')!r}"
+    )
+    assert latest["mapfile_total_bytes"] == 4_700_000_000, (
+        f"rescue_latest_ddrescue.mapfile_total_bytes mismatch: {latest.get('mapfile_total_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 120: rescue status returns installed_rescue_main_title_unreadable_bytes
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_installed_rescue_main_title(flask_client):
+    """/api/rescue/status must return installed_rescue_main_title_unreadable_bytes
+    for rescued discs. If the ddrescue run has a main_title figure use that;
+    if not, fall back to the make_iso run's figure.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test120", label="Drive 120", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-120", quality="rescued")
+    disc.status = DiscStatus.ripped
+
+    t0 = naive_utcnow()
+
+    # ddrescue run with main-title figure.
+    ddr = RescueRun(
+        disc_id=disc.id, drive_label="Drive 120",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=14_564_352,
+        main_title_unreadable_bytes=0,  # main title intact
+        created_at=t0,
+    )
+    session.add(ddr)
+    session.flush()
+
+    mi = RescueRun(
+        disc_id=disc.id,
+        action="make_iso_and_replace", status="done", env="dev",
+        created_at=naive_utcnow(),
+    )
+    session.add(mi)
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test120"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert data.get("installed_rescue_unreadable_bytes") == 14_564_352, (
+        f"installed_rescue_unreadable_bytes mismatch: {data.get('installed_rescue_unreadable_bytes')!r}"
+    )
+    assert data.get("installed_rescue_main_title_unreadable_bytes") == 0, (
+        f"installed_rescue_main_title_unreadable_bytes must be 0 (main title intact); "
+        f"got {data.get('installed_rescue_main_title_unreadable_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 121: rescue_latest_ddrescue shown when current_run is make_iso
+# ---------------------------------------------------------------------------
+
+def test_rescue_latest_ddrescue_when_make_iso_running(flask_client):
+    """/api/rescue/status must include rescue_latest_ddrescue when the
+    current_run is make_iso_and_replace, so the UI can show the rescue
+    summary panel separately from the Make ISO step list.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test121", label="Drive 121", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-121", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    t0 = naive_utcnow()
+
+    # Completed ddrescue run with mapfile data.
+    ddr = RescueRun(
+        disc_id=disc.id, drive_label="Drive 121",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=100_000_000,
+        main_title_unreadable_bytes=80_000_000,
+        mapfile_total_bytes=4_700_000_000,
+        mapfile_rescued_bytes=4_600_000_000,
+        mapfile_bad_bytes=100_000_000,
+        created_at=t0,
+    )
+    session.add(ddr)
+    session.flush()
+
+    # make_iso_and_replace is now running.
+    mi = RescueRun(
+        disc_id=disc.id,
+        action="make_iso_and_replace", status="running", env="dev",
+        created_at=naive_utcnow(),
+    )
+    session.add(mi)
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test121"),
+                     ("ripper_rescue_free_gb", "50"),
+                     ("ripper_rescue_img", f"/tmp/rescue_test121/{disc.id}-fp-121/{disc.id}.img"),
+                     ("ripper_rescue_img_bytes", "4700000000")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    # current_run must be the make_iso run.
+    assert data.get("current_run", {}).get("action") == "make_iso_and_replace", (
+        f"current_run.action must be make_iso_and_replace; got {data.get('current_run')!r}"
+    )
+    latest = data.get("rescue_latest_ddrescue")
+    assert latest is not None, "rescue_latest_ddrescue must be present when current_run is make_iso"
+    assert latest["id"] == ddr.id, (
+        f"rescue_latest_ddrescue must be the ddrescue run; got id={latest.get('id')!r}"
+    )
+    assert latest["main_title_unreadable_bytes"] == 80_000_000, (
+        f"rescue_latest_ddrescue.main_title_unreadable_bytes mismatch: {latest.get('main_title_unreadable_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 122: catalogue rescued disc falls back to make_iso main_title when ddrescue has none
+# ---------------------------------------------------------------------------
+
+def test_catalogue_rescue_main_title_fallback_to_make_iso(flask_client):
+    """For a rescued disc in the catalogue, if the ddrescue run before make_iso
+    has no main_title_unreadable_bytes, fall back to the make_iso run's figure.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test122", label="Drive 122", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-122", quality="rescued")
+    disc.status = DiscStatus.ripped
+
+    t0 = naive_utcnow()
+
+    # ddrescue run with no main_title figure.
+    ddr = RescueRun(
+        disc_id=disc.id, drive_label="Drive 122",
+        action="ddrescue", status="done", env="dev",
+        ddrescue_unreadable_bytes=14_564_352,
+        main_title_unreadable_bytes=None,
+        created_at=t0,
+    )
+    session.add(ddr)
+    session.flush()
+
+    # make_iso run with main_title populated (by backfill or worker).
+    mi = RescueRun(
+        disc_id=disc.id,
+        action="make_iso_and_replace", status="done", env="dev",
+        main_title_unreadable_bytes=0,  # main title intact
+        created_at=naive_utcnow(),
+    )
+    session.add(mi)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/catalog/dvd-catalogue")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    items = resp.get_json()
+    disc_row = next((x for x in items if x.get("disc_id") == disc.id), None)
+    assert disc_row is not None, (
+        f"Disc {disc.id} not found in catalogue; found disc_ids: "
+        f"{[x.get('disc_id') for x in items]}"
+    )
+
+    assert disc_row.get("disc_main_title_unreadable_bytes") == 0, (
+        f"disc_main_title_unreadable_bytes must fall back to make_iso's 0 when ddrescue has None; "
+        f"got {disc_row.get('disc_main_title_unreadable_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 123: cancelled ddrescue writes main_title_unreadable_bytes
+# ---------------------------------------------------------------------------
+
+def test_rescue_worker_cancelled_writes_main_title(tmp_path, db):
+    """_action_ddrescue must call _write_main_title_unreadable on cancel/fail paths.
+    Unit-test _write_main_title_unreadable directly with a mock mapfile + img.
+    """
+    import sys, types, threading, unittest.mock
+    from ripper_service import rescue_worker as mod
+
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s123")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+    run_id = run.id
+
+    # Create a minimal mapfile with no unread sectors (all rescued).
+    map_path = tmp_path / "disc.map"
+    # ddrescuelog format: comment, status char, then the blocks
+    # We'll just write a mapfile that ddrescuelog can parse (empty bad regions).
+    # _analyze_main_title_loss uses ddrescuelog -l-/ to find unread extents.
+    # With all sectors rescued, it should find 0 bytes unread.
+    # Create a tiny img file so _analyze_main_title_loss can run isoinfo on it.
+    img_path = tmp_path / "disc.img"
+    img_path.write_bytes(b"\x00" * 2048)  # 1-sector stub
+
+    log_path = tmp_path / "run.log"
+
+    # _write_log_line expects an open binary file object (the worker opens it with mode 'ab').
+    with open(log_path, "ab") as log_file:
+        # _write_main_title_unreadable is the function under test.
+        # It calls _analyze_main_title_loss which may fail if tools are absent; that's OK —
+        # the important thing is it doesn't raise, and it writes NULL gracefully.
+        with unittest.mock.patch.object(mod, "_analyze_main_title_loss", return_value=None):
+            mod._write_main_title_unreadable(run_id, map_path, img_path, factory, log_file)
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run_id)
+    # With None returned, the column stays NULL (no crash, no non-null write).
+    assert run_after.main_title_unreadable_bytes is None, (
+        "When analysis returns None, main_title_unreadable_bytes must remain NULL; "
+        f"got {run_after.main_title_unreadable_bytes!r}"
+    )
+
+    # Now test with a successful analysis (0 bytes unread = main title intact).
+    with open(log_path, "ab") as log_file:
+        with unittest.mock.patch.object(mod, "_analyze_main_title_loss", return_value=0):
+            mod._write_main_title_unreadable(run_id, map_path, img_path, factory, log_file)
+
+    session.expire_all()
+    run_after2 = session.get(RescueRun, run_id)
+    assert run_after2.main_title_unreadable_bytes == 0, (
+        "When analysis returns 0 (intact), main_title_unreadable_bytes must be 0; "
+        f"got {run_after2.main_title_unreadable_bytes!r}"
+    )

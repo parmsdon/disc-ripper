@@ -168,7 +168,7 @@ function DiscMap({ rescued, bad, untried, total }) {
 
 // ── Item 13: Progress panel ──────────────────────────────────────────────────
 
-function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
+function ProgressPanel({ run, existingUnreadable, existingMainTitle, startedAt, readRate }) {
   const {
     mapfile_total_bytes: total,
     mapfile_rescued_bytes: rescued,
@@ -224,34 +224,43 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
     const staleRed   = staleSecs != null && staleSecs > 900;
     const staleColor = staleRed ? "var(--error)" : staleAmber ? "var(--warn)" : null;
 
-    // Live comparison vs existing rip
+    // Live comparison vs existing rip.
+    // Use main-title bytes for comparison when both sides are known (more meaningful).
     let comparisonEl = null;
+    const useMT = existingMainTitle != null && main_title_unreadable_bytes != null;
     if (hasMap && isDone && ddrescue_unreadable_bytes != null) {
       if (existingUnreadable == null) {
         comparisonEl = <span className="catalogue-dim">No previous rip to compare</span>;
       } else if (existingUnreadable === 0) {
         comparisonEl = <span className="catalogue-dim">Previous rip was already clean</span>;
       } else {
-        const diff = existingUnreadable - ddrescue_unreadable_bytes;
+        const cmpNew = useMT ? main_title_unreadable_bytes : ddrescue_unreadable_bytes;
+        const cmpOld = useMT ? existingMainTitle : existingUnreadable;
+        const diff = cmpOld - cmpNew;
+        const mtNote = useMT ? " (main title)" : "";
         if (diff > 0) {
-          comparisonEl = <span style={{ color: "var(--good)", fontWeight: 600 }}>✓ {fmtBytesShort(diff)} better than existing rip</span>;
+          comparisonEl = <span style={{ color: "var(--good)", fontWeight: 600 }}>✓ {fmtBytesShort(diff)} better than existing rip{mtNote}</span>;
         } else if (diff === 0) {
-          comparisonEl = <span className="catalogue-dim">Same as existing rip</span>;
+          comparisonEl = <span className="catalogue-dim">Same as existing rip{mtNote}</span>;
         } else {
-          comparisonEl = <span style={{ color: "var(--error)" }}>Worse than existing rip by {fmtBytesShort(-diff)}</span>;
+          comparisonEl = <span style={{ color: "var(--error)" }}>Worse than existing rip by {fmtBytesShort(-diff)}{mtNote}</span>;
         }
       }
     } else if (hasMap && (isActive || isFailed) && existingUnreadable != null) {
       // Current unreadable = untried + bad (sectors we know are bad plus those not yet read).
       const currentUnreadable = (untriedLeft ?? 0) + (bad ?? 0);
-      if (existingUnreadable == null) {
-        comparisonEl = <span className="catalogue-dim">No previous rip to compare</span>;
-      } else if (existingUnreadable === 0) {
+      if (existingUnreadable === 0) {
         comparisonEl = <span className="catalogue-dim">Previous rip was already clean</span>;
       } else {
-        const diff = existingUnreadable - currentUnreadable;
+        const cmpOld = useMT ? existingMainTitle : existingUnreadable;
+        const cmpNew = useMT ? (main_title_unreadable_bytes ?? currentUnreadable) : currentUnreadable;
+        const diff = cmpOld - cmpNew;
+        const mtNote = useMT ? " in main title" : "";
+        const existStr = useMT
+          ? `${fmtBytesShort(existingMainTitle)} in main title of existing rip`
+          : `${fmtBytesShort(existingUnreadable)} in existing rip`;
         if (diff > 0) {
-          comparisonEl = <span style={{ color: "var(--good)" }}>Already better: {fmtBytesShort(currentUnreadable)} unread vs {fmtBytesShort(existingUnreadable)} in existing rip</span>;
+          comparisonEl = <span style={{ color: "var(--good)" }}>Already better: {fmtBytesShort(cmpNew)}{mtNote} unread vs {existStr}</span>;
         } else if (diff === 0) {
           comparisonEl = <span className="catalogue-dim">Same as existing rip ({fmtBytesShort(existingUnreadable)})</span>;
         } else {
@@ -376,6 +385,55 @@ function ProgressPanel({ run, existingUnreadable, startedAt, readRate }) {
   }
 
   return null;
+}
+
+// ── Rescue summary panel (combined rescue state; shown separately from ProgressPanel) ──
+
+function RescueSummaryPanel({ latestDdrescue, rescueUnreadable, rescueMainTitleUnreadable }) {
+  if (!latestDdrescue) return null;
+  const { mapfile_total_bytes: total, mapfile_rescued_bytes: rescued,
+          mapfile_bad_bytes: bad, mapfile_untried_bytes: untried, status } = latestDdrescue;
+  const hasMap = total != null && total > 0;
+  const untriedLeft = hasMap ? (untried ?? (total - (rescued ?? 0) - (bad ?? 0))) : null;
+
+  const shownUnread = rescueUnreadable != null
+    ? rescueUnreadable
+    : (hasMap ? (untriedLeft ?? 0) + (bad ?? 0) : null);
+  if (shownUnread == null && !hasMap) return null;
+
+  const unreadStr = shownUnread != null ? fmtBytesShort(shownUnread) : null;
+  const mainTitleEl = rescueMainTitleUnreadable != null && unreadStr ? (
+    rescueMainTitleUnreadable > 0
+      ? <span style={{ fontWeight: 400, color: "var(--error)" }}> · {fmtBytesShort(rescueMainTitleUnreadable)} in main title</span>
+      : <span style={{ fontWeight: 400, color: "var(--text)" }}> · main title intact</span>
+  ) : null;
+
+  const rescuedPct = hasMap && rescued != null ? Math.floor((rescued / total) * 1000) / 10 : null;
+  const badPct = hasMap && bad != null ? (bad / total) * 100 : null;
+  const isFailed = status === "failed" || status === "cancelled" || status === "interrupted";
+
+  return (
+    <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
+      {unreadStr != null && (
+        <div style={{ fontWeight: 600, color: shownUnread > 0 ? "var(--error)" : "var(--good)", marginBottom: hasMap ? 4 : 0 }}>
+          {shownUnread > 0 ? (<>{`Rescue: ${unreadStr} unread`}{mainTitleEl}</>) : "Rescue: fully recovered — no bad sectors"}
+        </div>
+      )}
+      {hasMap && (
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
+          {rescued != null && (
+            <span style={{ color: "var(--good)" }}>
+              Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
+            </span>
+          )}
+          {untriedLeft > 0 && <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>}
+          {bad > 0 && <span style={{ color: "var(--error)" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>}
+          {isFailed && <span style={{ color: "var(--error)", fontWeight: 600 }}>Run {status}</span>}
+        </div>
+      )}
+      {hasMap && <DiscMap rescued={rescued ?? 0} bad={bad ?? 0} untried={untriedLeft ?? 0} total={total} />}
+    </div>
+  );
 }
 
 // ── Main component ───────────────────────────────────────────────────────────
@@ -559,10 +617,11 @@ export default function Rescue() {
     rescue_dir_total_bytes, rescue_dir_free_bytes,
     rescue_files_total_bytes, rescue_files_disc_count,
     rescue_disc_total_bytes,
-    existing_rip_unreadable_bytes, existing_rip_method,
-    installed_rescue_unreadable_bytes,
+    existing_rip_unreadable_bytes, existing_main_title_unreadable_bytes, existing_rip_method,
+    installed_rescue_unreadable_bytes, installed_rescue_main_title_unreadable_bytes,
     drive_history, untried_drives, current_drive_label,
-    rescue_unreadable_bytes, disc_iso_missing,
+    rescue_unreadable_bytes, rescue_main_title_unreadable_bytes, rescue_latest_ddrescue,
+    disc_iso_missing,
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
@@ -611,11 +670,38 @@ export default function Rescue() {
           </div>
           <div className="catalogue-dim" style={{ fontSize: 13, marginBottom: 4 }}>
             Fingerprint: {disc.disc_fingerprint || "—"} · Quality: {disc.rip_quality || "—"}
-            {existing_rip_unreadable_bytes != null && existing_rip_unreadable_bytes > 0 && (
-              <span style={{ color: "var(--error)" }}> · {fmtBytesShort(existing_rip_unreadable_bytes)} lost ({existing_rip_method || "unknown"})</span>
-            )}
-            {existing_rip_unreadable_bytes === 0 && (
-              <span style={{ color: "var(--good)" }}> · fully readable</span>
+            {/* For rescued discs, show installed rescue bytes (ddrescue figure) not the pipeline rip */}
+            {disc.rip_quality === "rescued" ? (
+              installed_rescue_unreadable_bytes != null ? (
+                <>
+                  <span style={{ color: installed_rescue_unreadable_bytes > 0 ? "var(--error)" : "var(--good)" }}>
+                    {" · "}{installed_rescue_unreadable_bytes > 0
+                      ? `${fmtBytesShort(installed_rescue_unreadable_bytes)} lost (ddrescue)`
+                      : "fully rescued"}
+                  </span>
+                  {installed_rescue_main_title_unreadable_bytes != null && installed_rescue_unreadable_bytes > 0 && (
+                    installed_rescue_main_title_unreadable_bytes > 0
+                      ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(installed_rescue_main_title_unreadable_bytes)} in main title</span>
+                      : <span> · main title intact</span>
+                  )}
+                </>
+              ) : null
+            ) : (
+              <>
+                {existing_rip_unreadable_bytes != null && existing_rip_unreadable_bytes > 0 && (
+                  <>
+                    <span style={{ color: "var(--error)" }}> · {fmtBytesShort(existing_rip_unreadable_bytes)} lost ({existing_rip_method || "unknown"})</span>
+                    {existing_main_title_unreadable_bytes != null && (
+                      existing_main_title_unreadable_bytes > 0
+                        ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(existing_main_title_unreadable_bytes)} in main title</span>
+                        : <span> · main title intact</span>
+                    )}
+                  </>
+                )}
+                {existing_rip_unreadable_bytes === 0 && (
+                  <span style={{ color: "var(--good)" }}> · fully readable</span>
+                )}
+              </>
             )}
           </div>
           {disc.error_message && (
@@ -696,6 +782,17 @@ export default function Rescue() {
           ⚠ Low rescue disk space: {fmtBytesShort(rescue_dir_free_bytes)} free, disc needs ~{fmtBytesShort(rescue_disc_total_bytes + 1_073_741_824)}.
         </div>
       )}
+      {/* Rescue summary panel — when there is no active run but rescue history exists */}
+      {!run && (rescue_latest_ddrescue || rescue_unreadable_bytes != null) && (
+        <div style={{ marginLeft: 16, marginRight: 16 }}>
+          <RescueSummaryPanel
+            latestDdrescue={rescue_latest_ddrescue}
+            rescueUnreadable={rescue_unreadable_bytes}
+            rescueMainTitleUnreadable={rescue_main_title_unreadable_bytes}
+          />
+        </div>
+      )}
+
       {/* Run section: heading, progress panel, output pane — indented to match disc details */}
       {run && (
         <div style={{ marginLeft: 16, marginRight: 16 }}>
@@ -715,11 +812,29 @@ export default function Rescue() {
             )}
           </div>
 
+          {/* Rescue summary panel — shown before the Make ISO step list */}
+          {run.action === "make_iso_and_replace" && (rescue_latest_ddrescue || rescue_unreadable_bytes != null) && (
+            <RescueSummaryPanel
+              latestDdrescue={rescue_latest_ddrescue}
+              rescueUnreadable={rescue_unreadable_bytes}
+              rescueMainTitleUnreadable={rescue_main_title_unreadable_bytes}
+            />
+          )}
+
           {/* Progress panel */}
           {(run.action === "ddrescue" || run.action === "make_iso_and_replace") && (
             <ProgressPanel
               run={run}
-              existingUnreadable={existing_rip_unreadable_bytes}
+              existingUnreadable={
+                disc?.rip_quality === "rescued" && installed_rescue_unreadable_bytes != null
+                  ? installed_rescue_unreadable_bytes
+                  : existing_rip_unreadable_bytes
+              }
+              existingMainTitle={
+                disc?.rip_quality === "rescued"
+                  ? installed_rescue_main_title_unreadable_bytes
+                  : existing_main_title_unreadable_bytes
+              }
               startedAt={run.started_at}
               readRate={readRate}
             />

@@ -231,6 +231,7 @@ def rescue_status():
     existing_main_title_unreadable_bytes = None
     existing_rip_method = None
     installed_rescue_unreadable_bytes = None
+    installed_rescue_main_title_unreadable_bytes = None
     if disc:
         # Installed rip job: use installed_rip_job_id if set; fall back to
         # most-recent completed job for pre-backfill discs with dirty/clean quality.
@@ -255,6 +256,7 @@ def rescue_status():
         # (same logic as _should_replace in job_starter). Used by the UI
         # to compare the current rescue image against what's already installed, not
         # the original pipeline rip.
+        installed_rescue_main_title_unreadable_bytes = None
         if disc.rip_quality == "rescued":
             make_iso_run = session.scalars(
                 select(RescueRun)
@@ -280,6 +282,12 @@ def rescue_status():
                 ).first()
                 if _ddr:
                     installed_rescue_unreadable_bytes = _ddr.ddrescue_unreadable_bytes
+                    # Main-title: prefer ddrescue run; fall back to make_iso run.
+                    installed_rescue_main_title_unreadable_bytes = (
+                        _ddr.main_title_unreadable_bytes
+                        if _ddr.main_title_unreadable_bytes is not None
+                        else make_iso_run.main_title_unreadable_bytes
+                    )
 
         existing_main_title_unreadable_bytes = installed_rip.main_title_unreadable_bytes if installed_rip else None
         disc_data = {
@@ -338,6 +346,8 @@ def rescue_status():
     # completed ddrescue/retry runs.  Used by the frontend to decide whether
     # Make ISO & Replace can be enabled (rescue must beat the existing rip).
     rescue_unreadable_bytes = None
+    rescue_main_title_unreadable_bytes = None
+    rescue_latest_ddrescue = None
     if disc:
         completed_rescue_runs = session.scalars(
             select(RescueRun)
@@ -353,6 +363,38 @@ def rescue_status():
             rescue_unreadable_bytes = min(
                 r.ddrescue_unreadable_bytes for r in completed_rescue_runs
             )
+            # Main-title figure from the best run; fall back to make_iso run for rescued discs.
+            best_run = min(completed_rescue_runs, key=lambda r: r.ddrescue_unreadable_bytes)
+            rescue_main_title_unreadable_bytes = best_run.main_title_unreadable_bytes
+            if rescue_main_title_unreadable_bytes is None and disc.rip_quality == "rescued":
+                rescue_main_title_unreadable_bytes = installed_rescue_main_title_unreadable_bytes
+
+        # Most recent non-cleared ddrescue run (regardless of status) with mapfile data,
+        # for the rescue-state summary panel when current_run is make_iso_and_replace.
+        _latest_ddr = session.scalars(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == disc.id,
+                RescueRun.action == "ddrescue",
+                RescueRun.cleared_at.is_(None),
+            )
+            .order_by(RescueRun.created_at.desc())
+            .limit(1)
+        ).first()
+        if _latest_ddr:
+            rescue_latest_ddrescue = {
+                "id": _latest_ddr.id,
+                "status": _latest_ddr.status,
+                "ddrescue_unreadable_bytes": _latest_ddr.ddrescue_unreadable_bytes,
+                "main_title_unreadable_bytes": _latest_ddr.main_title_unreadable_bytes,
+                "mapfile_total_bytes": _latest_ddr.mapfile_total_bytes,
+                "mapfile_rescued_bytes": _latest_ddr.mapfile_rescued_bytes,
+                "mapfile_bad_bytes": _latest_ddr.mapfile_bad_bytes,
+                "mapfile_untried_bytes": _latest_ddr.mapfile_untried_bytes,
+                "mapfile_phase": _latest_ddr.mapfile_phase,
+                "mapfile_status_char": _latest_ddr.mapfile_status_char,
+                "completed_at": _latest_ddr.completed_at.isoformat() if _latest_ddr.completed_at else None,
+            }
 
     # Orphaned rescue folders: folders on disk with no matching disc in DB.
     orphans = [
@@ -428,7 +470,10 @@ def rescue_status():
         "existing_main_title_unreadable_bytes": existing_main_title_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
         "installed_rescue_unreadable_bytes": installed_rescue_unreadable_bytes,
+        "installed_rescue_main_title_unreadable_bytes": installed_rescue_main_title_unreadable_bytes,
         "rescue_unreadable_bytes": rescue_unreadable_bytes,
+        "rescue_main_title_unreadable_bytes": rescue_main_title_unreadable_bytes,
+        "rescue_latest_ddrescue": rescue_latest_ddrescue,
         "disc_iso_missing": disc_iso_missing,
         "orphans": orphans,
     })

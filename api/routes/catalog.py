@@ -317,7 +317,22 @@ def dvd_catalogue():
         ).first()
         if _rescue_run is not None:
             _rescue_unreadable[_mi_row.disc_id] = _rescue_run.ddrescue_unreadable_bytes
-            _rescue_main_title_unreadable[_mi_row.disc_id] = _rescue_run.main_title_unreadable_bytes
+            _mt = _rescue_run.main_title_unreadable_bytes
+            if _mt is None:
+                # Fall back to make_iso run's main_title (populated by backfill or worker).
+                _mi_run = session.scalars(
+                    select(RescueRun)
+                    .where(
+                        RescueRun.disc_id == _mi_row.disc_id,
+                        RescueRun.action == "make_iso_and_replace",
+                        RescueRun.status == "done",
+                        RescueRun.created_at == _mi_row.mi_at,
+                    )
+                    .limit(1)
+                ).first()
+                if _mi_run:
+                    _mt = _mi_run.main_title_unreadable_bytes
+            _rescue_main_title_unreadable[_mi_row.disc_id] = _mt
 
     def _disc_fields(disc):
         rf = _rescue_files.get(disc.id)

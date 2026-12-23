@@ -1782,6 +1782,7 @@ def _action_ddrescue(
         )
         if not ok_css:
             _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+            _write_main_title_unreadable(run_id, map_path, img_path, session_factory, log_file)
             return False
     else:
         _write_log_line(log_file, "Warning: CSS unlock skipped (drive index not found)")
@@ -1820,6 +1821,7 @@ def _action_ddrescue(
     )
     if was_cancelled:
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+        _write_main_title_unreadable(run_id, map_path, img_path, session_factory, log_file)
         return False
     _run_ddrescuelog_summary(map_path, log_file)
     if stall1:
@@ -1827,6 +1829,7 @@ def _action_ddrescue(
     elif rc1 != 0:
         _write_log_line(log_file, f"\nERROR: ddrescue pass 1 failed (rc={rc1})")
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+        _write_main_title_unreadable(run_id, map_path, img_path, session_factory, log_file)
         return False
 
     # -M (--retrim) re-marks all '-' (confirmed-bad) sectors as non-scraped so
@@ -1852,6 +1855,7 @@ def _action_ddrescue(
     )
     if was_cancelled2:
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+        _write_main_title_unreadable(run_id, map_path, img_path, session_factory, log_file)
         return False
     _run_ddrescuelog_summary(map_path, log_file)
     if stall2:
@@ -1859,6 +1863,7 @@ def _action_ddrescue(
     elif rc2 != 0:
         _write_log_line(log_file, f"\nERROR: ddrescue pass 2 failed (rc={rc2})")
         _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+        _write_main_title_unreadable(run_id, map_path, img_path, session_factory, log_file)
         return False
 
     _write_log_line(log_file, f"ddrescue completed successfully (pass 1 rc={rc1}, pass 2 rc={rc2})")

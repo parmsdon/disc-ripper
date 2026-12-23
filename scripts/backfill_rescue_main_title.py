@@ -1,14 +1,16 @@
 """
-Backfill rescue_runs.main_title_unreadable_bytes for completed ddrescue and
+Backfill rescue_runs.main_title_unreadable_bytes for ddrescue and
 make_iso_and_replace runs where the column is NULL and the required files
 still exist on disk.
 
 For ddrescue runs:  uses {disc_id}.map and {disc_id}.img from the rescue folder.
+  Covers any terminal status (done, cancelled, failed, interrupted) — the
+  mapfile + img reflect the state at that point.
 For make_iso_and_replace runs: uses {disc_id}.map from the rescue folder and
-the installed ISO at disc.raw_path.
+  the installed ISO at disc.raw_path (done runs only).
 
-Runs that cannot be computed because the files are gone are reported but not
-treated as errors.
+Runs that cannot be computed (files gone, tools unavailable, parse failure)
+are reported with the reason but not treated as errors.
 
 Usage:
     DISCRIPPER_ENV=dev  python3 scripts/backfill_rescue_main_title.py --dry-run
@@ -77,12 +79,18 @@ def main() -> None:
         for rf in session.scalars(select(RescueFile).where(RescueFile.disc_id.isnot(None)))
     }
 
+    # Ddrescue: any terminal status (done/cancelled/failed/interrupted) where
+    # mapfile + img may still exist and main_title is not yet recorded.
+    # Make ISO: done runs only (uses installed ISO, not the img file).
+    _ddr_statuses = ["done", "cancelled", "failed", "interrupted"]
     runs = session.scalars(
         select(RescueRun).where(
             RescueRun.main_title_unreadable_bytes.is_(None),
             RescueRun.action.in_(["ddrescue", "make_iso_and_replace"]),
-            RescueRun.status == "done",
             RescueRun.disc_id.isnot(None),
+        ).where(
+            (RescueRun.action == "make_iso_and_replace") & (RescueRun.status == "done")
+            | (RescueRun.action == "ddrescue") & (RescueRun.status.in_(_ddr_statuses))
         ).order_by(RescueRun.id)
     ).all()
 
@@ -103,7 +111,9 @@ def main() -> None:
                     missing.append("mapfile")
                 if not (img_path and img_path.exists()):
                     missing.append("img")
-                print(f"  SKIP run {run.id} disc {disc_id} (ddrescue): {', '.join(missing)} not found")
+                status_label = f"{run.status}" if run.status != "done" else ""
+                label_part = f" ({status_label})" if status_label else ""
+                print(f"  SKIP run {run.id} disc {disc_id} (ddrescue{label_part}): {', '.join(missing)} not found")
                 skipped_gone += 1
                 continue
             analysis_img = img_path
