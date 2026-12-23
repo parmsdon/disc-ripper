@@ -627,6 +627,17 @@ export default function Rescue() {
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
 
+  // Rescue summary panel: show when there is any rescue data —
+  // non-cleared runs (rescue_unreadable_bytes) or a rescued disc with
+  // installed rescue figures (cleared files but ISO is in datastore).
+  const hasRescueData = rescue_latest_ddrescue != null || rescue_unreadable_bytes != null;
+  const hasInstalledRescue = disc?.rip_quality === "rescued" && installed_rescue_unreadable_bytes != null;
+  const showRescueSummary = hasRescueData || hasInstalledRescue;
+  // For rescued disc with cleared files: use installed rescue for the summary.
+  const summaryUnreadable = hasRescueData ? rescue_unreadable_bytes : (hasInstalledRescue ? installed_rescue_unreadable_bytes : null);
+  const summaryMainTitle = hasRescueData ? rescue_main_title_unreadable_bytes : (hasInstalledRescue ? installed_rescue_main_title_unreadable_bytes : null);
+  const summaryLatestDdr = hasRescueData ? rescue_latest_ddrescue : null;
+
   // Make ISO & Replace: enabled when image exists AND (rescue beats installed
   // ISO, OR the disc's ISO is missing from the datastore so needs rebuilding).
   // For rescued discs compare against installed_rescue_unreadable_bytes (the
@@ -668,7 +679,7 @@ export default function Rescue() {
           <div style={{ fontWeight: 600, marginBottom: 4 }}>
             {disc.temp_name || `Disc #${disc.id}`}
           </div>
-          <div className="catalogue-dim" style={{ fontSize: 13, marginBottom: 4 }}>
+          <div className="catalogue-dim" style={{ fontSize: 14, marginBottom: 4 }}>
             Fingerprint: {disc.disc_fingerprint || "—"} · Quality: {disc.rip_quality || "—"}
             {/* For rescued discs, show installed rescue bytes (ddrescue figure) not the pipeline rip */}
             {disc.rip_quality === "rescued" ? (
@@ -682,7 +693,7 @@ export default function Rescue() {
                   {installed_rescue_main_title_unreadable_bytes != null && installed_rescue_unreadable_bytes > 0 && (
                     installed_rescue_main_title_unreadable_bytes > 0
                       ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(installed_rescue_main_title_unreadable_bytes)} in main title</span>
-                      : <span> · main title intact</span>
+                      : <span style={{ color: "var(--good)" }}> · main title intact</span>
                   )}
                 </>
               ) : null
@@ -694,7 +705,7 @@ export default function Rescue() {
                     {existing_main_title_unreadable_bytes != null && (
                       existing_main_title_unreadable_bytes > 0
                         ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(existing_main_title_unreadable_bytes)} in main title</span>
-                        : <span> · main title intact</span>
+                        : <span style={{ color: "var(--good)" }}> · main title intact</span>
                     )}
                   </>
                 )}
@@ -783,12 +794,12 @@ export default function Rescue() {
         </div>
       )}
       {/* Rescue summary panel — when there is no active run but rescue history exists */}
-      {!run && (rescue_latest_ddrescue || rescue_unreadable_bytes != null) && (
+      {!run && showRescueSummary && (
         <div style={{ marginLeft: 16, marginRight: 16 }}>
           <RescueSummaryPanel
-            latestDdrescue={rescue_latest_ddrescue}
-            rescueUnreadable={rescue_unreadable_bytes}
-            rescueMainTitleUnreadable={rescue_main_title_unreadable_bytes}
+            latestDdrescue={summaryLatestDdr}
+            rescueUnreadable={summaryUnreadable}
+            rescueMainTitleUnreadable={summaryMainTitle}
           />
         </div>
       )}
@@ -812,12 +823,12 @@ export default function Rescue() {
             )}
           </div>
 
-          {/* Rescue summary panel — shown before the Make ISO step list */}
-          {run.action === "make_iso_and_replace" && (rescue_latest_ddrescue || rescue_unreadable_bytes != null) && (
+          {/* Rescue summary panel — shown before all run detail panels */}
+          {showRescueSummary && (
             <RescueSummaryPanel
-              latestDdrescue={rescue_latest_ddrescue}
-              rescueUnreadable={rescue_unreadable_bytes}
-              rescueMainTitleUnreadable={rescue_main_title_unreadable_bytes}
+              latestDdrescue={summaryLatestDdr}
+              rescueUnreadable={summaryUnreadable}
+              rescueMainTitleUnreadable={summaryMainTitle}
             />
           )}
 

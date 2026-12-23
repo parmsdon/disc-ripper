@@ -348,26 +348,33 @@ def rescue_status():
     rescue_unreadable_bytes = None
     rescue_main_title_unreadable_bytes = None
     rescue_latest_ddrescue = None
+    _TERMINAL_STATUSES = ["done", "cancelled", "failed", "interrupted"]
     if disc:
-        completed_rescue_runs = session.scalars(
+        # Include all terminal runs (not just done) so cancelled/partial rescues
+        # contribute to the best-result figure.
+        terminal_rescue_runs = session.scalars(
             select(RescueRun)
             .where(
                 RescueRun.disc_id == disc.id,
                 RescueRun.action == "ddrescue",
-                RescueRun.status == "done",
+                RescueRun.status.in_(_TERMINAL_STATUSES),
                 RescueRun.ddrescue_unreadable_bytes.isnot(None),
                 RescueRun.cleared_at.is_(None),
             )
         ).all()
-        if completed_rescue_runs:
+        if terminal_rescue_runs:
             rescue_unreadable_bytes = min(
-                r.ddrescue_unreadable_bytes for r in completed_rescue_runs
+                r.ddrescue_unreadable_bytes for r in terminal_rescue_runs
             )
-            # Main-title figure from the best run; fall back to make_iso run for rescued discs.
-            best_run = min(completed_rescue_runs, key=lambda r: r.ddrescue_unreadable_bytes)
+            # Main-title figure from the best run; fall back to installed rescue for rescued discs.
+            best_run = min(terminal_rescue_runs, key=lambda r: r.ddrescue_unreadable_bytes)
             rescue_main_title_unreadable_bytes = best_run.main_title_unreadable_bytes
             if rescue_main_title_unreadable_bytes is None and disc.rip_quality == "rescued":
                 rescue_main_title_unreadable_bytes = installed_rescue_main_title_unreadable_bytes
+        elif disc.rip_quality == "rescued":
+            # No non-cleared rescue runs (all files cleared after make_iso); expose the
+            # installed rescue figures so the UI can still show a summary panel.
+            rescue_main_title_unreadable_bytes = installed_rescue_main_title_unreadable_bytes
 
         # Most recent non-cleared ddrescue run (regardless of status) with mapfile data,
         # for the rescue-state summary panel when current_run is make_iso_and_replace.

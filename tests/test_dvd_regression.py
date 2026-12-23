@@ -6347,3 +6347,152 @@ def test_rescue_worker_cancelled_writes_main_title(tmp_path, db):
         "When analysis returns 0 (intact), main_title_unreadable_bytes must be 0; "
         f"got {run_after2.main_title_unreadable_bytes!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 124: _analyze_main_title_loss uses -l?*/- (all non-finished sectors)
+# ---------------------------------------------------------------------------
+
+def test_analyze_main_title_loss_tmnt_case(tmp_path):
+    """_analyze_main_title_loss must use ddrescuelog -l?*/- to include non-tried and
+    non-trimmed sectors (not just bad/non-scraped from the old -l-/ flag).
+
+    TMNT disc 741 regression: 68813 non-tried sectors in range 753936..822749
+    all fall inside VTS_01_2 (LBA 573500, 1073672192 B) which is part of the
+    main title VTS_01.  Expected result: 68813 × 2048 = 140,929,024 bytes.
+
+    With the old -l-/ flag ddrescuelog returned nothing (all sectors were
+    non-tried, not bad/non-scraped) and the function returned 0 incorrectly.
+    """
+    import subprocess, unittest.mock
+    from ripper_service.rescue_worker import _analyze_main_title_loss
+
+    map_path = tmp_path / "741.map"
+    img_path = tmp_path / "741.img"
+    # Stubs — _analyze_main_title_loss checks existence.
+    map_path.write_bytes(b"")
+    img_path.write_bytes(b"")
+
+    # ddrescuelog output: one extent — 68813 sectors starting at sector 753936.
+    # Byte offset = 753936 * 2048 = 1,543,929,856.
+    # Byte size   = 68813 * 2048 = 140,929,024.
+    # (These are non-tried sectors — only found with -l?*/-, not -l-/)
+    _DDRESCUELOG_OUT = "1543929856  140929024\n"
+
+    # isoinfo -l output matching TMNT disc 741 (link count 0, ;1 suffix format).
+    # VTS_01: largest VTS (1073371136+1073672192+1073360896+465856512 = 3,686,260,736 B)
+    # VTS_02: 18,042,880 B — much smaller, not main title.
+    _ISOINFO_OUT = """\
+Directory listing of /VIDEO_TS/
+----------   0    0    0      1073371136 Mar 25 2014 [  49393 00]  VTS_01_1.VOB;1
+----------   0    0    0      1073672192 Mar 25 2014 [ 573500 00]  VTS_01_2.VOB;1
+----------   0    0    0      1073360896 Mar 25 2014 [1097754 00]  VTS_01_3.VOB;1
+----------   0    0    0       465856512 Mar 25 2014 [1621856 00]  VTS_01_4.VOB;1
+----------   0    0    0        18042880 Mar 25 2014 [1849383 00]  VTS_02_1.VOB;1
+"""
+
+    def _fake_run(cmd, **kw):
+        r = unittest.mock.MagicMock()
+        r.returncode = 0
+        if "ddrescuelog" in cmd[0]:
+            # Verify the flag: must include all non-finished types.
+            flag_arg = next((a for a in cmd if a.startswith("-l")), "")
+            assert "?" in flag_arg and "*" in flag_arg, (
+                f"ddrescuelog call must use -l?*/- (all non-finished); got flag {flag_arg!r}"
+            )
+            r.stdout = _DDRESCUELOG_OUT
+        else:
+            r.stdout = _ISOINFO_OUT
+        return r
+
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        result = _analyze_main_title_loss(map_path, img_path)
+
+    assert result == 140_929_024, (
+        f"_analyze_main_title_loss must return 140,929,024 for the TMNT case; got {result!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 125: rescue status includes cancelled runs in rescue_unreadable_bytes
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_cancelled_runs_in_rescue_unreadable_bytes(flask_client):
+    """/api/rescue/status must include cancelled ddrescue runs in
+    rescue_unreadable_bytes and rescue_main_title_unreadable_bytes, so that
+    a disc with only cancelled runs (like TMNT) still shows a rescue summary.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test125", label="Drive 125", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-125", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    t0 = naive_utcnow()
+
+    # Three cancelled ddrescue runs; none have status="done".
+    run1 = RescueRun(
+        disc_id=disc.id, drive_label="Drive 125a",
+        action="ddrescue", status="cancelled", env="dev",
+        ddrescue_unreadable_bytes=200_000_000,
+        main_title_unreadable_bytes=200_000_000,
+        created_at=t0,
+    )
+    session.add(run1)
+    session.flush()
+
+    run2 = RescueRun(
+        disc_id=disc.id, drive_label="Drive 125b",
+        action="ddrescue", status="cancelled", env="dev",
+        ddrescue_unreadable_bytes=140_929_024,
+        main_title_unreadable_bytes=140_929_024,  # all unread in main title
+        created_at=naive_utcnow(),
+    )
+    session.add(run2)
+    session.flush()
+
+    run3 = RescueRun(
+        disc_id=disc.id, drive_label="Drive 125c",
+        action="ddrescue", status="cancelled", env="dev",
+        ddrescue_unreadable_bytes=160_000_000,
+        main_title_unreadable_bytes=160_000_000,
+        created_at=naive_utcnow(),
+    )
+    session.add(run3)
+
+    for key, val in [("ripping_enabled", "false"),
+                     ("ripper_rescue_dir", "/tmp/rescue_test125"),
+                     ("ripper_rescue_free_gb", "50")]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    assert data.get("rescue_unreadable_bytes") == 140_929_024, (
+        f"rescue_unreadable_bytes must include cancelled runs (best = 140929024); "
+        f"got {data.get('rescue_unreadable_bytes')!r}"
+    )
+    assert data.get("rescue_main_title_unreadable_bytes") == 140_929_024, (
+        f"rescue_main_title_unreadable_bytes must come from best cancelled run; "
+        f"got {data.get('rescue_main_title_unreadable_bytes')!r}"
+    )

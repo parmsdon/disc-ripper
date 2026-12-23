@@ -17,6 +17,11 @@ Usage:
     DISCRIPPER_ENV=dev  python3 scripts/backfill_rescue_main_title.py --apply
     DISCRIPPER_ENV=prod python3 scripts/backfill_rescue_main_title.py --dry-run
     DISCRIPPER_ENV=prod python3 scripts/backfill_rescue_main_title.py --apply
+
+    # Recompute and overwrite existing figures (earlier figures may be wrong due
+    # to the -l-/ bug that missed non-tried/non-trimmed sectors):
+    DISCRIPPER_ENV=dev  python3 scripts/backfill_rescue_main_title.py --recompute --dry-run
+    DISCRIPPER_ENV=prod python3 scripts/backfill_rescue_main_title.py --recompute --apply
 """
 
 import argparse
@@ -54,6 +59,8 @@ def main() -> None:
     )
     parser.add_argument("--dry-run", action="store_true", default=True, help="Print changes without writing (default)")
     parser.add_argument("--apply", action="store_true", help="Write to DB (default is dry-run)")
+    parser.add_argument("--recompute", action="store_true",
+                        help="Recompute and overwrite existing non-null figures (use after fixing the -l-/ bug)")
     args = parser.parse_args()
     dry_run = not args.apply
 
@@ -82,10 +89,16 @@ def main() -> None:
     # Ddrescue: any terminal status (done/cancelled/failed/interrupted) where
     # mapfile + img may still exist and main_title is not yet recorded.
     # Make ISO: done runs only (uses installed ISO, not the img file).
+    # With --recompute, also overwrite existing non-null figures.
     _ddr_statuses = ["done", "cancelled", "failed", "interrupted"]
+    _null_filter = (
+        []  # no filter: select all runs (recompute existing too)
+        if args.recompute
+        else [RescueRun.main_title_unreadable_bytes.is_(None)]
+    )
     runs = session.scalars(
         select(RescueRun).where(
-            RescueRun.main_title_unreadable_bytes.is_(None),
+            *_null_filter,
             RescueRun.action.in_(["ddrescue", "make_iso_and_replace"]),
             RescueRun.disc_id.isnot(None),
         ).where(
@@ -157,9 +170,14 @@ def main() -> None:
 
         mb = result / 1_048_576
         disc_label = disc.temp_name if disc else str(disc_id)
-        action_word = "WOULD SET" if dry_run else "SET"
+        is_overwrite = run.main_title_unreadable_bytes is not None
+        if dry_run:
+            action_word = "WOULD RECOMPUTE" if is_overwrite else "WOULD SET"
+        else:
+            action_word = "RECOMPUTE" if is_overwrite else "SET"
         status_word = "intact" if result == 0 else f"{mb:.2f} MB in main title"
-        print(f"  {action_word} run {run.id} disc {disc_id} ({disc_label!r}) {run.action}: {result} bytes — {status_word}")
+        old_note = f" (was {run.main_title_unreadable_bytes})" if is_overwrite else ""
+        print(f"  {action_word} run {run.id} disc {disc_id} ({disc_label!r}) {run.action}: {result} bytes — {status_word}{old_note}")
         if not dry_run:
             run.main_title_unreadable_bytes = result
         updated += 1

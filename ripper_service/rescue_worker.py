@@ -1886,8 +1886,12 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
     if not map_path.exists():
         return None
     try:
+        # List ALL non-finished block types: non-tried (?), non-trimmed (*),
+        # non-scraped (/), and bad (-).  The old flag -l-/ only listed bad and
+        # non-scraped sectors, missing the non-tried/non-trimmed sectors that
+        # dominate a cancelled or partial rescue run.
         result = subprocess.run(
-            ["ddrescuelog", "-l-/", "-b", "2048", str(map_path)],
+            ["ddrescuelog", "-l?*/-", "-b", "2048", str(map_path)],
             capture_output=True, text=True, timeout=30,
         )
         if result.returncode != 0:
