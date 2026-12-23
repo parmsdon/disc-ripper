@@ -890,13 +890,18 @@ def test_rescue_make_iso_enabled_when_rescue_beats_existing(ui_page, ui_server):
         f"existing rip ({existing} B); button was disabled"
     )
 
-    # Phase line must show "Finished" (not "Pass 1 — Finished") for status_char='+'.
+    # Rescue panel must show the rescue image state and comparison.
     body_text = ui_page.locator("body").inner_text()
-    assert "Finished" in body_text, (
-        f"Phase line must show 'Finished' when status_char='+'; body: {body_text[:400]!r}"
+    assert "Rescue image:" in body_text, (
+        f"Rescue panel must show 'Rescue image:' line; body: {body_text[:500]!r}"
     )
-    assert "Pass 1 — Finished" not in body_text, (
-        f"Phase line must NOT show 'Pass 1 — Finished'; body: {body_text[:400]!r}"
+    assert "Already better:" in body_text, (
+        f"Rescue panel must show 'Already better:' when rescue beats existing rip; "
+        f"body: {body_text[:500]!r}"
+    )
+    assert "Elapsed:" in body_text, (
+        f"Rescue panel must show 'Elapsed:' timing for a ddrescue run; "
+        f"body: {body_text[:500]!r}"
     )
 
 

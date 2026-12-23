@@ -15,29 +15,6 @@ const ACTION_LABELS = {
 
 const STATUS_RUNNING = new Set(["pending", "running"]);
 
-// Status character → current operation label
-const STATUS_CHAR_LABELS = {
-  "?": "Copying",
-  "*": "Trimming",
-  "/": "Scraping",
-  "-": "Retrying",
-  "+": "Finished",
-};
-function phaseName(phase, statusChar) {
-  if (statusChar === '+') return 'Finished';
-  const opLabel = STATUS_CHAR_LABELS[statusChar];
-  // '/' (scraping) and '-' (retrying) only occur in pass 2 of the standard
-  // 2-pass workflow (-n then -d); the ddrescue mapfile resets the internal
-  // pass counter to 1 each invocation, so infer pass 2 from the status char.
-  if (statusChar === '/' || statusChar === '-') {
-    return opLabel ? `Pass 2 — ${opLabel}` : 'Pass 2';
-  }
-  if (phase && opLabel) return `Pass ${phase} — ${opLabel}`;
-  if (opLabel) return opLabel;
-  if (phase) return `Pass ${phase}`;
-  return null;
-}
-
 // Step names for make_iso_and_replace pills (match "Step N/5: Done." log markers)
 const ISO_STEPS = ["Decrypt & build ISO", "Quality check", "Copy to datastore", "Encode jobs queued"];
 
@@ -71,7 +48,6 @@ function fmtDuration(ms) {
 
 // ── Drive pills ──────────────────────────────────────────────────────────────
 
-// Extract trailing drive number for sort (e.g. "Drive 2" → 2, "Drive 10" → 10).
 function _driveNum(label) {
   const m = (label || "").match(/(\d+)\s*$/);
   return m ? parseInt(m[1], 10) : Infinity;
@@ -79,11 +55,9 @@ function _driveNum(label) {
 
 function DrivePills({ driveHistory, untriedDrives, currentDriveLabel }) {
   const historyLabels = new Set((driveHistory || []).map((h) => h.drive_label));
-  // Show a "current" pill only when the current drive has no history entry yet.
   const showCurrentPill = currentDriveLabel && !historyLabels.has(currentDriveLabel);
   if (!driveHistory?.length && !untriedDrives?.length && !showCurrentPill) return null;
 
-  // Build a flat list of all pills, sort by drive number.
   const pills = [];
   if (showCurrentPill) {
     pills.push({ key: `cur-${currentDriveLabel}`, sortKey: _driveNum(currentDriveLabel), render: () => (
@@ -106,7 +80,7 @@ function DrivePills({ driveHistory, untriedDrives, currentDriveLabel }) {
           ? "unknown"
           : bad === 0
             ? "clean"
-            : `${fmtBytesShort(bad)} bad`;
+            : `${fmtBytesShort(bad)} unread`;
     const recovStr = (h.recovered_this_run != null && h.recovered_this_run > 0)
       ? `+${fmtBytesShort(h.recovered_this_run)}`
       : null;
@@ -143,8 +117,6 @@ function DiscMap({ rescued, bad, untried, total }) {
   const pB = bad / total;
   const pU = untried / total;
 
-  // Give tiny non-zero segments a minimum visible fraction (0.4% of bar width)
-  // and reduce rescued proportionally so the bar always adds up to 100%.
   const MIN_FRAC = 0.004;
   const effB = bad > 0 ? Math.max(pB, MIN_FRAC) : 0;
   const effU = untried > 0 ? Math.max(pU, MIN_FRAC) : 0;
@@ -166,129 +138,81 @@ function DiscMap({ rescued, bad, untried, total }) {
   );
 }
 
-// ── Item 13: Progress panel ──────────────────────────────────────────────────
+// ── Unified rescue image panel ───────────────────────────────────────────────
 
-function ProgressPanel({ run, existingUnreadable, existingMainTitle, startedAt, readRate }) {
-  const {
-    mapfile_total_bytes: total,
-    mapfile_rescued_bytes: rescued,
-    mapfile_bad_bytes: bad,
-    mapfile_untried_bytes: untried,
-    mapfile_phase: phase,
-    mapfile_status_char: statusChar,
-    mapfile_updated_at: updatedAt,
-    mapfile_rescued_at: rescuedAt,
-    completed_at: completedAt,
-    output_bytes, ddrescue_unreadable_bytes, main_title_unreadable_bytes,
-    rescued_bytes_start: rescuedStart,
-    action, status,
-  } = run;
-
+function RescueImagePanel({
+  // Line 1: unread bytes in the rescue image
+  unreadable,
+  mainTitleUnreadable,
+  // Line 2 + bar: mapfile data
+  mapTotal, mapRescued, mapBad, mapUntried,
+  // Line 3: shown when ddrescueRun is non-null (active or last-action ddrescue)
+  ddrescueRun,
+  readRate,
+  // Line 4: shown when showComparison && referenceUnreadable != null
+  showComparison,
+  referenceUnreadable,
+  referenceMainTitle,
+}) {
   const [now, setNow] = useState(() => Date.now());
+  const isActive = ddrescueRun != null && STATUS_RUNNING.has(ddrescueRun.status);
+
   useEffect(() => {
-    if (!STATUS_RUNNING.has(status)) return;
+    if (!isActive) return;
     const id = setInterval(() => setNow(Date.now()), 5000);
     return () => clearInterval(id);
-  }, [status]);
+  }, [isActive]);
 
-  const isActive = STATUS_RUNNING.has(status);
-  const isDone = status === "done";
-  const isFailed = status === "failed" || status === "interrupted" || status === "cancelled";
+  const hasMap = mapTotal != null && mapTotal > 0;
+  const untriedLeft = hasMap
+    ? (mapUntried ?? (mapTotal - (mapRescued ?? 0) - (mapBad ?? 0)))
+    : null;
 
-  // ── ddrescue progress ──
-  if (action === "ddrescue") {
-    const hasMap = total != null && total > 0;
-    // Floor rescued % to avoid 100.0% while untried or bad sectors remain.
-    const rescuedRaw  = hasMap ? (rescued / total) * 100 : null;
-    const rescuedPct  = rescuedRaw != null ? Math.floor(rescuedRaw * 10) / 10 : null;
-    const badPct      = hasMap ? (bad / total) * 100 : null;
-    const untriedLeft = hasMap ? (untried ?? (total - (rescued ?? 0) - (bad ?? 0))) : null;
+  // Line 1: use live mapfile unread during active ddrescue; stored figure otherwise.
+  const shownUnread = unreadable ?? (hasMap ? (untriedLeft ?? 0) + (mapBad ?? 0) : null);
+  if (shownUnread == null && !hasMap) return null;
 
-    // Elapsed time — freeze at completed_at once the run ends
+  const rescuedPct = hasMap && mapRescued != null
+    ? Math.floor((mapRescued / mapTotal) * 1000) / 10
+    : null;
+  const badPct = hasMap && mapBad != null ? (mapBad / mapTotal) * 100 : null;
+
+  // Line 3: elapsed / remaining / recovered-this-run
+  let elapsedEl = null;
+  if (ddrescueRun) {
+    const {
+      started_at: startedAt, completed_at: completedAt, status: drStatus,
+      rescued_bytes_start: rescuedStart, mapfile_rescued_bytes: drRescued,
+      mapfile_rescued_at: rescuedAt,
+    } = ddrescueRun;
+    const drActive = STATUS_RUNNING.has(drStatus);
     const elapsedMs = startedAt
-      ? (isActive
+      ? (drActive
           ? now - new Date(startedAt).getTime()
           : completedAt
             ? new Date(completedAt).getTime() - new Date(startedAt).getTime()
             : null)
       : null;
-
-    // Remaining estimate: bytes still untried ÷ current read rate
-    const remainingMs = (isActive && readRate > 0 && untriedLeft != null && untriedLeft > 0)
+    const remainingMs = (drActive && readRate > 0 && untriedLeft != null && untriedLeft > 0)
       ? (untriedLeft / readRate) * 1000
       : null;
+    const rescuedThisRun = (drRescued != null && rescuedStart != null)
+      ? drRescued - rescuedStart : null;
 
-    // Time since rescued bytes last increased
     const staleSecs = rescuedAt ? (now - new Date(rescuedAt).getTime()) / 1000 : null;
-    const staleAmber = staleSecs != null && staleSecs > 300;
-    const staleRed   = staleSecs != null && staleSecs > 900;
+    const staleAmber = drActive && staleSecs != null && staleSecs > 300;
+    const staleRed   = drActive && staleSecs != null && staleSecs > 900;
     const staleColor = staleRed ? "var(--error)" : staleAmber ? "var(--warn)" : null;
 
-    // Live comparison vs existing rip.
-    // Use main-title bytes for comparison when both sides are known (more meaningful).
-    let comparisonEl = null;
-    const useMT = existingMainTitle != null && main_title_unreadable_bytes != null;
-    if (hasMap && isDone && ddrescue_unreadable_bytes != null) {
-      if (existingUnreadable == null) {
-        comparisonEl = <span className="catalogue-dim">No previous rip to compare</span>;
-      } else if (existingUnreadable === 0) {
-        comparisonEl = <span className="catalogue-dim">Previous rip was already clean</span>;
-      } else {
-        const cmpNew = useMT ? main_title_unreadable_bytes : ddrescue_unreadable_bytes;
-        const cmpOld = useMT ? existingMainTitle : existingUnreadable;
-        const diff = cmpOld - cmpNew;
-        const mtNote = useMT ? " (main title)" : "";
-        if (diff > 0) {
-          comparisonEl = <span style={{ color: "var(--good)", fontWeight: 600 }}>✓ {fmtBytesShort(diff)} better than existing rip{mtNote}</span>;
-        } else if (diff === 0) {
-          comparisonEl = <span className="catalogue-dim">Same as existing rip{mtNote}</span>;
-        } else {
-          comparisonEl = <span style={{ color: "var(--error)" }}>Worse than existing rip by {fmtBytesShort(-diff)}{mtNote}</span>;
-        }
-      }
-    } else if (hasMap && (isActive || isFailed) && existingUnreadable != null) {
-      // Current unreadable = untried + bad (sectors we know are bad plus those not yet read).
-      const currentUnreadable = (untriedLeft ?? 0) + (bad ?? 0);
-      if (existingUnreadable === 0) {
-        comparisonEl = <span className="catalogue-dim">Previous rip was already clean</span>;
-      } else {
-        const cmpOld = useMT ? existingMainTitle : existingUnreadable;
-        const cmpNew = useMT ? (main_title_unreadable_bytes ?? currentUnreadable) : currentUnreadable;
-        const diff = cmpOld - cmpNew;
-        const mtNote = useMT ? " in main title" : "";
-        const existStr = useMT
-          ? `${fmtBytesShort(existingMainTitle)} in main title of existing rip`
-          : `${fmtBytesShort(existingUnreadable)} in existing rip`;
-        if (diff > 0) {
-          comparisonEl = <span style={{ color: "var(--good)" }}>Already better: {fmtBytesShort(cmpNew)}{mtNote} unread vs {existStr}</span>;
-        } else if (diff === 0) {
-          comparisonEl = <span className="catalogue-dim">Same as existing rip ({fmtBytesShort(existingUnreadable)})</span>;
-        } else {
-          comparisonEl = <span className="catalogue-dim">Existing rip: {fmtBytesShort(existingUnreadable)} lost</span>;
-        }
-      }
-    }
-
-    return (
-      <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
-        {/* Phase + elapsed + read rate */}
-        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 6 }}>
-          {isFailed
-            ? <span style={{ fontWeight: 600, color: "var(--error)" }}>Run {status}</span>
-            : phaseName(phase, statusChar) && <span style={{ fontWeight: 600 }}>{phaseName(phase, statusChar)}</span>
-          }
-          {elapsedMs != null && <span className="catalogue-dim">Elapsed: {fmtDuration(elapsedMs)}</span>}
-          {elapsedMs != null && (
-            <span className="catalogue-dim">
-              Remaining: {remainingMs != null ? `~${fmtDuration(remainingMs)}` : "—"}
-            </span>
+    if (elapsedMs != null) {
+      elapsedEl = (
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 6 }} className="catalogue-dim">
+          <span>Elapsed: {fmtDuration(elapsedMs)}</span>
+          <span>Remaining: {remainingMs != null ? `~${fmtDuration(remainingMs)}` : "—"}</span>
+          {rescuedThisRun != null && rescuedThisRun > 0 && (
+            <span style={{ color: "var(--good)" }}>+{fmtBytesShort(rescuedThisRun)} this run</span>
           )}
-          {readRate != null && isActive && (
-            <span className="catalogue-dim">
-              {readRate > 0 ? `${fmtBytesShort(readRate)}/s` : "0 B/s"}
-            </span>
-          )}
-          {staleColor && isActive && (
+          {staleColor && (
             <span style={{ color: staleColor, fontWeight: staleRed ? 700 : 400 }}>
               {staleRed
                 ? `No progress for ${Math.floor(staleSecs / 60)} min — consider Cancel and trying another drive`
@@ -296,149 +220,116 @@ function ProgressPanel({ run, existingUnreadable, existingMainTitle, startedAt, 
             </span>
           )}
         </div>
-
-        {/* Bytes row */}
-        {hasMap && (() => {
-          const rescuedThisRun = (rescued != null && rescuedStart != null)
-            ? rescued - rescuedStart : null;
-          return (
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
-              <span style={{ color: "var(--good)" }}>
-                Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
-              </span>
-              {rescuedThisRun != null && rescuedThisRun > 0 && (
-                <span style={{ color: "var(--good)", fontWeight: 600 }}>+{fmtBytesShort(rescuedThisRun)} this run</span>
-              )}
-              {untriedLeft > 0 && (
-                <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>
-              )}
-              {bad > 0 && (
-                <span style={{ color: "var(--error)" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* Disc map */}
-        {hasMap && (
-          <DiscMap
-            rescued={rescued ?? 0}
-            bad={bad ?? 0}
-            untried={untriedLeft ?? 0}
-            total={total}
-          />
-        )}
-
-        {/* Comparison + final summary */}
-        {comparisonEl && <div style={{ marginTop: 4 }}>{comparisonEl}</div>}
-        {isDone && ddrescue_unreadable_bytes != null && (
-          <div style={{ marginTop: 4, fontWeight: 600, color: ddrescue_unreadable_bytes > 0 ? "var(--error)" : "var(--good)" }}>
-            {ddrescue_unreadable_bytes > 0 ? (
-              <>
-                {`Unread: ${fmtBytesShort(ddrescue_unreadable_bytes)}`}
-                {main_title_unreadable_bytes != null && (
-                  <span style={{ fontWeight: 400, color: main_title_unreadable_bytes > 0 ? "var(--error)" : "var(--text)" }}>
-                    {main_title_unreadable_bytes > 0
-                      ? ` · ${fmtBytesShort(main_title_unreadable_bytes)} in main title`
-                      : " · main title intact"}
-                  </span>
-                )}
-                {main_title_unreadable_bytes == null && <span className="catalogue-dim"> · (try another drive)</span>}
-              </>
-            ) : "Fully recovered — no bad sectors"}
-          </div>
-        )}
-      </div>
-    );
+      );
+    }
   }
 
-  // ── make_iso_and_replace progress ──
-  if (action === "make_iso_and_replace") {
-    // Parse completed steps from log
-    const logText = run.log || "";
-    const stepsDone = ISO_STEPS.map((step, i) => {
-      // Pills tick only when the step wrote its "Done." marker (never before).
-      return logText.includes(`Step ${i + 1}/5: Done.`);
-    });
-    const lastDone = stepsDone.lastIndexOf(true);
-    // % from output_bytes vs mapfile_total_bytes (img file size)
-    const pct = (output_bytes && total) ? Math.min(100, (output_bytes / total) * 100) : null;
-
-    return (
-      <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
-        {pct != null && (
-          <div style={{ marginBottom: 6 }}>Decrypting: {pct.toFixed(0)}% ({fmtBytesShort(output_bytes)} / {fmtBytesShort(total)})</div>
-        )}
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          {ISO_STEPS.slice(0, 4).map((step, i) => (
-            <span
-              key={step}
-              className={`status-pill ${i <= lastDone ? "done" : i === lastDone + 1 && isActive ? "ripping" : "idle"}`}
-              style={{ fontSize: 12, opacity: i > lastDone + 1 ? 0.4 : 1 }}
-            >
-              {i <= lastDone ? `✓ ${step}` : step}
-            </span>
-          ))}
-        </div>
-      </div>
-    );
+  // Line 4: comparison against installed rip (only when rescue not yet installed)
+  let comparisonEl = null;
+  if (showComparison && referenceUnreadable != null && shownUnread != null) {
+    if (referenceUnreadable === 0) {
+      comparisonEl = <span className="catalogue-dim">Installed rip was already clean</span>;
+    } else {
+      const useMT = mainTitleUnreadable != null && referenceMainTitle != null;
+      const cmpNew = useMT ? mainTitleUnreadable : shownUnread;
+      const cmpOld = useMT ? referenceMainTitle : referenceUnreadable;
+      const note = useMT ? " in main title" : "";
+      if (cmpNew < cmpOld) {
+        comparisonEl = (
+          <span style={{ color: "var(--good)" }}>
+            Already better: {fmtBytesShort(cmpNew)} vs {fmtBytesShort(cmpOld)}{note} (installed rip)
+          </span>
+        );
+      } else if (cmpNew === cmpOld) {
+        comparisonEl = (
+          <span className="catalogue-dim">Same as installed rip ({fmtBytesShort(cmpOld)}{note})</span>
+        );
+      } else {
+        comparisonEl = (
+          <span className="catalogue-dim">
+            Not better yet: {fmtBytesShort(cmpNew)} vs {fmtBytesShort(cmpOld)}{note} (installed rip)
+          </span>
+        );
+      }
+    }
   }
-
-  return null;
-}
-
-// ── Rescue summary panel (combined rescue state; shown separately from ProgressPanel) ──
-
-function RescueSummaryPanel({ latestDdrescue, rescueUnreadable, rescueMainTitleUnreadable }) {
-  if (!latestDdrescue) return null;
-  const { mapfile_total_bytes: total, mapfile_rescued_bytes: rescued,
-          mapfile_bad_bytes: bad, mapfile_untried_bytes: untried, status } = latestDdrescue;
-  const hasMap = total != null && total > 0;
-  const untriedLeft = hasMap ? (untried ?? (total - (rescued ?? 0) - (bad ?? 0))) : null;
-
-  const shownUnread = rescueUnreadable != null
-    ? rescueUnreadable
-    : (hasMap ? (untriedLeft ?? 0) + (bad ?? 0) : null);
-  if (shownUnread == null && !hasMap) return null;
-
-  const unreadStr = shownUnread != null ? fmtBytesShort(shownUnread) : null;
-  const mainTitleEl = rescueMainTitleUnreadable != null && unreadStr ? (
-    rescueMainTitleUnreadable > 0
-      ? <span style={{ fontWeight: 400, color: "var(--error)" }}> · {fmtBytesShort(rescueMainTitleUnreadable)} in main title</span>
-      : <span style={{ fontWeight: 400, color: "var(--text)" }}> · main title intact</span>
-  ) : null;
-
-  const rescuedPct = hasMap && rescued != null ? Math.floor((rescued / total) * 1000) / 10 : null;
-  const badPct = hasMap && bad != null ? (bad / total) * 100 : null;
-  const isFailed = status === "failed" || status === "cancelled" || status === "interrupted";
 
   return (
     <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
-      {unreadStr != null && (
+      {/* Line 1 */}
+      {shownUnread != null && (
         <div style={{ fontWeight: 600, color: shownUnread > 0 ? "var(--error)" : "var(--good)", marginBottom: hasMap ? 4 : 0 }}>
-          {shownUnread > 0 ? (<>{`Rescue: ${unreadStr} unread`}{mainTitleEl}</>) : "Rescue: fully recovered — no bad sectors"}
+          {shownUnread > 0 ? (
+            <>
+              {`Rescue image: ${fmtBytesShort(shownUnread)} unread`}
+              {mainTitleUnreadable != null && (
+                mainTitleUnreadable > 0
+                  ? <span style={{ fontWeight: 400, color: "var(--error)" }}> · {fmtBytesShort(mainTitleUnreadable)} in main title</span>
+                  : <span style={{ fontWeight: 400, color: "var(--good)" }}> · main title intact</span>
+              )}
+            </>
+          ) : "Rescue image: fully recovered — no bad sectors"}
         </div>
       )}
+
+      {/* Line 2 */}
       {hasMap && (
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 4 }}>
-          {rescued != null && (
+          {mapRescued != null && (
             <span style={{ color: "var(--good)" }}>
-              Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(rescued)} / {fmtBytesShort(total)})
+              Rescued {rescuedPct != null ? `${rescuedPct.toFixed(1)}%` : ""} ({fmtBytesShort(mapRescued)} / {fmtBytesShort(mapTotal)})
             </span>
           )}
           {untriedLeft > 0 && <span className="catalogue-dim">Still to try: {fmtBytesShort(untriedLeft)}</span>}
-          {bad > 0 && <span style={{ color: "var(--error)" }}>Bad: {fmtBytesShort(bad)} ({badPct?.toFixed(2)}%)</span>}
-          {isFailed && <span style={{ color: "var(--error)", fontWeight: 600 }}>Run {status}</span>}
+          {mapBad > 0 && <span style={{ color: "var(--error)" }}>Bad: {fmtBytesShort(mapBad)} ({badPct?.toFixed(2)}%)</span>}
         </div>
       )}
-      {hasMap && <DiscMap rescued={rescued ?? 0} bad={bad ?? 0} untried={untriedLeft ?? 0} total={total} />}
+
+      {/* Bar */}
+      {hasMap && <DiscMap rescued={mapRescued ?? 0} bad={mapBad ?? 0} untried={untriedLeft ?? 0} total={mapTotal} />}
+
+      {/* Line 3 */}
+      {elapsedEl}
+
+      {/* Line 4 */}
+      {comparisonEl && <div style={{ marginTop: 4 }}>{comparisonEl}</div>}
+    </div>
+  );
+}
+
+// ── Make ISO step list ───────────────────────────────────────────────────────
+
+function MakeIsoSteps({ run }) {
+  if (!run || run.action !== "make_iso_and_replace") return null;
+  const isActive = STATUS_RUNNING.has(run.status);
+  const logText = run.log || "";
+  const stepsDone = ISO_STEPS.map((_, i) => logText.includes(`Step ${i + 1}/5: Done.`));
+  const lastDone = stepsDone.lastIndexOf(true);
+  const pct = (run.output_bytes && run.mapfile_total_bytes)
+    ? Math.min(100, (run.output_bytes / run.mapfile_total_bytes) * 100)
+    : null;
+
+  return (
+    <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "10px 14px", marginBottom: 12, fontSize: 13 }}>
+      {pct != null && (
+        <div style={{ marginBottom: 6 }}>Decrypting: {pct.toFixed(0)}% ({fmtBytesShort(run.output_bytes)} / {fmtBytesShort(run.mapfile_total_bytes)})</div>
+      )}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {ISO_STEPS.slice(0, 4).map((step, i) => (
+          <span
+            key={step}
+            className={`status-pill ${i <= lastDone ? "done" : i === lastDone + 1 && isActive ? "ripping" : "idle"}`}
+            style={{ fontSize: 12, opacity: i > lastDone + 1 ? 0.4 : 1 }}
+          >
+            {i <= lastDone ? `✓ ${step}` : step}
+          </span>
+        ))}
+      </div>
     </div>
   );
 }
 
 // ── Main component ───────────────────────────────────────────────────────────
-
-// ConfirmDialog is imported from ../components/ConfirmDialog
 
 export default function Rescue() {
   const navigate = useNavigate();
@@ -447,14 +338,13 @@ export default function Rescue() {
   const [logLines, setLogLines] = useState([]);
   const [actionPending, setActionPending] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
-  const [readRate, setReadRate] = useState(null); // bytes/sec derived from successive polls
+  const [readRate, setReadRate] = useState(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const logRef = useRef(null);
-  const logOffsetRef = useRef(0); // 0 = not fetched yet; 1 = fetched (stops polling when done)
+  const logOffsetRef = useRef(0);
   const activeRunIdRef = useRef(null);
-  const lastLogTextRef = useRef(""); // dedup: skip setLogLines when text unchanged
-  // Track previous mapfile sample for read-rate computation (mapfile_updated_at based)
-  const prevMapfileRef = useRef(null); // { rescued_bytes, updated_at_ms }
+  const lastLogTextRef = useRef("");
+  const prevMapfileRef = useRef(null);
 
   const fetchStatus = useCallback(() => {
     api.getRescueStatus()
@@ -471,12 +361,6 @@ export default function Rescue() {
           prevMapfileRef.current = null;
           setReadRate(null);
         }
-        // Compute read rate from observed changes in rescued_bytes.
-        // mapfile_updated_at changes every ~2 s (each DB poll) even when
-        // ddrescue hasn't written the mapfile yet, so using it as a timer
-        // gives a ~5× overestimate. Instead we track the client-side timestamp
-        // of when rescued_bytes last changed, and divide the byte delta by that
-        // real elapsed interval (~10 s when ddrescue is running normally).
         const run = d.current_run;
         if (run && STATUS_RUNNING.has(run.status) && run.mapfile_rescued_bytes != null) {
           const bytes = run.mapfile_rescued_bytes;
@@ -486,8 +370,6 @@ export default function Rescue() {
           } else if (bytes !== prev.rescued_bytes) {
             const dtMs = Date.now() - prev.observed_at_ms;
             const dBytes = bytes - prev.rescued_bytes;
-            // Skip rate on first non-zero jump (prev=0): startup lag causes a
-            // multi-second backlog to land in one poll interval, inflating the rate.
             if (dtMs > 0 && dBytes > 0 && prev.rescued_bytes > 0) {
               setReadRate(dBytes / (dtMs / 1000));
             } else if (dtMs > 0 && prev.rescued_bytes > 0) {
@@ -495,13 +377,8 @@ export default function Rescue() {
             }
             prevMapfileRef.current = { rescued_bytes: bytes, observed_at_ms: Date.now() };
           } else {
-            // bytes unchanged — if stalled for >20s (2× mapfile-interval) show 0.
-            // Keep observed_at_ms unchanged so dtMs accumulates correctly when
-            // bytes eventually do change.
             const stalledMs = Date.now() - prev.observed_at_ms;
-            if (stalledMs > 20_000) {
-              setReadRate(0);
-            }
+            if (stalledMs > 20_000) setReadRate(0);
           }
         } else if (!run || !STATUS_RUNNING.has(run?.status)) {
           setReadRate(null);
@@ -522,7 +399,6 @@ export default function Rescue() {
     }
   }, [status?.enabled, navigate]);
 
-  // Log polling — server returns the full VT100-rendered log on every request.
   useEffect(() => {
     let id = null;
     function pollLog() {
@@ -537,16 +413,12 @@ export default function Rescue() {
             lastLogTextRef.current = newText;
             setLogLines(newText ? newText.split("\n") : []);
           }
-          logOffsetRef.current = 1; // mark as fetched
+          logOffsetRef.current = 1;
         })
         .catch(() => {});
     }
     let delayedId = null;
     if (status?.current_run) {
-      // When a run just finished (non-active), reset the offset so we fetch
-      // the final log state one more time (the last in-flight poll may have
-      // landed before the worker wrote its final lines). Schedule a second
-      // delayed fetch as belt-and-suspenders in case of DB write lag.
       if (!STATUS_RUNNING.has(status.current_run.status)) {
         logOffsetRef.current = 0;
         delayedId = setTimeout(() => {
@@ -608,7 +480,6 @@ export default function Rescue() {
       .finally(() => setActionPending(false));
   }
 
-
   if (!status) return <div className="catalogue-dim">Loading rescue status…</div>;
 
   const {
@@ -627,21 +498,40 @@ export default function Rescue() {
   const runActive = run && STATUS_RUNNING.has(run.status);
   const anyBusy = runActive || actionPending;
 
-  // Rescue summary panel: show when there is any rescue data —
-  // non-cleared runs (rescue_unreadable_bytes) or a rescued disc with
-  // installed rescue figures (cleared files but ISO is in datastore).
+  // Show the rescue panel when there is rescue history OR an active/recent run.
   const hasRescueData = rescue_latest_ddrescue != null || rescue_unreadable_bytes != null;
   const hasInstalledRescue = disc?.rip_quality === "rescued" && installed_rescue_unreadable_bytes != null;
   const showRescueSummary = hasRescueData || hasInstalledRescue;
-  // For rescued disc with cleared files: use installed rescue for the summary.
-  const summaryUnreadable = hasRescueData ? rescue_unreadable_bytes : (hasInstalledRescue ? installed_rescue_unreadable_bytes : null);
-  const summaryMainTitle = hasRescueData ? rescue_main_title_unreadable_bytes : (hasInstalledRescue ? installed_rescue_main_title_unreadable_bytes : null);
-  const summaryLatestDdr = hasRescueData ? rescue_latest_ddrescue : null;
+  const showPanel = showRescueSummary || (run != null);
 
-  // Make ISO & Replace: enabled when image exists AND (rescue beats installed
-  // ISO, OR the disc's ISO is missing from the datastore so needs rebuilding).
-  // For rescued discs compare against installed_rescue_unreadable_bytes (the
-  // ddrescue figure for the installed ISO), not the original pipeline rip.
+  // For rescued discs with cleared files: summary pulls from installed rescue figures.
+  const summaryUnreadable = hasRescueData
+    ? rescue_unreadable_bytes
+    : (hasInstalledRescue ? installed_rescue_unreadable_bytes : null);
+  const summaryMainTitle = hasRescueData
+    ? rescue_main_title_unreadable_bytes
+    : (hasInstalledRescue ? installed_rescue_main_title_unreadable_bytes : null);
+
+  // Panel mapfile source: current ddrescue run (active or last), else latest ddrescue run.
+  const ddrescueRun = (run?.action === "ddrescue") ? run : null;
+  const mapfileSource = ddrescueRun ?? rescue_latest_ddrescue;
+  const mapTotal   = mapfileSource?.mapfile_total_bytes ?? null;
+  const mapRescued = mapfileSource?.mapfile_rescued_bytes ?? null;
+  const mapBad     = mapfileSource?.mapfile_bad_bytes ?? null;
+  const mapUntried = mapfileSource?.mapfile_untried_bytes ?? null;
+
+  // Line 1 unread: live mapfile during active ddrescue; stored aggregate otherwise.
+  const panelUnreadable = (ddrescueRun && runActive)
+    ? ((mapUntried ?? 0) + (mapBad ?? 0))
+    : summaryUnreadable;
+  const panelMainTitle = (ddrescueRun && runActive)
+    ? ddrescueRun.main_title_unreadable_bytes
+    : summaryMainTitle;
+
+  // Line 4: compare rescue vs installed rip — only when rescue not yet installed.
+  const showComparison = disc?.rip_quality !== "rescued";
+
+  // Make ISO button logic
   const noUsableRip = disc && (disc.status === "error" || disc.status === "cancelled");
   const referenceUnreadable = (disc?.rip_quality === "rescued" && installed_rescue_unreadable_bytes != null)
     ? installed_rescue_unreadable_bytes
@@ -652,9 +542,6 @@ export default function Rescue() {
     || rescue_unreadable_bytes < referenceUnreadable;
   const makeIsoEnabled = img_exists && (makeIsoQualityOk || disc_iso_missing);
 
-  // Tooltip for buttons disabled because the rescue image is absent.
-  // When a completed ddrescue run exists the image should be there but isn't
-  // (moved/deleted); report its expected path rather than "Run ddrescue first".
   const hasCompletedRun = rescue_unreadable_bytes != null;
   const expectedImgPath = disc && rescue_dir && disc.disc_fingerprint
     ? `${rescue_dir}/${disc.id}-${disc.disc_fingerprint.replace(/:/g, "-")}/${disc.id}.img`
@@ -679,18 +566,22 @@ export default function Rescue() {
           <div style={{ fontWeight: 600, marginBottom: 4 }}>
             {disc.temp_name || `Disc #${disc.id}`}
           </div>
+          {/* Fingerprint on its own line */}
+          <div className="catalogue-dim" style={{ fontSize: 14, marginBottom: 2 }}>
+            Fingerprint: {disc.disc_fingerprint || "—"}
+          </div>
+          {/* Installed rip quality line */}
           <div className="catalogue-dim" style={{ fontSize: 14, marginBottom: 4 }}>
-            Fingerprint: {disc.disc_fingerprint || "—"} · Quality: {disc.rip_quality || "—"}
-            {/* For rescued discs, show installed rescue bytes (ddrescue figure) not the pipeline rip */}
+            {`Installed rip: ${disc.rip_quality || "—"}`}
             {disc.rip_quality === "rescued" ? (
               installed_rescue_unreadable_bytes != null ? (
                 <>
                   <span style={{ color: installed_rescue_unreadable_bytes > 0 ? "var(--error)" : "var(--good)" }}>
-                    {" · "}{installed_rescue_unreadable_bytes > 0
-                      ? `${fmtBytesShort(installed_rescue_unreadable_bytes)} lost (ddrescue)`
-                      : "fully rescued"}
+                    {installed_rescue_unreadable_bytes > 0
+                      ? ` · ${fmtBytesShort(installed_rescue_unreadable_bytes)} lost (ddrescue)`
+                      : " · fully rescued"}
                   </span>
-                  {installed_rescue_main_title_unreadable_bytes != null && installed_rescue_unreadable_bytes > 0 && (
+                  {installed_rescue_unreadable_bytes > 0 && installed_rescue_main_title_unreadable_bytes != null && (
                     installed_rescue_main_title_unreadable_bytes > 0
                       ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(installed_rescue_main_title_unreadable_bytes)} in main title</span>
                       : <span style={{ color: "var(--good)" }}> · main title intact</span>
@@ -786,28 +677,17 @@ export default function Rescue() {
         />
       )}
 
-      {/* Low-space warning before ddrescue */}
+      {/* Low-space warning */}
       {enabled && rescue_dir_free_bytes != null && rescue_disc_total_bytes != null &&
         rescue_dir_free_bytes < rescue_disc_total_bytes + 1_073_741_824 && (
         <div style={{ border: "1px solid var(--warn)", borderRadius: 6, padding: "8px 12px", marginBottom: 12, fontSize: 13, color: "var(--warn)" }}>
           ⚠ Low rescue disk space: {fmtBytesShort(rescue_dir_free_bytes)} free, disc needs ~{fmtBytesShort(rescue_disc_total_bytes + 1_073_741_824)}.
         </div>
       )}
-      {/* Rescue summary panel — when there is no active run but rescue history exists */}
-      {!run && showRescueSummary && (
-        <div style={{ marginLeft: 16, marginRight: 16 }}>
-          <RescueSummaryPanel
-            latestDdrescue={summaryLatestDdr}
-            rescueUnreadable={summaryUnreadable}
-            rescueMainTitleUnreadable={summaryMainTitle}
-          />
-        </div>
-      )}
 
-      {/* Run section: heading, progress panel, output pane — indented to match disc details */}
+      {/* Run header + panel + log */}
       {run && (
         <div style={{ marginLeft: 16, marginRight: 16 }}>
-          {/* Run status row */}
           <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span className="identify-section-label" style={{ marginBottom: 0 }}>
               {ACTION_LABELS[run.action] || run.action}
@@ -823,35 +703,24 @@ export default function Rescue() {
             )}
           </div>
 
-          {/* Rescue summary panel — shown before all run detail panels */}
-          {showRescueSummary && (
-            <RescueSummaryPanel
-              latestDdrescue={summaryLatestDdr}
-              rescueUnreadable={summaryUnreadable}
-              rescueMainTitleUnreadable={summaryMainTitle}
-            />
-          )}
-
-          {/* Progress panel */}
-          {(run.action === "ddrescue" || run.action === "make_iso_and_replace") && (
-            <ProgressPanel
-              run={run}
-              existingUnreadable={
-                disc?.rip_quality === "rescued" && installed_rescue_unreadable_bytes != null
-                  ? installed_rescue_unreadable_bytes
-                  : existing_rip_unreadable_bytes
-              }
-              existingMainTitle={
-                disc?.rip_quality === "rescued"
-                  ? installed_rescue_main_title_unreadable_bytes
-                  : existing_main_title_unreadable_bytes
-              }
-              startedAt={run.started_at}
+          {showPanel && (
+            <RescueImagePanel
+              unreadable={panelUnreadable}
+              mainTitleUnreadable={panelMainTitle}
+              mapTotal={mapTotal}
+              mapRescued={mapRescued}
+              mapBad={mapBad}
+              mapUntried={mapUntried}
+              ddrescueRun={ddrescueRun}
               readRate={readRate}
+              showComparison={showComparison}
+              referenceUnreadable={existing_rip_unreadable_bytes}
+              referenceMainTitle={existing_main_title_unreadable_bytes}
             />
           )}
 
-          {/* Output pane — always visible */}
+          <MakeIsoSteps run={run} />
+
           <div
             ref={logRef}
             onScroll={handleLogScroll}
@@ -859,6 +728,25 @@ export default function Rescue() {
           >
             {logLines.length > 0 ? logLines.join("\n") : <span>No output yet.</span>}
           </div>
+        </div>
+      )}
+
+      {/* No-run summary */}
+      {!run && showPanel && (
+        <div style={{ marginLeft: 16, marginRight: 16 }}>
+          <RescueImagePanel
+            unreadable={panelUnreadable}
+            mainTitleUnreadable={panelMainTitle}
+            mapTotal={mapTotal}
+            mapRescued={mapRescued}
+            mapBad={mapBad}
+            mapUntried={mapUntried}
+            ddrescueRun={ddrescueRun}
+            readRate={readRate}
+            showComparison={showComparison}
+            referenceUnreadable={existing_rip_unreadable_bytes}
+            referenceMainTitle={existing_main_title_unreadable_bytes}
+          />
         </div>
       )}
 
