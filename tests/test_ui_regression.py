@@ -307,6 +307,22 @@ def test_dvd_catalogue_quality_pills(ui_page):
     assert ui_page.locator(".quality-badge.failed").count() >= 1
 
 
+def test_dvd_catalogue_dirty_badge_main_title_modifiers(ui_page):
+    """Dirty badges get mt-intact (amber) or mt-affected (red) CSS modifier when
+    main_title_unreadable_bytes is known; no modifier when unknown."""
+    _goto(ui_page, "/dvd-catalogue")
+    # Fixture disc DirtyIntact: unreadable_bytes=500KB, main_title_unreadable_bytes=0
+    assert ui_page.locator(".quality-badge.dirty.mt-intact").count() >= 1, \
+        "Dirty disc with main_title=0 must have .mt-intact (amber) modifier"
+    # Fixture disc DirtyAffected: unreadable_bytes=628MB, main_title_unreadable_bytes=140MB
+    assert ui_page.locator(".quality-badge.dirty.mt-affected").count() >= 1, \
+        "Dirty disc with main_title>0 must have .mt-affected (red) modifier"
+    # Dirty badges without main-title data must not carry either modifier
+    no_modifier = ui_page.locator(".quality-badge.dirty:not(.mt-intact):not(.mt-affected)")
+    assert no_modifier.count() >= 1, \
+        "Dirty badge with no main-title data must keep plain dirty class (no mt modifier)"
+
+
 def test_dvd_catalogue_no_rip_pill_has_colour(ui_page):
     """Cancelled/failed discs with no usable rip show .status-pill.no-rip (not unstyled)."""
     _goto(ui_page, "/dvd-catalogue")

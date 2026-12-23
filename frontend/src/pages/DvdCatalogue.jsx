@@ -35,6 +35,10 @@ function QualityBadge({ row }) {
         ? ` · ${fmtBytesShort(mainTitleUnreadableRaw)} in main title`
         : " · main title intact")
     : "";
+  // Modifier class for dirty/rescued pills based on main-title impact
+  const mtClass = mainTitleUnreadableRaw == null
+    ? ""
+    : mainTitleUnreadableRaw === 0 ? " mt-intact" : " mt-affected";
 
   if (imported) {
     return <span className="quality-badge legacy">◇ Legacy</span>;
@@ -55,12 +59,12 @@ function QualityBadge({ row }) {
         reason === "dvdbackup_failed" ? "dvdbackup failed; re-ripped with MakeMKV" :
         "ripped with MakeMKV";
       return (
-        <span className={`quality-badge ${isClean ? "clean" : "dirty"}`} title={tooltipReason}>
+        <span className={`quality-badge ${isClean ? "clean" : `dirty${mtClass}`}`} title={tooltipReason}>
           {isClean ? `✓ Clean · MakeMKV · ${reRipLabel}` : `⚠ Dirty · MakeMKV · ${reRipLabel}`}
         </span>
       );
     }
-    if (quality === "dirty") return <span className="quality-badge dirty">⚠ Dirty · dvdbackup · {reRipLabel}{lostSuffix}{mainTitleSuffix}</span>;
+    if (quality === "dirty") return <span className={`quality-badge dirty${mtClass}`}>⚠ Dirty · dvdbackup · {reRipLabel}{lostSuffix}{mainTitleSuffix}</span>;
     if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · {reRipLabel}</span>;
     return <span className="quality-badge pending">◌ Pending</span>;
   }
@@ -82,20 +86,20 @@ function QualityBadge({ row }) {
       reason === "dvdbackup_failed" ? "dvdbackup failed; re-ripped with MakeMKV" :
       "ripped with MakeMKV";
     return (
-      <span className={`quality-badge ${isClean ? "clean" : "dirty"}`} title={tooltipReason}>
+      <span className={`quality-badge ${isClean ? "clean" : `dirty${mtClass}`}`} title={tooltipReason}>
         {isClean ? "✓ Clean · MakeMKV" : "⚠ Dirty · MakeMKV"}
       </span>
     );
   }
   if (quality === "rescued") {
     return (
-      <span className="quality-badge rescued">
+      <span className={`quality-badge rescued${mtClass}`}>
         ✦ Rescued · ddrescue{lostSuffix}{mainTitleSuffix}
       </span>
     );
   }
   if (quality === "dirty") {
-    return <span className="quality-badge dirty">⚠ Dirty · dvdbackup{lostSuffix}{mainTitleSuffix}</span>;
+    return <span className={`quality-badge dirty${mtClass}`}>⚠ Dirty · dvdbackup{lostSuffix}{mainTitleSuffix}</span>;
   }
   if (quality === "clean") {
     return <span className="quality-badge clean">✓ Clean · dvdbackup</span>;

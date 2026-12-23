@@ -166,7 +166,8 @@ def seed_ui_fixtures(engine) -> dict:
     def _rip_job(disc, drive, status, progress_percent=None, progress_stage=None,
                  outcome=None, dvdbackup_outcome=None, makemkv_outcome=None,
                  dvdbackup_seconds=None, makemkv_seconds=None,
-                 iso_size_bytes=None, completed_at=None):
+                 iso_size_bytes=None, completed_at=None,
+                 unreadable_bytes=None, main_title_unreadable_bytes=None):
         rj = RipJob(
             disc_id=disc.id if disc else None,
             drive_id=drive.id if drive else None,
@@ -182,6 +183,8 @@ def seed_ui_fixtures(engine) -> dict:
             dvdbackup_seconds=dvdbackup_seconds,
             makemkv_seconds=makemkv_seconds,
             iso_size_bytes=iso_size_bytes,
+            unreadable_bytes=unreadable_bytes,
+            main_title_unreadable_bytes=main_title_unreadable_bytes,
         )
         s.add(rj)
         s.flush()
@@ -363,6 +366,26 @@ def seed_ui_fixtures(engine) -> dict:
           rip_method="dvdbackup", rip_quality="dirty",
           temp_name="RipAgain", name_confirmed=True,
           volume_label="RIP_AGAIN")
+    # Dirty with main title intact (mt-intact → amber badge)
+    _d_mt_intact = _disc(None, DiscType.dvd, DiscStatus.ripped,
+                         rip_method="dvdbackup", rip_quality="dirty",
+                         temp_name="DirtyIntact", name_confirmed=True,
+                         volume_label="DIRTY_INTACT")
+    _rj_mt_intact = _rip_job(_d_mt_intact, None, JobStatus.done,
+                             outcome="dirty",
+                             unreadable_bytes=500_000,
+                             main_title_unreadable_bytes=0)
+    _d_mt_intact.installed_rip_job_id = _rj_mt_intact.id
+    # Dirty with main title affected (mt-affected → red badge)
+    _d_mt_affected = _disc(None, DiscType.dvd, DiscStatus.ripped,
+                           rip_method="dvdbackup", rip_quality="dirty",
+                           temp_name="DirtyAffected", name_confirmed=True,
+                           volume_label="DIRTY_AFFECTED")
+    _rj_mt_affected = _rip_job(_d_mt_affected, None, JobStatus.done,
+                               outcome="dirty",
+                               unreadable_bytes=628_000_000,
+                               main_title_unreadable_bytes=140_929_024)
+    _d_mt_affected.installed_rip_job_id = _rj_mt_affected.id
 
     # ------------------------------------------------------------------
     # CD discs (various identification states)

@@ -678,6 +678,32 @@ body {
   color: #b45309;
 }
 
+/* Main-title intact (= 0): amber — both dirty and rescued */
+.quality-badge.dirty.mt-intact,
+.quality-badge.rescued.mt-intact {
+  background: rgba(217, 161, 60, 0.15);
+  color: var(--warn);
+}
+
+[data-theme="light"] .quality-badge.dirty.mt-intact,
+[data-theme="light"] .quality-badge.rescued.mt-intact {
+  background: rgba(161, 98, 7, 0.12);
+  color: #b45309;
+}
+
+/* Main-title affected (> 0): red — both dirty and rescued */
+.quality-badge.dirty.mt-affected,
+.quality-badge.rescued.mt-affected {
+  background: rgba(224, 92, 92, 0.15);
+  color: var(--error);
+}
+
+[data-theme="light"] .quality-badge.dirty.mt-affected,
+[data-theme="light"] .quality-badge.rescued.mt-affected {
+  background: rgba(185, 28, 28, 0.1);
+  color: #b91c1c;
+}
+
 [data-theme="light"] .quality-badge.clean {
   background: rgba(22, 101, 52, 0.12);
   color: #15803d;
