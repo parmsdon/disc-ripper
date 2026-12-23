@@ -1872,6 +1872,43 @@ def _action_ddrescue(
     return True
 
 
+def _parse_mapfile_unread_extents(map_path: Path) -> "list[tuple[int, int]] | None":
+    """Return (start_byte, end_byte) pairs for all non-finished extents.
+
+    Reads the ddrescue mapfile directly in Python rather than shelling out to
+    ddrescuelog.  ddrescuelog's -b flag changes output units to sectors, which
+    caused byte-offset mismatch and silently returned 0 for all cancelled runs.
+    """
+    _NON_FINISHED = {"?", "*", "/", "-"}
+    extents: list[tuple[int, int]] = []
+    try:
+        with open(map_path, "r", errors="replace") as f:
+            status_line_seen = False
+            for line in f:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split()
+                if len(parts) < 3:
+                    continue
+                if not status_line_seen:
+                    # First non-comment data line is the current-position status line,
+                    # not a block entry — skip it.
+                    status_line_seen = True
+                    continue
+                try:
+                    pos = int(parts[0], 16)
+                    size = int(parts[1], 16)
+                    status = parts[2]
+                except ValueError:
+                    continue
+                if status in _NON_FINISHED:
+                    extents.append((pos, pos + size))
+    except OSError:
+        return None
+    return extents
+
+
 def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
     """Compute unread bytes inside the disc's main feature (largest VTS).
 
@@ -1885,34 +1922,9 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
     # --- Step 1: unread extents from ddrescue mapfile ---
     if not map_path.exists():
         return None
-    try:
-        # List ALL non-finished block types: non-tried (?), non-trimmed (*),
-        # non-scraped (/), and bad (-).  The old flag -l-/ only listed bad and
-        # non-scraped sectors, missing the non-tried/non-trimmed sectors that
-        # dominate a cancelled or partial rescue run.
-        result = subprocess.run(
-            ["ddrescuelog", "-l?*/-", "-b", "2048", str(map_path)],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode != 0:
-            return None
-    except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
+    unread_extents = _parse_mapfile_unread_extents(map_path)
+    if unread_extents is None:
         return None
-
-    unread_extents: list[tuple[int, int]] = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            pos = int(parts[0], 16) if parts[0].startswith("0x") else int(parts[0])
-            size_v = int(parts[1], 16) if parts[1].startswith("0x") else int(parts[1])
-            unread_extents.append((pos, pos + size_v))
-        except ValueError:
-            continue
 
     if not unread_extents:
         return 0  # no unread bytes at all

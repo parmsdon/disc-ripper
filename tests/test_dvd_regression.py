@@ -6350,66 +6350,49 @@ def test_rescue_worker_cancelled_writes_main_title(tmp_path, db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 124: _analyze_main_title_loss uses -l?*/- (all non-finished sectors)
+# Scenario 124: _analyze_main_title_loss parses mapfile directly (real TMNT fixture)
 # ---------------------------------------------------------------------------
 
 def test_analyze_main_title_loss_tmnt_case(tmp_path):
-    """_analyze_main_title_loss must use ddrescuelog -l?*/- to include non-tried and
-    non-trimmed sectors (not just bad/non-scraped from the old -l-/ flag).
+    """_analyze_main_title_loss must parse the ddrescue mapfile directly in Python,
+    not via ddrescuelog subprocess, so it correctly identifies all non-finished
+    sectors regardless of ddrescuelog version or flag behaviour.
 
-    TMNT disc 741 regression: 68813 non-tried sectors in range 753936..822749
-    all fall inside VTS_01_2 (LBA 573500, 1073672192 B) which is part of the
-    main title VTS_01.  Expected result: 68813 × 2048 = 140,929,024 bytes.
+    TMNT disc 741 regression: the real mapfile has 12688 non-finished extents
+    (*, -, /) totalling 68813 sectors, all inside VTS_01_2/VTS_01_3.
+    Expected: 68813 × 2048 = 140,929,024 bytes.
 
-    With the old -l-/ flag ddrescuelog returned nothing (all sectors were
-    non-tried, not bad/non-scraped) and the function returned 0 incorrectly.
+    The old approach used ddrescuelog with -b 2048, which outputs positions in
+    sector units; the parser treated them as byte offsets and computed no overlap
+    with VTS extents, returning 0 (intact) incorrectly.
     """
-    import subprocess, unittest.mock
+    import shutil, unittest.mock
     from ripper_service.rescue_worker import _analyze_main_title_loss
 
+    _FIXTURES = Path(__file__).parent / "fixtures"
+
+    # Use the real TMNT mapfile fixture (441 KB, 16961 lines).
     map_path = tmp_path / "741.map"
+    shutil.copy(_FIXTURES / "disc741.map", map_path)
+
+    # We can't run isoinfo against a real image in tests — mock it to return
+    # the real isoinfo output captured from the TMNT disc.
     img_path = tmp_path / "741.img"
-    # Stubs — _analyze_main_title_loss checks existence.
-    map_path.write_bytes(b"")
-    img_path.write_bytes(b"")
+    img_path.write_bytes(b"")  # existence stub
 
-    # ddrescuelog output: one extent — 68813 sectors starting at sector 753936.
-    # Byte offset = 753936 * 2048 = 1,543,929,856.
-    # Byte size   = 68813 * 2048 = 140,929,024.
-    # (These are non-tried sectors — only found with -l?*/-, not -l-/)
-    _DDRESCUELOG_OUT = "1543929856  140929024\n"
-
-    # isoinfo -l output matching TMNT disc 741 (link count 0, ;1 suffix format).
-    # VTS_01: largest VTS (1073371136+1073672192+1073360896+465856512 = 3,686,260,736 B)
-    # VTS_02: 18,042,880 B — much smaller, not main title.
-    _ISOINFO_OUT = """\
-Directory listing of /VIDEO_TS/
-----------   0    0    0      1073371136 Mar 25 2014 [  49393 00]  VTS_01_1.VOB;1
-----------   0    0    0      1073672192 Mar 25 2014 [ 573500 00]  VTS_01_2.VOB;1
-----------   0    0    0      1073360896 Mar 25 2014 [1097754 00]  VTS_01_3.VOB;1
-----------   0    0    0       465856512 Mar 25 2014 [1621856 00]  VTS_01_4.VOB;1
-----------   0    0    0        18042880 Mar 25 2014 [1849383 00]  VTS_02_1.VOB;1
-"""
+    _ISOINFO_OUT = (_FIXTURES / "disc741_isoinfo.txt").read_text()
 
     def _fake_run(cmd, **kw):
         r = unittest.mock.MagicMock()
         r.returncode = 0
-        if "ddrescuelog" in cmd[0]:
-            # Verify the flag: must include all non-finished types.
-            flag_arg = next((a for a in cmd if a.startswith("-l")), "")
-            assert "?" in flag_arg and "*" in flag_arg, (
-                f"ddrescuelog call must use -l?*/- (all non-finished); got flag {flag_arg!r}"
-            )
-            r.stdout = _DDRESCUELOG_OUT
-        else:
-            r.stdout = _ISOINFO_OUT
+        r.stdout = _ISOINFO_OUT
         return r
 
     with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
         result = _analyze_main_title_loss(map_path, img_path)
 
     assert result == 140_929_024, (
-        f"_analyze_main_title_loss must return 140,929,024 for the TMNT case; got {result!r}"
+        f"_analyze_main_title_loss must return 140,929,024 for the real TMNT mapfile; got {result!r}"
     )
 
 
