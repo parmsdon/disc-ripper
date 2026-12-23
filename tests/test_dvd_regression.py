@@ -6397,6 +6397,53 @@ def test_analyze_main_title_loss_tmnt_case(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Scenario 124b: _parse_mapfile_unread_extents includes '?' (non-tried) blocks
+# ---------------------------------------------------------------------------
+
+def test_parse_mapfile_unread_extents_includes_non_tried(tmp_path):
+    """_parse_mapfile_unread_extents must count '?' (non-tried) blocks.
+
+    The 741.map fixture has no '?' blocks (the run reached the trim phase), so
+    this test verifies '?' explicitly with a synthetic mapfile containing all
+    four non-finished status types plus a rescued '+' block that must be excluded.
+    """
+    from ripper_service.rescue_worker import _parse_mapfile_unread_extents
+
+    # Synthetic mapfile with one block of each non-finished type and one rescued block.
+    # Byte positions chosen to be large enough to look like real LBA data.
+    map_content = """\
+# Mapfile. Created by GNU ddrescue version 1.30
+# current_pos  current_status  current_pass
+0x00000000     ?               1
+#      pos        size  status
+0x00100000  0x00001000  +
+0x00101000  0x00001000  ?
+0x00102000  0x00001000  *
+0x00103000  0x00001000  /
+0x00104000  0x00001000  -
+0x00105000  0x00001000  +
+"""
+    map_path = tmp_path / "test.map"
+    map_path.write_text(map_content)
+
+    extents = _parse_mapfile_unread_extents(map_path)
+
+    assert extents is not None
+    # Only the 4 non-finished blocks; the two '+' blocks must be excluded.
+    assert len(extents) == 4, f"expected 4 non-finished extents; got {len(extents)}: {extents}"
+    total_bytes = sum(e - s for s, e in extents)
+    assert total_bytes == 4 * 0x1000, (
+        f"expected 4×4096 = {4*4096} bytes; got {total_bytes}"
+    )
+    # Verify each status is covered.
+    starts = {s for s, _ in extents}
+    assert 0x00101000 in starts, "? block must be in extents"
+    assert 0x00102000 in starts, "* block must be in extents"
+    assert 0x00103000 in starts, "/ block must be in extents"
+    assert 0x00104000 in starts, "- block must be in extents"
+
+
+# ---------------------------------------------------------------------------
 # Scenario 125: rescue status includes cancelled runs in rescue_unreadable_bytes
 # ---------------------------------------------------------------------------
 
