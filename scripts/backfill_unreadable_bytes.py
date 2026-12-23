@@ -35,7 +35,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from common.config import get_db_url, get_store_path, load_config
+from common.config import get_db_url, load_config
 from common.models import Disc, JobStatus, RipJob
 
 _PADDING_RE = re.compile(r"padding\s+(\d+)\s+blocks", re.IGNORECASE)
@@ -153,7 +153,7 @@ def main() -> None:
 
     if args.main_title:
         print("\n── Main-title backfill ─────────────────────────────────────────────────────")
-        datastore_root = Path(get_store_path(cfg))
+        datastore_root = Path(cfg["storage"]["datastore_root"])
         mt_rows = session.scalars(
             select(RipJob).where(
                 RipJob.main_title_unreadable_bytes.is_(None),
