@@ -40,6 +40,8 @@ _DRY_RUN_SCRIPTS = [
         "backfill_rescue_unreadable.py",     ["--dry-run"]),
     ("backfill_rescue_main_title.py",
         "backfill_rescue_main_title.py",     ["--dry-run"]),
+    ("backfill_installed_rip_job.py",
+        "backfill_installed_rip_job.py",     ["--dry-run"]),
     ("bulk_import.py",
         "bulk_import.py",                    ["--dry-run"]),
     ("generate_library.py",

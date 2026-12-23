@@ -253,7 +253,22 @@ def dvd_catalogue():
         if rf.disc_id is not None
     }
 
-    # Pre-fetch most-recent completed rip job unreadable_bytes per disc (for Dirty pill).
+    # Pre-fetch unreadable bytes per disc for the Dirty pill.
+    # Primary: read from the job that produced the installed ISO (installed_rip_job_id).
+    # Fallback: most-recent done/error job for discs without installed_rip_job_id
+    # (pre-backfill discs), so the transition from old to new data is seamless.
+    _disc_unreadable: dict = {}
+    _disc_main_title_unreadable: dict = {}
+
+    _installed_rows = session.execute(
+        select(Disc.id.label("disc_id"), RipJob.unreadable_bytes, RipJob.main_title_unreadable_bytes)
+        .join(RipJob, Disc.installed_rip_job_id == RipJob.id)
+        .where(Disc.installed_rip_job_id.isnot(None))
+    ).all()
+    for r in _installed_rows:
+        _disc_unreadable[r.disc_id] = r.unreadable_bytes
+        _disc_main_title_unreadable[r.disc_id] = r.main_title_unreadable_bytes
+
     _rj_rn = func.row_number().over(
         partition_by=RipJob.disc_id,
         order_by=RipJob.created_at.desc(),
@@ -268,8 +283,10 @@ def dvd_catalogue():
         select(_rj_sub.c.disc_id, _rj_sub.c.unreadable_bytes, _rj_sub.c.main_title_unreadable_bytes)
         .where(_rj_sub.c.rn == 1)
     ).all()
-    _disc_unreadable: dict = {r.disc_id: r.unreadable_bytes for r in _rj_rows}
-    _disc_main_title_unreadable: dict = {r.disc_id: r.main_title_unreadable_bytes for r in _rj_rows}
+    for r in _rj_rows:
+        if r.disc_id not in _disc_unreadable:
+            _disc_unreadable[r.disc_id] = r.unreadable_bytes
+            _disc_main_title_unreadable[r.disc_id] = r.main_title_unreadable_bytes
 
     # For rescued discs: find the ddrescue run that fed the installed ISO.
     # Same logic as _should_replace_rescued in job_starter.py:

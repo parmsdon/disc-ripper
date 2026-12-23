@@ -228,16 +228,23 @@ def rescue_status():
 
     disc_data = None
     existing_rip_unreadable_bytes = None
+    existing_main_title_unreadable_bytes = None
     existing_rip_method = None
     installed_rescue_unreadable_bytes = None
     if disc:
-        # Latest completed rip job for quality comparison.
-        last_rip = _last_completed_rip_job(session, disc.id)
-        existing_rip_unreadable_bytes = last_rip.unreadable_bytes if last_rip else None
-        if last_rip:
-            if last_rip.dvdbackup_outcome not in (None, "not_run"):
+        # Installed rip job: use installed_rip_job_id if set; fall back to
+        # most-recent completed job for pre-backfill discs with dirty/clean quality.
+        installed_rip = None
+        if disc.installed_rip_job_id:
+            installed_rip = session.get(RipJob, disc.installed_rip_job_id)
+        if installed_rip is None and disc.rip_quality in ("dirty", "clean"):
+            installed_rip = _last_completed_rip_job(session, disc.id)
+
+        existing_rip_unreadable_bytes = installed_rip.unreadable_bytes if installed_rip else None
+        if installed_rip:
+            if installed_rip.dvdbackup_outcome not in (None, "not_run"):
                 existing_rip_method = "dvdbackup"
-            elif last_rip.makemkv_outcome not in (None, "not_run"):
+            elif installed_rip.makemkv_outcome not in (None, "not_run"):
                 existing_rip_method = "makemkv"
             else:
                 existing_rip_method = disc.rip_method  # fall back to disc-level method
@@ -245,7 +252,7 @@ def rescue_status():
             existing_rip_method = None
 
         # For rescued discs, find the ddrescue run that produced the installed ISO
-        # (same logic as _should_replace_rescued in job_starter). Used by the UI
+        # (same logic as _should_replace in job_starter). Used by the UI
         # to compare the current rescue image against what's already installed, not
         # the original pipeline rip.
         if disc.rip_quality == "rescued":
@@ -274,7 +281,7 @@ def rescue_status():
                 if _ddr:
                     installed_rescue_unreadable_bytes = _ddr.ddrescue_unreadable_bytes
 
-        existing_main_title_unreadable_bytes = last_rip.main_title_unreadable_bytes if last_rip else None
+        existing_main_title_unreadable_bytes = installed_rip.main_title_unreadable_bytes if installed_rip else None
         disc_data = {
             "id": disc.id,
             "temp_name": disc.temp_name,
@@ -418,6 +425,7 @@ def rescue_status():
         "untried_drives": untried_drives,
         "current_drive_label": rescue_drive.label if rescue_drive else None,
         "existing_rip_unreadable_bytes": existing_rip_unreadable_bytes,
+        "existing_main_title_unreadable_bytes": existing_main_title_unreadable_bytes,
         "existing_rip_method": existing_rip_method,
         "installed_rescue_unreadable_bytes": installed_rescue_unreadable_bytes,
         "rescue_unreadable_bytes": rescue_unreadable_bytes,

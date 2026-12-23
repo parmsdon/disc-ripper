@@ -591,14 +591,15 @@ def _finish_success_makemkv(
         # Keep disc.rip_reason (do not clear it — UI shows "MakeMKV · protected" etc.)
         # MakeMKV path: no byte count available, so pass None — a dirty MakeMKV rip
         # never replaces a rescued result (no way to compare quality).
-        replace = _should_replace_rescued(session, disc, dirty, new_unreadable_bytes=None)
+        replace = _should_replace(session, disc, dirty, new_unreadable_bytes=None)
         if replace:
             disc.rip_quality = "dirty" if dirty else "clean"
             disc.needs_rerip = dirty
             disc.error_message = None  # clear any error from a previous failed attempt
+            disc.installed_rip_job_id = rip_job.id
         else:
             logger.info(
-                "RipJob %s (MakeMKV): keeping rescued result for disc #%s (new rip is dirty)",
+                "RipJob %s (MakeMKV): keeping existing result for disc #%s (new rip is not better)",
                 rip_job_id, disc_id,
             )
         disc.status = DiscStatus.ripped
@@ -1086,7 +1087,15 @@ def _finish_success(
                     )
 
         new_unreadable = _parse_dvdbackup_unreadable_bytes(rip_job.log)
-        replace = _should_replace_rescued(session, disc, dirty, new_unreadable)
+        # Compute main-title loss before keep-best so the comparison can use it.
+        new_main_title: "int | None" = None
+        if dirty and rip_job.log:
+            disc_label_for_analysis = disc.volume_label or f"disc_{disc_id}"
+            new_main_title = _compute_main_title_loss_dvdbackup(
+                rip_job.log, scratch_dir, disc_label_for_analysis,
+            )
+
+        replace = _should_replace(session, disc, dirty, new_unreadable, new_main_title)
 
         if replace:
             # dirty -> flag for a re-rip next time this disc is reinserted
@@ -1096,11 +1105,12 @@ def _finish_success(
             disc.needs_rerip = dirty
             disc.error_message = None  # clear any error from a previous failed attempt
             disc.status = DiscStatus.ripped
+            disc.installed_rip_job_id = rip_job.id
         else:
-            # Rescued result is better than this dirty rip — keep rescued.
+            # Existing result is better than this dirty rip — keep it.
             logger.info(
-                "Rip job %s: keeping rescued result for disc #%s "
-                "(new dirty=%s bytes, rescue was better)",
+                "Rip job %s: keeping existing result for disc #%s "
+                "(new dirty=%s bytes, existing was better)",
                 rip_job_id, disc_id, new_unreadable,
             )
             disc.status = DiscStatus.ripped
@@ -1120,11 +1130,7 @@ def _finish_success(
         except OSError:
             pass
         rip_job.unreadable_bytes = new_unreadable
-        if dirty and rip_job.log:
-            disc_label_for_analysis = disc.volume_label or f"disc_{disc_id}"
-            rip_job.main_title_unreadable_bytes = _compute_main_title_loss_dvdbackup(
-                rip_job.log, scratch_dir, disc_label_for_analysis,
-            )
+        rip_job.main_title_unreadable_bytes = new_main_title
 
         session.commit()
         logger.info(
@@ -1164,19 +1170,45 @@ def _finish_success(
         _cleanup_scratch_dir(scratch_dir)
 
 
-def _should_replace_rescued(session, disc, dirty: bool, new_unreadable_bytes) -> bool:
-    """Keep-best ranking: Clean > Rescued > Dirty > Failed.
+def _should_replace(
+    session, disc, dirty: bool,
+    new_unreadable_bytes, new_main_title_bytes=None,
+) -> bool:
+    """Keep-best ranking: Clean > Rescued ≥ Dirty > Failed.
 
-    Returns True if the new rip result should replace a 'rescued' disc.
-    - Clean always replaces.
-    - Dirty only replaces when it has strictly fewer unreadable bytes than the rescue.
-    For non-rescued discs always returns True (no change to existing behaviour).
+    Returns True if the new rip should replace the disc's current installed rip.
+
+    Dirty-vs-Dirty: replace only when the new rip has strictly fewer unreadable
+    bytes than the installed dirty rip.  If both have main_title_unreadable_bytes,
+    use that figure instead (a smaller main-title loss is more important than
+    overall padding count).
+
+    Dirty-vs-Rescued: replace only when the new rip has strictly fewer bytes
+    than the ddrescue run that produced the installed rescue ISO.
+
+    Clean always replaces everything.
+    Non-dirty/non-rescued discs (None, failed, …) always accept a new rip.
     """
+    if disc.rip_quality == "dirty":
+        if not dirty:
+            return True  # clean always beats dirty
+        # Dirty vs dirty: only replace with strictly fewer bytes.
+        if new_unreadable_bytes is None:
+            return False
+        installed_job = _get_installed_rip_job(session, disc)
+        if installed_job is None or installed_job.unreadable_bytes is None:
+            return False
+        # Prefer main-title comparison when both sides have the figure.
+        if (new_main_title_bytes is not None
+                and installed_job.main_title_unreadable_bytes is not None):
+            return new_main_title_bytes < installed_job.main_title_unreadable_bytes
+        return new_unreadable_bytes < installed_job.unreadable_bytes
+
     if disc.rip_quality != "rescued":
         return True
     if not dirty:
         return True  # clean beats rescued
-    # Dirty: replace only if strictly fewer bytes lost than the rescue ISO.
+    # Dirty vs rescued: replace only if strictly fewer bytes lost than the rescue ISO.
     if new_unreadable_bytes is None:
         return False
     # The installed rescue ISO was produced by the most recent done
@@ -1210,6 +1242,24 @@ def _should_replace_rescued(session, disc, dirty: bool, new_unreadable_bytes) ->
     if rescue_run is None:
         return False
     return new_unreadable_bytes < rescue_run.ddrescue_unreadable_bytes
+
+
+def _get_installed_rip_job(session, disc):
+    """Return the RipJob that produced the disc's installed ISO, or None."""
+    if disc.installed_rip_job_id is not None:
+        return session.get(RipJob, disc.installed_rip_job_id)
+    # Fallback for discs without installed_rip_job_id (pre-backfill): most
+    # recent done job whose outcome matches the current quality.
+    return session.scalars(
+        select(RipJob)
+        .where(
+            RipJob.disc_id == disc.id,
+            RipJob.status == JobStatus.done,
+            RipJob.outcome == disc.rip_quality,
+        )
+        .order_by(RipJob.created_at.desc())
+        .limit(1)
+    ).first()
 
 
 def _dirty_iso_exists(disc, datastore_root: str) -> bool:

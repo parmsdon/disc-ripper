@@ -265,11 +265,22 @@ class Disc(Base):
     # FK uses SET NULL so deleting the referenced disc clears the pointer.
     possible_duplicate_of_id = Column(Integer, ForeignKey("discs.id", ondelete="SET NULL"), nullable=True)
 
+    # FK to the RipJob that produced the currently-installed ISO.  Set whenever
+    # a rip is installed or kept as keep-best winner; cleared to NULL when a
+    # rescue ISO replaces a pipeline rip.  Used by the catalogue and rescue tab
+    # to show figures from the right job, not the most-recent job.
+    installed_rip_job_id = Column(Integer, ForeignKey("rip_jobs.id", ondelete="SET NULL"), nullable=True)
+
     drive = relationship("Drive", back_populates="discs")
     catalog = relationship("Catalog", back_populates="discs")
     tracks = relationship("CDTrack", back_populates="disc", cascade="all, delete-orphan")
     lookup_candidates = relationship("LookupCandidate", back_populates="disc", cascade="all, delete-orphan")
-    rip_jobs = relationship("RipJob", back_populates="disc", passive_deletes=True)
+    rip_jobs = relationship(
+        "RipJob",
+        back_populates="disc",
+        passive_deletes=True,
+        foreign_keys="RipJob.disc_id",
+    )
     encode_jobs = relationship("EncodeJob", back_populates="disc", cascade="all, delete-orphan")
     rescue_file = relationship("RescueFile", back_populates="disc", uselist=False, cascade="all, delete-orphan")
 
@@ -375,7 +386,7 @@ class RipJob(Base):
     # (largest total VOB size). NULL = analysis not done or failed; 0 = intact.
     main_title_unreadable_bytes = Column(BigInteger, nullable=True)
 
-    disc = relationship("Disc", back_populates="rip_jobs")
+    disc = relationship("Disc", back_populates="rip_jobs", foreign_keys=[disc_id])
     drive = relationship("Drive", back_populates="rip_jobs")
 
 

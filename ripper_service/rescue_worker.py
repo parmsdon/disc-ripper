@@ -1488,6 +1488,9 @@ def _action_make_iso_and_replace(
         disc_row.error_message = None
         disc_row.needs_rerip = False
         disc_row.ripped_at = naive_utcnow()
+        # Rescue ISO is not from a RipJob; clear the pipeline pointer so the
+        # catalogue reads from the rescue run, not a stale pipeline job.
+        disc_row.installed_rip_job_id = None
         sess.commit()
 
         # Invalidate old encode jobs.

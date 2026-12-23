@@ -98,7 +98,14 @@ Scenarios:
 103.  rescue_process_runs_called_on_prod        – main.run() has no env==dev gate; process_rescue_runs works on prod
 104.  rescue_pills_reset_after_clear             – drive_history empty after clear; cleared_at stamped
 105.  rescue_new_run_after_clear_fresh           – only the new run appears in drive_history after clear
-106.  rescue_keep_best_uses_cleared_runs         – _should_replace_rescued works when runs have cleared_at
+106.  rescue_keep_best_uses_cleared_runs         – _should_replace works when runs have cleared_at
+112.  installed_rip_job_set_on_success           – _finish_success sets disc.installed_rip_job_id; not changed on fail
+113.  catalogue_reads_installed_rip_job          – catalogue reads bytes from installed_rip_job_id, not latest job
+114.  rescue_status_reads_installed_rip_job      – rescue status reads bytes from installed_rip_job_id, not latest job
+115.  keep_best_dirty_vs_dirty_fewer_bytes       – dirty re-rip with fewer total bytes replaces installed dirty rip
+116.  keep_best_dirty_vs_dirty_more_bytes        – dirty re-rip with more bytes keeps installed dirty rip (Charlie #863 regression)
+117.  keep_best_dirty_vs_dirty_main_title        – dirty re-rip uses main-title bytes when both sides have figures
+118.  keep_best_clean_replaces_dirty             – clean rip always replaces an installed dirty rip
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
 """
@@ -4908,7 +4915,7 @@ def test_audit_rescue_stale_files(flask_client):
 # ---------------------------------------------------------------------------
 # 104. rescue_pills_reset_after_clear       – drive_history empty after clear; cleared_at stamped
 # 105. rescue_new_run_after_clear_fresh     – only the new run appears in drive_history after clear
-# 106. rescue_keep_best_uses_cleared_runs   – _should_replace_rescued works when runs have cleared_at
+# 106. rescue_keep_best_uses_cleared_runs   – _should_replace works when runs have cleared_at
 
 def test_rescue_pills_reset_after_clear(flask_client):
     """drive_history must be empty after clear_files stamps cleared_at.
@@ -5058,7 +5065,7 @@ def test_rescue_new_run_after_clear_starts_fresh(flask_client):
 
 
 def test_rescue_keep_best_uses_cleared_runs(db, _encode_profile_id):
-    """_should_replace_rescued must still work when rescue runs have cleared_at set.
+    """_should_replace must still work when rescue runs have cleared_at set.
 
     Scenario 106: a rescued disc's ddrescue and make_iso runs have cleared_at
     stamped (files removed).  A new dirty rip with fewer bytes must still be
@@ -5548,4 +5555,421 @@ def test_audit_rescue_storage_field(flask_client):
     )
     assert storage.get("files_disc_count") == 2, (
         f"rescue.storage.files_disc_count mismatch: {storage.get('files_disc_count')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 112: installed_rip_job_id set when rip succeeds; not changed on fail
+# ---------------------------------------------------------------------------
+
+def test_installed_rip_job_set_on_success(db, _encode_profile_id):
+    """_finish_success must set disc.installed_rip_job_id to the winning job id.
+    A subsequent rip with more bytes must leave installed_rip_job_id pointing at the
+    original job, not the worse one.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s112")
+    job1 = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    _finish_success(
+        job1.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.installed_rip_job_id == job1.id, (
+        f"installed_rip_job_id must be set to job1.id={job1.id}; "
+        f"got {disc_after.installed_rip_job_id!r}"
+    )
+
+    # Second rip: more bytes → keep-best keeps job1; installed_rip_job_id unchanged.
+    job2 = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    job2.log = "padding 999 blocks\n"  # 999*2048 = much more than nothing
+    session.commit()
+
+    _finish_success(
+        job2.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after2 = session.get(Disc, disc.id)
+    assert disc_after2.installed_rip_job_id == job1.id, (
+        f"installed_rip_job_id must stay on job1 when keep-best keeps existing; "
+        f"got {disc_after2.installed_rip_job_id!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 113: catalogue reads bytes from installed_rip_job_id, not latest job
+# ---------------------------------------------------------------------------
+
+def test_catalogue_reads_installed_rip_job(flask_client):
+    """TMNT regression: catalogue pill must show figures from installed_rip_job_id,
+    not the most-recent job.  Later failed/cancelled jobs must not corrupt the
+    displayed byte count.
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s113")
+    disc.status = DiscStatus.ripped
+    disc.rip_quality = "dirty"
+
+    cat = Catalog(title="Test Film 113", year=2000, collection_number=9113)
+    session.add(cat)
+    session.flush()
+    disc.catalog_id = cat.id
+
+    # The installed job: 628 MB dirty.
+    installed_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=628_199_424,
+        main_title_unreadable_bytes=620_000_000,
+        created_at=naive_utcnow(),
+    )
+    session.add(installed_job)
+    session.flush()
+    disc.installed_rip_job_id = installed_job.id
+
+    # A later failed job with no bytes figure.
+    later_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.error,
+        outcome=None,
+        created_at=naive_utcnow(),
+    )
+    session.add(later_job)
+    session.commit()
+
+    resp = client.get("/api/catalog/dvd-catalogue")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    disc_rows = [r for r in rows if r.get("disc_id") == disc.id]
+    assert disc_rows, (
+        f"Disc {disc.id} must appear in catalogue; got ids: "
+        f"{[r.get('disc_id') for r in rows]}"
+    )
+    row = disc_rows[0]
+    assert row.get("disc_unreadable_bytes") == 628_199_424, (
+        f"disc_unreadable_bytes must come from installed_rip_job_id={installed_job.id}; "
+        f"got {row.get('disc_unreadable_bytes')!r}"
+    )
+    assert row.get("disc_main_title_unreadable_bytes") == 620_000_000, (
+        f"disc_main_title_unreadable_bytes must come from installed job; "
+        f"got {row.get('disc_main_title_unreadable_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 114: rescue status reads bytes from installed_rip_job_id, not latest
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_reads_installed_rip_job(flask_client):
+    """Rescue tab must show existing_rip_unreadable_bytes from installed_rip_job_id,
+    not from the most-recent completed job.
+    """
+    client, session, factory, drive_id, cfg_orig, root = flask_client
+    app = _create_flask_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    dev_cfg["drives"] = []
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    s = session.get(Setting, "ripper_rescue_dir")
+    if s:
+        s.value = "/projects/dvd_rescue_work/dev"
+    else:
+        session.add(Setting(key="ripper_rescue_dir", value="/projects/dvd_rescue_work/dev"))
+
+    drv = Drive(device_path="/dev/sr_test114", label="Drive 1", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-s114")
+    disc.status = DiscStatus.ripped
+    disc.rip_quality = "dirty"
+    disc.rip_method = "dvdbackup"
+
+    # The installed job with the correct byte count.
+    installed_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drv.id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=5_000_000,
+        main_title_unreadable_bytes=4_800_000,
+        created_at=naive_utcnow(),
+    )
+    session.add(installed_job)
+    session.flush()
+    disc.installed_rip_job_id = installed_job.id
+
+    # A later failed job (timeout, no bytes) — must NOT be used.
+    later_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drv.id,
+        status=JobStatus.error,
+        outcome=None,
+        unreadable_bytes=None,
+        created_at=naive_utcnow(),
+    )
+    session.add(later_job)
+    session.commit()
+
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data.get("existing_rip_unreadable_bytes") == 5_000_000, (
+        f"existing_rip_unreadable_bytes must come from installed job; "
+        f"got {data.get('existing_rip_unreadable_bytes')!r}"
+    )
+    assert data.get("existing_main_title_unreadable_bytes") == 4_800_000, (
+        f"existing_main_title_unreadable_bytes must come from installed job; "
+        f"got {data.get('existing_main_title_unreadable_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 115: Dirty-vs-dirty: fewer total bytes replaces installed dirty
+# ---------------------------------------------------------------------------
+
+def test_keep_best_dirty_vs_dirty_fewer_bytes(db, _encode_profile_id):
+    """A dirty re-rip with strictly fewer unreadable bytes must replace an
+    existing dirty rip.  Regression for Charlie disc #863: job 919 (40.8 MB)
+    replaced by job 926 (54.1 MB) was wrong; this scenario verifies the
+    correct direction.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s115", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    # Installed job: 54 MB dirty (the "bad" state from Charlie #863).
+    installed_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=54 * 1024 * 1024,
+        created_at=naive_utcnow(),
+    )
+    session.add(installed_job)
+    session.flush()
+    disc.installed_rip_job_id = installed_job.id
+
+    # New job: 40 MB dirty — fewer bytes → should replace.
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # 40 MB / 2048 = 20480 blocks
+    job.log = "padding 20480 blocks\n"
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.installed_rip_job_id == job.id, (
+        f"New dirty job with fewer bytes must become installed; "
+        f"got installed_rip_job_id={disc_after.installed_rip_job_id!r}"
+    )
+    job_after = session.get(RipJob, job.id)
+    assert job_after.unreadable_bytes == 20480 * 2048, (
+        f"unreadable_bytes must be {20480*2048}; got {job_after.unreadable_bytes!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 116: Dirty-vs-dirty: more bytes keeps installed dirty (Charlie #863 fix)
+# ---------------------------------------------------------------------------
+
+def test_keep_best_dirty_vs_dirty_more_bytes(db, _encode_profile_id):
+    """Charlie disc #863 regression: job 919 (40.8 MB installed) must NOT be
+    replaced by job 926 (54.1 MB more-bytes rip).
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s116", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    # Installed job: 40 MB (the better rip).
+    installed_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=40 * 1024 * 1024,
+        created_at=naive_utcnow(),
+    )
+    session.add(installed_job)
+    session.flush()
+    disc.installed_rip_job_id = installed_job.id
+
+    # New job: 54 MB dirty — more bytes → must NOT replace.
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    # 54 MB / 2048 = 27648 blocks
+    job.log = "padding 27648 blocks\n"
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=True, dvdbackup_outcome="dirty",
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.installed_rip_job_id == installed_job.id, (
+        f"Installed job with fewer bytes must be kept; "
+        f"got installed_rip_job_id={disc_after.installed_rip_job_id!r}"
+    )
+    assert disc_after.rip_quality == "dirty", (
+        f"rip_quality must remain dirty; got {disc_after.rip_quality!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 117: Dirty-vs-dirty uses main-title bytes when both sides have figures
+# ---------------------------------------------------------------------------
+
+def test_keep_best_dirty_vs_dirty_main_title(db, _encode_profile_id):
+    """When both the installed job and the new job have main_title_unreadable_bytes,
+    keep-best must compare by main-title figures, not total bytes.
+
+    Setup: installed has 50 MB total / 10 MB main-title.
+           new rip has 40 MB total / 15 MB main-title.
+
+    Total says new is better (40 < 50); main-title says installed is better
+    (10 < 15).  The main-title figure must win: installed is kept.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s117", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    installed_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=50 * 1024 * 1024,
+        main_title_unreadable_bytes=10 * 1024 * 1024,
+        created_at=naive_utcnow(),
+    )
+    session.add(installed_job)
+    session.flush()
+    disc.installed_rip_job_id = installed_job.id
+    session.commit()
+
+    from ripper_service.job_starter import _should_replace
+
+    class _FakeSession:
+        def get(self, model, pk):
+            return installed_job
+        def scalars(self, stmt):
+            class _R:
+                def first(self_):
+                    return installed_job
+            return _R()
+
+    # new_unreadable < installed → normally replaces; but new_main_title > installed → keeps.
+    result = _should_replace(
+        _FakeSession(), disc,
+        dirty=True,
+        new_unreadable_bytes=40 * 1024 * 1024,
+        new_main_title_bytes=15 * 1024 * 1024,
+    )
+    assert result is False, (
+        "Main-title comparison (15 MB > 10 MB installed) must keep existing rip; "
+        f"_should_replace returned {result!r}"
+    )
+
+    # Without main-title figures, total bytes wins (40 < 50 → replaces).
+    result_no_mt = _should_replace(
+        _FakeSession(), disc,
+        dirty=True,
+        new_unreadable_bytes=40 * 1024 * 1024,
+        new_main_title_bytes=None,
+    )
+    assert result_no_mt is True, (
+        "Without main-title, total bytes comparison (40 MB < 50 MB) must replace; "
+        f"_should_replace returned {result_no_mt!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 118: Clean always replaces dirty
+# ---------------------------------------------------------------------------
+
+def test_keep_best_clean_replaces_dirty(db, _encode_profile_id):
+    """A clean rip must always replace an installed dirty rip, regardless of
+    byte counts.
+    """
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s118", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    # Installed dirty job with zero unreadable bytes.
+    installed_job = RipJob(
+        disc_id=disc.id,
+        drive_id=drive_id,
+        status=JobStatus.done,
+        outcome="dirty",
+        dvdbackup_outcome="dirty",
+        unreadable_bytes=0,
+        main_title_unreadable_bytes=0,
+        created_at=naive_utcnow(),
+    )
+    session.add(installed_job)
+    session.flush()
+    disc.installed_rip_job_id = installed_job.id
+
+    # Clean re-rip → must replace.
+    job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
+    session.commit()
+
+    _finish_success(
+        job.id, "Drive 1", disc.id,
+        iso_dir_for(disc.id, root), cfg,
+        str(Path(root) / "scratch" / str(disc.id)),
+        factory,
+        dirty=False,
+    )
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_quality == "clean", (
+        f"Clean rip must replace dirty; got rip_quality={disc_after.rip_quality!r}"
+    )
+    assert disc_after.installed_rip_job_id == job.id, (
+        f"installed_rip_job_id must point to new clean job; "
+        f"got {disc_after.installed_rip_job_id!r}"
     )
