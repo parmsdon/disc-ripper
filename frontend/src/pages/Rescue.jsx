@@ -494,7 +494,7 @@ export default function Rescue() {
     installed_rescue_unreadable_bytes, installed_rescue_main_title_unreadable_bytes,
     drive_history, untried_drives, current_drive_label,
     rescue_unreadable_bytes, rescue_main_title_unreadable_bytes, rescue_latest_ddrescue,
-    disc_iso_missing,
+    disc_iso_missing, has_rescue_files,
   } = status;
   const run = current_run;
   const runActive = run && STATUS_RUNNING.has(run.status);
@@ -543,6 +543,7 @@ export default function Rescue() {
     || referenceUnreadable == null
     || rescue_unreadable_bytes < referenceUnreadable;
   const makeIsoEnabled = img_exists && (makeIsoQualityOk || disc_iso_missing);
+  const clearEnabled = Boolean(has_rescue_files);
 
   const hasCompletedRun = rescue_unreadable_bytes != null;
   const expectedImgPath = disc && rescue_dir && disc.disc_fingerprint
@@ -656,7 +657,12 @@ export default function Rescue() {
           >
             {ACTION_LABELS.make_iso_and_replace}
           </button>
-          <button onClick={handleClearFiles} disabled={anyBusy} className="ripping-pause">
+          <button
+            onClick={handleClearFiles}
+            disabled={anyBusy || !clearEnabled}
+            title={!clearEnabled ? "No rescue files on disk for this disc" : undefined}
+            className="ripping-pause"
+          >
             {ACTION_LABELS.clear_files}
           </button>
         </div>

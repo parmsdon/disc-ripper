@@ -6785,3 +6785,74 @@ def test_analyze_main_title_loss_ignores_vts_extents_cache(tmp_path):
     assert result == 140_929_024, (
         f"_analyze_main_title_loss must return 140929024 for the TMNT mapfile; got {result!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 130: rescue status has_rescue_files reflects rescue_files table
+# ---------------------------------------------------------------------------
+
+def test_rescue_status_has_rescue_files(flask_client):
+    """/api/rescue/status must include has_rescue_files reflecting whether a
+    RescueFile row exists for the current disc.
+
+    Without a RescueFile row (no work folder yet): False.
+    With a RescueFile row (work folder exists, e.g. cancelled run): True.
+    """
+    from api.app import create_app as _mk_app
+    from common.models import Drive, Setting
+
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(device_path="/dev/sr_test130", label="Drive 130", active=True, env="dev")
+    session.add(drv)
+    session.flush()
+
+    disc = make_disc(session, drv.id, fingerprint="fp-130", quality="dirty")
+    disc.status = DiscStatus.ripped
+
+    for key, val in [
+        ("ripping_enabled", "false"),
+        ("ripper_rescue_dir", "/tmp/rescue_test130"),
+        ("ripper_rescue_free_gb", "50"),
+    ]:
+        row = session.scalar(select(Setting).where(Setting.key == key))
+        if row:
+            row.value = val
+        else:
+            session.add(Setting(key=key, value=val))
+    session.flush()
+
+    # --- Case 1: no RescueFile row → has_rescue_files must be False ---
+    with app.test_client() as c:
+        resp = c.get("/api/rescue/status")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data.get("has_rescue_files") is False, (
+        "has_rescue_files must be False when no RescueFile row exists for disc; "
+        f"got {data.get('has_rescue_files')!r}"
+    )
+
+    # --- Case 2: RescueFile row present → has_rescue_files must be True ---
+    rf = RescueFile(
+        disc_id=disc.id, env="dev", folder=f"{disc.id}-fp-130",
+        image_bytes=2_000_000_000, total_bytes=2_050_000_000,
+        updated_at=naive_utcnow(),
+    )
+    session.add(rf)
+    session.flush()
+
+    with app.test_client() as c:
+        resp2 = c.get("/api/rescue/status")
+    assert resp2.status_code == 200
+    data2 = resp2.get_json()
+    assert data2.get("has_rescue_files") is True, (
+        "has_rescue_files must be True when a RescueFile row exists for disc; "
+        f"got {data2.get('has_rescue_files')!r}"
+    )

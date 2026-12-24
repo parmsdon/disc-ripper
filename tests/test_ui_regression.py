@@ -1071,6 +1071,93 @@ def _mock_audit(*, orphaned_folders=None, stale_files=None):
     }
 
 
+def _mock_rescue_base(has_rescue_files=True, img_exists=True):
+    """Return a minimal rescue status dict for the Clear Rescue Files button tests."""
+    return {
+        "eligible": True,
+        "eligibility_reason": None,
+        "enabled": True,
+        "rescue_dir": "/projects/dvd_rescue_work/test",
+        "rescue_dir_free_gb": 50.0,
+        "img_exists": img_exists,
+        "rescue_img_bytes": 2_000_000_000 if img_exists else None,
+        "active_rescue_count": 0,
+        "drive_history": [],
+        "untried_drives": [],
+        "current_drive_label": "Drive 6",
+        "existing_rip_unreadable_bytes": None,
+        "existing_rip_method": None,
+        "has_rescue_files": has_rescue_files,
+        "disc": {
+            "id": 9997,
+            "temp_name": "Cowboys and Aliens",
+            "disc_fingerprint": "ui-test-fp-815",
+            "rip_quality": "dirty",
+            "needs_rerip": False,
+            "raw_path": None,
+            "album_title": None,
+            "album_artist": None,
+        },
+        "current_run": None,
+    }
+
+
+def test_rescue_clear_button_disabled_when_no_rescue_files(ui_page, ui_server):
+    """Clear Rescue Files must be disabled when has_rescue_files is False.
+
+    Cowboys and Aliens scenario: disc in drive, no runs yet, all drives untried
+    — there is nothing on disk to clear.
+    """
+    import json
+
+    mock_status = _mock_rescue_base(has_rescue_files=False, img_exists=False)
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle)
+    _goto(ui_page, "/rescue")
+
+    btn = ui_page.get_by_role("button", name="Clear Rescue Files")
+    assert btn.count() > 0, "Clear Rescue Files button must be rendered"
+    assert btn.first.is_disabled(), (
+        "Clear Rescue Files must be disabled when has_rescue_files is False "
+        f"(no work folder exists for this disc)"
+    )
+
+
+def test_rescue_clear_button_enabled_when_rescue_files_exist(ui_page, ui_server):
+    """Clear Rescue Files must be enabled when has_rescue_files is True.
+
+    Applies to discs with files from cancelled or failed runs — there is a
+    work folder to delete.
+    """
+    import json
+
+    mock_status = _mock_rescue_base(has_rescue_files=True, img_exists=True)
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle)
+    _goto(ui_page, "/rescue")
+
+    btn = ui_page.get_by_role("button", name="Clear Rescue Files")
+    assert btn.count() > 0, "Clear Rescue Files button must be rendered"
+    assert btn.first.is_enabled(), (
+        "Clear Rescue Files must be enabled when has_rescue_files is True "
+        f"(work folder exists for this disc)"
+    )
+
+
 def test_rescue_orphan_clearing_state(ui_page, ui_server):
     """After confirming 'Clear' on an orphaned rescue folder in the Audit tab,
     the row must immediately show 'clearing…' — before any poll fires.

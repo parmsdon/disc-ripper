@@ -411,6 +411,16 @@ def rescue_status():
         )
     ]
 
+    # True when this disc has a rescue work folder on disk (tracked in rescue_files
+    # table by the reconcile task — same source as the Audit tab and catalogue
+    # "Clear rescue files" button).  False when no rescue has been attempted yet
+    # (no work folder) or after files have been fully cleared.
+    has_rescue_files = bool(
+        disc and session.scalars(
+            select(RescueFile).where(RescueFile.disc_id == disc.id)
+        ).first()
+    )
+
     # Best available estimate of the disc's total size (for the low-space warning).
     # Priority: (1) mapfile_total_bytes from any prior ddrescue run; (2) size of
     # the existing raw ISO on disk; (3) 8.5 GB (dual-layer DVD maximum).
@@ -482,6 +492,7 @@ def rescue_status():
         "rescue_main_title_unreadable_bytes": rescue_main_title_unreadable_bytes,
         "rescue_latest_ddrescue": rescue_latest_ddrescue,
         "disc_iso_missing": disc_iso_missing,
+        "has_rescue_files": has_rescue_files,
         "orphans": orphans,
     })
 
