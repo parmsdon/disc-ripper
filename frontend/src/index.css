@@ -927,6 +927,14 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
+.drive-model {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .device-path {
   font-size: 11px;
   color: var(--text-dim);

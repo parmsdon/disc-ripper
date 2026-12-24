@@ -598,10 +598,10 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
         <div className="drive-identity-text">
           <div className="drive-label">
             <span className="drive-label-name">{drive.label || drive.device_path}</span>
-            {drive.drive_model && (
-              <span style={{ fontWeight: 400 }}> ({drive.drive_model})</span>
-            )}
           </div>
+          {drive.drive_model && (
+            <div className="drive-model">{drive.drive_model}</div>
+          )}
           <div className="device-path">{drive.device_path}</div>
         </div>
       </div>

@@ -98,16 +98,20 @@ def test_drive_status_loads(ui_page):
 
 
 def test_drive_model_shown_in_label(ui_page):
-    """Drive cards must show the drive model in brackets after the label.
+    """Drive cards must show the drive model on its own line under the drive name.
 
     Drive 1 uses phys_known which has drive_model="ASUS DRW-24D5MT".
-    The drive row must contain "(ASUS DRW-24D5MT)" in the label area.
+    The .drive-model element (below .drive-label) must contain the model string,
+    not truncated — it sits on its own line so it isn't squeezed into the
+    same nowrap container as "Drive N".
     """
     _goto(ui_page, "/drive-status")
     row = _drive_row(ui_page, "Drive 1")
-    label_text = row.locator(".drive-label").inner_text()
-    assert "ASUS DRW-24D5MT" in label_text, (
-        f"Drive 1 .drive-label must contain 'ASUS DRW-24D5MT'; got {label_text!r}"
+    model_el = row.locator(".drive-model")
+    assert model_el.count() == 1, "Drive 1 must have a .drive-model element"
+    model_text = model_el.inner_text()
+    assert model_text == "ASUS DRW-24D5MT", (
+        f".drive-model must be 'ASUS DRW-24D5MT'; got {model_text!r}"
     )
 
 
@@ -148,9 +152,8 @@ def test_drive_no_model_shows_label_only(ui_page):
 
     row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9001'))")
     assert row.count() == 1, "Drive 9001 row must be rendered"
-    label_text = row.locator(".drive-label").inner_text()
-    assert "(" not in label_text, (
-        f".drive-label must not contain brackets when drive_model is null; got {label_text!r}"
+    assert row.locator(".drive-model").count() == 0, (
+        ".drive-model must not be rendered when drive_model is null"
     )
 
 
