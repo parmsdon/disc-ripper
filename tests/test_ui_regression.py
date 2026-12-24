@@ -75,11 +75,13 @@ def _stat_value(page, label: str) -> int:
 
 
 def _drive_row(page, label: str):
-    """Return a Locator scoped to the .drive-row whose .drive-label is exactly `label`.
+    """Return a Locator scoped to the .drive-row whose .drive-label-name is exactly `label`.
 
     Uses :text-is() for exact matching so "Drive 1" does not match "Drive 10".
+    The .drive-label-name span holds only the base name; the model suffix is a
+    sibling span, so this selector is unaffected by whether a model is shown.
     """
-    return page.locator(f".drive-row:has(.drive-label:text-is('{label}'))")
+    return page.locator(f".drive-row:has(.drive-label-name:text-is('{label}'))")
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +95,63 @@ def test_drive_status_loads(ui_page):
     for n in range(1, 11):
         assert _drive_row(ui_page, f"Drive {n}").count() == 1, \
             f"Drive {n} row not found (or found multiple times)"
+
+
+def test_drive_model_shown_in_label(ui_page):
+    """Drive cards must show the drive model in brackets after the label.
+
+    Drive 1 uses phys_known which has drive_model="ASUS DRW-24D5MT".
+    The drive row must contain "(ASUS DRW-24D5MT)" in the label area.
+    """
+    _goto(ui_page, "/drive-status")
+    row = _drive_row(ui_page, "Drive 1")
+    label_text = row.locator(".drive-label").inner_text()
+    assert "ASUS DRW-24D5MT" in label_text, (
+        f"Drive 1 .drive-label must contain 'ASUS DRW-24D5MT'; got {label_text!r}"
+    )
+
+
+def test_drive_no_model_shows_label_only(ui_page):
+    """Drive cards without a model must show just the label (no brackets).
+
+    Uses route interception to inject a drive with drive_model: null.
+    """
+    import json
+
+    mock_drives = [
+        {
+            "id": 9001,
+            "device_path": "/dev/ui_sr_nomodel",
+            "label": "Drive 9001",
+            "drive_type": None,
+            "active": True,
+            "region": None,
+            "region_known": False,
+            "drive_model": None,
+            "pending_action": None,
+            "media_present": False,
+            "tray_open": False,
+            "current_job": None,
+            "current_disc": None,
+        }
+    ]
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_drives),
+        )
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9001'))")
+    assert row.count() == 1, "Drive 9001 row must be rendered"
+    label_text = row.locator(".drive-label").inner_text()
+    assert "(" not in label_text, (
+        f".drive-label must not contain brackets when drive_model is null; got {label_text!r}"
+    )
 
 
 def test_drive_status_control_bar(ui_page):

@@ -89,18 +89,19 @@ def seed_ui_fixtures(engine) -> dict:
     # ------------------------------------------------------------------
     # PhysicalDrive rows (for region display)
     # ------------------------------------------------------------------
-    def _phys(region, known=True, suffix=""):
+    def _phys(region, known=True, suffix="", drive_model=None):
         pd = PhysicalDrive(
             hardware_id=f"ui-test-hw-{region}-{known}{suffix}",
             region=region,
             region_known=known,
+            drive_model=drive_model,
         )
         s.add(pd)
         s.flush()
         ids["physical_drives"].append(pd.id)
         return pd
 
-    phys_known = _phys("2", known=True)
+    phys_known = _phys("2", known=True, drive_model="ASUS DRW-24D5MT")
     phys_unknown = _phys(None, known=False, suffix="-unk")
 
     # ------------------------------------------------------------------

@@ -596,7 +596,12 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
           </svg>
         </span>
         <div className="drive-identity-text">
-          <div className="drive-label">{drive.label || drive.device_path}</div>
+          <div className="drive-label">
+            <span className="drive-label-name">{drive.label || drive.device_path}</span>
+            {drive.drive_model && (
+              <span style={{ fontWeight: 400 }}> ({drive.drive_model})</span>
+            )}
+          </div>
           <div className="device-path">{drive.device_path}</div>
         </div>
       </div>

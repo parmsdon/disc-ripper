@@ -29,6 +29,7 @@ def _drive_summary(drive: Drive) -> dict:
         "active": drive.active,
         "region": drive.physical_drive.region if drive.physical_drive else None,
         "region_known": drive.physical_drive.region_known if drive.physical_drive else False,
+        "drive_model": drive.physical_drive.drive_model if drive.physical_drive else None,
         "pending_action": drive.pending_action,
         "media_present": drive.media_present,
         "tray_open": drive.tray_open,

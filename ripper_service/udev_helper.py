@@ -3,6 +3,7 @@ udevadm-based drive identity and media detection.
 """
 
 import logging
+import os
 import subprocess
 
 logger = logging.getLogger(__name__)
@@ -74,3 +75,27 @@ def get_drive_info(device_path: str) -> dict:
         result["fs_label"] = fs_label
 
     return result
+
+
+def read_drive_model(device_path: str) -> str | None:
+    """
+    Read vendor + model for an optical drive from /sys/block/srN/device/.
+
+    Resolves device_path (which may be a symlink like /dev/sr_drv01) to the
+    real block device name (e.g. sr0), then reads the vendor and model sysfs
+    attributes.  Whitespace is trimmed and the two strings are joined with a
+    single space, e.g. "ASUS DRW-24D5MT".
+
+    Returns None if the path can't be resolved, the sysfs files don't exist,
+    or reading fails for any reason.
+    """
+    try:
+        real_path = os.path.realpath(device_path)
+        dev_name = os.path.basename(real_path)
+        base = f"/sys/block/{dev_name}/device"
+        vendor = open(f"{base}/vendor").read().strip()
+        model = open(f"{base}/model").read().strip()
+        combined = f"{vendor} {model}".strip()
+        return combined or None
+    except OSError:
+        return None

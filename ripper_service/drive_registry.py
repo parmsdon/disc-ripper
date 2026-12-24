@@ -10,7 +10,7 @@ from sqlalchemy import select, not_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from common.models import Drive, PhysicalDrive, DiscType, naive_utcnow
-from ripper_service.udev_helper import get_drive_info
+from ripper_service.udev_helper import get_drive_info, read_drive_model
 
 
 def sync_physical_drives(session, cfg: dict) -> dict:
@@ -61,6 +61,7 @@ def sync_physical_drives(session, cfg: dict) -> dict:
             physical_drive = PhysicalDrive(hardware_id=hardware_id, region_known=False)
             session.add(physical_drive)
         physical_drive.last_seen_at = naive_utcnow()
+        physical_drive.drive_model = read_drive_model(device_path)
 
         if drive.physical_drive_id is None:
             drive.physical_drive = physical_drive

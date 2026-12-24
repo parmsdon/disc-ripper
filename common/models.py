@@ -116,6 +116,7 @@ class PhysicalDrive(Base):
     region_known = Column(Boolean, nullable=False, default=False)
     last_seen_at = Column(DateTime, nullable=True)
     notes = Column(String, nullable=True)           # e.g. "Samsung SH-224 - replaced 2026-06"
+    drive_model = Column(String, nullable=True)     # e.g. "ASUS DRW-24D5MT"
 
     drives = relationship("Drive", back_populates="physical_drive")
 

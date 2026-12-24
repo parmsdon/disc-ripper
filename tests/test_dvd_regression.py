@@ -125,7 +125,7 @@ from common.disc_paths import rename_iso_at_lock, sanitize_iso_name
 from common.encode_queue import create_encode_jobs, get_next_encode_jobs
 from common.models import (
     Catalog, Disc, DiscStatus, DiscType, Drive, EncodeJob, EncodeProfile,
-    JobStatus, RescueFile, RescueRun, RipJob, Setting, naive_utcnow,
+    JobStatus, PhysicalDrive, RescueFile, RescueRun, RipJob, Setting, naive_utcnow,
 )
 from ripper_service import active_jobs
 from ripper_service.job_rollback import (
@@ -6855,4 +6855,144 @@ def test_rescue_status_has_rescue_files(flask_client):
     assert data2.get("has_rescue_files") is True, (
         "has_rescue_files must be True when a RescueFile row exists for disc; "
         f"got {data2.get('has_rescue_files')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 131: read_drive_model reads /sys/block/srN/device/vendor + model
+# ---------------------------------------------------------------------------
+
+def test_read_drive_model_reads_sysfs():
+    """read_drive_model must resolve the device symlink, read vendor + model
+    from /sys/block/<dev>/device/vendor and model, trim whitespace, and
+    return them joined by a space.
+
+    Patches os.path.realpath to avoid needing a real block device; uses a
+    temporary directory to hold fake sysfs files.
+    """
+    import tempfile
+    import unittest.mock
+    from ripper_service.udev_helper import read_drive_model
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dev_dir = os.path.join(tmp, "device")
+        os.makedirs(dev_dir)
+        # Write vendor/model with trailing whitespace as the kernel does.
+        with open(os.path.join(dev_dir, "vendor"), "w") as f:
+            f.write("ASUS    \n")
+        with open(os.path.join(dev_dir, "model"), "w") as f:
+            f.write("DRW-24D5MT  \n")
+
+        fake_block = os.path.join(tmp)   # "/sys/block/sr0" ≅ tmp
+
+        # Patch os.path.realpath so /dev/sr_drv01 → /dev/sr0, then patch the
+        # sysfs path prefix by overriding open calls.  Capture real_open first
+        # to avoid infinite recursion in the else branch.
+        import builtins as _builtins
+        _real_open = _builtins.open
+        with unittest.mock.patch("os.path.realpath", return_value="/dev/sr0"), \
+             unittest.mock.patch(
+                 "builtins.open",
+                 side_effect=lambda path, *a, **kw: (
+                     _real_open(os.path.join(dev_dir, "vendor"))
+                     if path == "/sys/block/sr0/device/vendor"
+                     else _real_open(os.path.join(dev_dir, "model"))
+                     if path == "/sys/block/sr0/device/model"
+                     else _real_open(path, *a, **kw)
+                 ),
+             ):
+            result = read_drive_model("/dev/sr_drv01")
+
+    assert result == "ASUS DRW-24D5MT", (
+        f"read_drive_model must return trimmed vendor+model; got {result!r}"
+    )
+
+
+def test_read_drive_model_returns_none_on_missing_sysfs():
+    """read_drive_model must return None when sysfs files are absent
+    (e.g. a virtual drive or non-optical device path).
+    """
+    from ripper_service.udev_helper import read_drive_model
+
+    # /dev/sr_nonexistent resolves to a path with no sysfs entry.
+    result = read_drive_model("/dev/sr_nonexistent_zz_test")
+    assert result is None, (
+        f"read_drive_model must return None when sysfs files don't exist; got {result!r}"
+    )
+
+
+def test_drive_model_served_in_drives_api(flask_client):
+    """/api/drives/ must include drive_model from the linked PhysicalDrive row."""
+    from api.app import create_app as _mk_app
+
+    _client, session, factory, _drive_id, cfg_orig, _root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    phys = PhysicalDrive(
+        hardware_id="hw-test131",
+        region="2",
+        region_known=True,
+        drive_model="Pioneer BDR-209M",
+    )
+    session.add(phys)
+    session.flush()
+
+    drv = Drive(
+        device_path="/dev/sr_test131",
+        label="Drive 131",
+        env="dev",
+        active=True,
+        physical_drive_id=phys.id,
+    )
+    session.add(drv)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/drives/")
+    assert resp.status_code == 200
+    drives = resp.get_json()
+    target = next((d for d in drives if d["label"] == "Drive 131"), None)
+    assert target is not None, "Drive 131 must appear in /api/drives/ response"
+    assert target.get("drive_model") == "Pioneer BDR-209M", (
+        f"drive_model must be 'Pioneer BDR-209M'; got {target.get('drive_model')!r}"
+    )
+
+
+def test_drive_model_none_when_no_physical_drive(flask_client):
+    """/api/drives/ must return drive_model: null when no PhysicalDrive is linked."""
+    from api.app import create_app as _mk_app
+
+    _client, session, factory, _drive_id, cfg_orig, _root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    drv = Drive(
+        device_path="/dev/sr_test132",
+        label="Drive 132",
+        env="dev",
+        active=True,
+        physical_drive_id=None,
+    )
+    session.add(drv)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/drives/")
+    assert resp.status_code == 200
+    drives = resp.get_json()
+    target = next((d for d in drives if d["label"] == "Drive 132"), None)
+    assert target is not None, "Drive 132 must appear in /api/drives/ response"
+    assert target.get("drive_model") is None, (
+        f"drive_model must be None when no PhysicalDrive linked; got {target.get('drive_model')!r}"
     )
