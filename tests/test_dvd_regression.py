@@ -1591,7 +1591,7 @@ def test_rescue_makemkv_per_run_tmpdir(db):
 
         captured_cmd = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_cmd[:] = list(cmd)
             # Simulate MakeMKV failure — detection reads from log file.
             lf.write(b"Backup failed\n")
@@ -1952,7 +1952,7 @@ def test_rescue_makemkv_renames_to_final_iso(db):
 
         commands_called = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             commands_called.append(cmd[0])
             if output_bytes_path is not None:
                 # Simulate MakeMKV creating the output ISO file.
@@ -2014,7 +2014,7 @@ def test_rescue_makemkv_output_bytes_updated(db):
 
         FAKE_SIZE = 1_234_567_890
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"x" * 1024)  # small file for the test
             return 0, False
@@ -2074,7 +2074,7 @@ def test_rescue_ddrescue_output_bytes_updated(db):
 
         observed_calls = []  # list of (output_bytes_path, map_path) per call
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             observed_calls.append((output_bytes_path, map_path))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"y" * 512)
@@ -2195,7 +2195,7 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2274,7 +2274,7 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
 
         call_num = [0]
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             call_num[0] += 1
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2502,7 +2502,7 @@ def test_rescue_ddrescue_css_unlock_command(db):
         captured_commands = []
         css_unlock_calls = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2655,7 +2655,7 @@ def test_rescue_make_iso_replaces_disc(db):
         session.flush()
 
         # _action_makemkv will try to run makemkvcon — mock _stream_subprocess.
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"iso content" * 500)
             return 0, False
@@ -2737,7 +2737,7 @@ def test_rescue_make_iso_fp_mismatch_informational(db):
         session.add(run)
         session.flush()
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"iso content" * 500)
             return 0, False
@@ -3271,7 +3271,7 @@ def test_rescue_ddrescue_pass2_r0(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -3345,7 +3345,7 @@ def test_rescue_unreadable_bytes_on_cancel(db):
 
         cancelled_event = threading.Event()
 
-        def fake_stream_cancel(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream_cancel(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             # Simulate cancellation on pass 1
             return -1, True
 
@@ -3414,7 +3414,7 @@ def test_rescue_unreadable_bytes_on_fail(db):
 
         call_count = [0]
 
-        def fake_stream_fail(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream_fail(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             call_count[0] += 1
             # find_disc_index returns None → CSS unlock skipped
             # Pass 1 (-n): succeed; Pass 2 (-r0): fail
@@ -4030,7 +4030,7 @@ def test_rescue_ddrescue_new_drive_uses_retrim(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -4101,7 +4101,7 @@ def test_rescue_ddrescue_same_drive_no_retrim(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -4179,7 +4179,7 @@ def test_rescue_ddrescue_writes_rescued_bytes_start(db):
         session.add(run)
         session.flush()
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
             return 0, False
@@ -5183,7 +5183,7 @@ def test_rescue_new_drive_check_ignores_cleared(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -5289,7 +5289,7 @@ def test_rescue_make_iso_data_safety(db, _encode_profile_id):
         session.add(run)
         session.flush()
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"new iso content" * 500)
             return 0, False
@@ -6538,4 +6538,169 @@ def test_rescue_status_cancelled_runs_in_rescue_unreadable_bytes(flask_client):
     assert data.get("rescue_main_title_unreadable_bytes") == 140_929_024, (
         f"rescue_main_title_unreadable_bytes must come from best cancelled run; "
         f"got {data.get('rescue_main_title_unreadable_bytes')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 126: _get_or_cache_vts_extents caches isoinfo result in DB
+# ---------------------------------------------------------------------------
+
+def test_get_or_cache_vts_extents_caches_and_reuses(tmp_path, db):
+    """_get_or_cache_vts_extents must run isoinfo once, cache the result in
+    vts_extents_json, and return the cached result on subsequent calls without
+    running isoinfo again.
+    """
+    import shutil, unittest.mock
+    from ripper_service.rescue_worker import _get_or_cache_vts_extents
+
+    _FIXTURES = Path(__file__).parent / "fixtures"
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s126")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+    run_id = run.id
+
+    img_path = tmp_path / "disc.img"
+    img_path.write_bytes(b"\x00" * 2048)  # existence stub
+
+    _ISOINFO_OUT = (_FIXTURES / "disc741_isoinfo.txt").read_text()
+    isoinfo_calls = []
+
+    def _fake_run(cmd, **kw):
+        isoinfo_calls.append(cmd)
+        r = unittest.mock.MagicMock()
+        r.returncode = 0
+        r.stdout = _ISOINFO_OUT
+        return r
+
+    # First call — isoinfo should run and result cached.
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        extents1 = _get_or_cache_vts_extents(run_id, img_path, factory)
+
+    assert extents1 is not None, "first call must return extents"
+    assert len(extents1) > 0, "extents must be non-empty for the TMNT fixture"
+    assert len(isoinfo_calls) == 1, f"isoinfo must be called exactly once; got {isoinfo_calls}"
+
+    # vts_extents_json must now be persisted in the DB.
+    session.expire_all()
+    run_after = session.get(RescueRun, run_id)
+    assert run_after.vts_extents_json is not None, "vts_extents_json must be populated after first call"
+
+    # Second call — must NOT run isoinfo; reads from DB instead.
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        extents2 = _get_or_cache_vts_extents(run_id, img_path, factory)
+
+    assert len(isoinfo_calls) == 1, (
+        f"isoinfo must NOT be called again on second call; total calls: {len(isoinfo_calls)}"
+    )
+    assert extents2 is not None, "second call must return extents"
+    assert extents2 == extents1, "second call must return the same extents as the first"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 127: _update_live_main_title matches _analyze_main_title_loss
+# ---------------------------------------------------------------------------
+
+def test_update_live_main_title_matches_analyze(tmp_path, db):
+    """_update_live_main_title must write the same value as _analyze_main_title_loss
+    for the same mapfile, using the shared _intersect_unread_with_extents function.
+    """
+    import shutil, unittest.mock
+    from ripper_service.rescue_worker import (
+        _analyze_main_title_loss,
+        _update_live_main_title,
+    )
+
+    _FIXTURES = Path(__file__).parent / "fixtures"
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s127")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+    run_id = run.id
+
+    map_path = tmp_path / "741.map"
+    shutil.copy(_FIXTURES / "disc741.map", map_path)
+    img_path = tmp_path / "741.img"
+    img_path.write_bytes(b"\x00" * 2048)
+
+    _ISOINFO_OUT = (_FIXTURES / "disc741_isoinfo.txt").read_text()
+
+    def _fake_run(cmd, **kw):
+        r = unittest.mock.MagicMock()
+        r.returncode = 0
+        r.stdout = _ISOINFO_OUT
+        return r
+
+    # Compute expected value via _analyze_main_title_loss.
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        expected = _analyze_main_title_loss(map_path, img_path)
+
+    assert expected == 140_929_024, f"fixture sanity check failed: {expected!r}"
+
+    # _update_live_main_title must write the same value.
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        _update_live_main_title(run_id, map_path, img_path, factory)
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run_id)
+    assert run_after.main_title_unreadable_bytes == expected, (
+        f"_update_live_main_title must write {expected}; "
+        f"got {run_after.main_title_unreadable_bytes!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 128: _update_live_main_title shows pending when isoinfo not ready
+# ---------------------------------------------------------------------------
+
+def test_update_live_main_title_pending_when_isoinfo_unavailable(tmp_path, db):
+    """_update_live_main_title must leave main_title_unreadable_bytes NULL when
+    isoinfo fails (filesystem area not yet readable), so the frontend shows
+    '· main title: pending' rather than a stale or wrong value.
+    """
+    import shutil, unittest.mock
+    from ripper_service.rescue_worker import _update_live_main_title
+
+    _FIXTURES = Path(__file__).parent / "fixtures"
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s128")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+        main_title_unreadable_bytes=None,  # explicitly NULL
+    )
+    session.add(run)
+    session.flush()
+    run_id = run.id
+
+    map_path = tmp_path / "741.map"
+    shutil.copy(_FIXTURES / "disc741.map", map_path)
+    img_path = tmp_path / "741.img"
+    img_path.write_bytes(b"\x00" * 2048)
+
+    def _fake_run_fail(cmd, **kw):
+        r = unittest.mock.MagicMock()
+        r.returncode = 1  # isoinfo not ready yet
+        r.stdout = ""
+        return r
+
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run_fail):
+        _update_live_main_title(run_id, map_path, img_path, factory)
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run_id)
+    assert run_after.main_title_unreadable_bytes is None, (
+        "When isoinfo fails, main_title_unreadable_bytes must remain NULL "
+        f"(pending); got {run_after.main_title_unreadable_bytes!r}"
     )

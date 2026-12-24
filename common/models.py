@@ -491,7 +491,14 @@ class RescueRun(Base):
     # Determined after each ddrescue pass and each make_iso_and_replace by
     # intersecting the ddrescue mapfile unread extents with VOB extents from isoinfo.
     # NULL = not yet analyzed or analysis failed; 0 = main title intact.
+    # During a live ddrescue run this is updated on each mapfile poll (live estimate)
+    # and then overwritten with the final value at run end.
     main_title_unreadable_bytes = Column(BigInteger, nullable=True)
+
+    # Cached main-title VOB extents from isoinfo, as JSON [[start, end], ...].
+    # Written once when isoinfo first succeeds; reused for every live-update
+    # intersection until the run ends.  NULL = not yet available.
+    vts_extents_json = Column(Text, nullable=True)
 
     # For delete-disc clear_files: folder path relative to rescue_dir when the
     # disc row is deleted before the worker executes the run.

@@ -1133,6 +1133,87 @@ def test_rescue_orphan_clearing_state(ui_page, ui_server):
     )
 
 
+def test_rescue_image_panel_shows_pending_main_title(ui_page, ui_server):
+    """While a ddrescue run is active and main_title_unreadable_bytes is NULL
+    (isoinfo not yet ready), the rescue image panel must show
+    '· main title: pending' in normal text colour.
+
+    Uses Playwright route interception so no real ripper worker is needed.
+    """
+    import json
+
+    total   = 4_906_332_160
+    rescued = 4_170_382_336  # 85%
+    bad     = 0
+    untried = total - rescued - bad
+
+    mock_status = {
+        "eligible": True,
+        "eligibility_reason": None,
+        "enabled": True,
+        "rescue_dir": "/projects/dvd_rescue_work/test",
+        "rescue_dir_free_gb": 50.0,
+        "img_exists": False,
+        "rescue_img_bytes": None,
+        "active_rescue_count": 1,
+        "drive_history": [],
+        "untried_drives": [],
+        "current_drive_label": "Drive 6",
+        "existing_rip_unreadable_bytes": None,
+        "existing_rip_method": None,
+        "disc": {
+            "id": 9998,
+            "temp_name": "Monsters vs Aliens",
+            "disc_fingerprint": "ui-test-fp-794",
+            "rip_quality": "dirty",
+            "needs_rerip": False,
+            "raw_path": None,
+            "album_title": None,
+            "album_artist": None,
+        },
+        "current_run": {
+            "id": 9998,
+            "action": "ddrescue",
+            "status": "running",
+            "started_at": "2026-12-24T10:00:00",
+            "completed_at": None,
+            "iso_path": None,
+            "fingerprint_mismatch": None,
+            "output_bytes": rescued,
+            "log": "",
+            "cancel_requested": False,
+            "ddrescue_unreadable_bytes": None,
+            "main_title_unreadable_bytes": None,
+            "mapfile_total_bytes":   total,
+            "mapfile_rescued_bytes": rescued,
+            "mapfile_bad_bytes":     bad,
+            "mapfile_untried_bytes": untried,
+            "mapfile_phase": "1",
+            "mapfile_status_char": "?",
+            "mapfile_updated_at": "2026-12-24T10:50:00",
+            "mapfile_rescued_at":  "2026-12-24T10:50:00",
+        },
+    }
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_status),
+        )
+
+    ui_page.route("**/api/rescue/status", _handle)
+    _goto(ui_page, "/rescue")
+
+    body_text = ui_page.locator("body").inner_text()
+
+    assert "main title: pending" in body_text, (
+        "While ddrescue is running and main_title_unreadable_bytes is NULL, "
+        "the rescue image panel must show '· main title: pending'; "
+        f"body: {body_text[:800]!r}"
+    )
+
+
 def test_audit_rescue_stale_clearing_state(ui_page, ui_server):
     """After confirming 'Clear' on a stale rescue-files row in the Audit tab,
     the row must immediately show 'clearing…' — before any poll fires.

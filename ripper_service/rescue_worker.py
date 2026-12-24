@@ -629,12 +629,14 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
 
 def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
                        cancelled: threading.Event, cwd=None, output_bytes_path=None,
-                       map_path=None):
+                       map_path=None, vts_img_path=None):
     """
     Run cmd, stream output to log_file, update DB tail every ~2s.
     If output_bytes_path is set, also update rescue_runs.output_bytes with the
     current file size every poll cycle (no tool-output parsing needed).
     If map_path is set, also parse the ddrescue mapfile and write progress columns.
+    If vts_img_path is set alongside map_path, also update live main_title_unreadable_bytes
+    by intersecting the current mapfile with cached VTS extents (from isoinfo).
     Returns (returncode, was_cancelled).
     """
     import subprocess
@@ -665,6 +667,8 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
                             _update_output_bytes(run_id, output_bytes_path, session_factory)
                         if map_path is not None:
                             _update_mapfile_progress(run_id, map_path, session_factory)
+                        if map_path is not None and vts_img_path is not None:
+                            _update_live_main_title(run_id, map_path, vts_img_path, session_factory)
                         last_db_update = time.time()
         # Drain remaining output.
         remaining = proc.stdout.read()
@@ -1726,6 +1730,7 @@ def _stream_subprocess_with_stall(
         rc, was_cancelled = _stream_subprocess(
             run_id, cmd, log_file, session_factory, cancelled,
             output_bytes_path=img_path, map_path=map_path,
+            vts_img_path=img_path,
         )
     finally:
         monitor_stop.set()
@@ -1909,27 +1914,15 @@ def _parse_mapfile_unread_extents(map_path: Path) -> "list[tuple[int, int]] | No
     return extents
 
 
-def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
-    """Compute unread bytes inside the disc's main feature (largest VTS).
+def _parse_vts_extents_from_isoinfo(img_path: Path) -> "list[tuple[int, int]] | None":
+    """Run isoinfo on img_path and return main-title VOB extents.
 
-    Returns:
-        None  — analysis failed (tool not available, image unreadable, etc.)
-        0     — main title intact (zero unread bytes in main feature)
-        N > 0 — N bytes of main feature are unread
+    Returns None if isoinfo fails or the filesystem area of the image is not
+    yet accessible (e.g. ddrescue has not yet read the volume descriptor area).
+    Returns a list of (start_byte, end_byte) pairs for the largest VTS (the
+    main feature).  An empty list means isoinfo ran but found no VOBs.
     """
     import subprocess
-
-    # --- Step 1: unread extents from ddrescue mapfile ---
-    if not map_path.exists():
-        return None
-    unread_extents = _parse_mapfile_unread_extents(map_path)
-    if unread_extents is None:
-        return None
-
-    if not unread_extents:
-        return 0  # no unread bytes at all
-
-    # --- Step 2: VOB extents from isoinfo ---
     if not img_path.exists():
         return None
     try:
@@ -1943,7 +1936,6 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
         return None
 
     # Parse: "   -r-xr-xr-x 1 0 0 SIZE DATE [LBA 00]  VTS_01_1.VOB;1"
-    # LBA is in bracket, size is decimal before date.
     vob_extents: dict[int, list[tuple[int, int]]] = {}
     for line in result.stdout.splitlines():
         fname_m = re.search(r"VTS_(\d+)_\d+\.VOB", line, re.IGNORECASE)
@@ -1952,7 +1944,6 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
         lba_m = re.search(r"\[\s*(\d+)\s+\w+\s*\]", line)
         if not lba_m:
             continue
-        # Find size: largest decimal number before date keywords
         size_m = re.search(
             r"\s(\d{4,})\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{4}-\d{2}-\d{2})",
             line,
@@ -1974,15 +1965,16 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
     if not vob_extents:
         return None
 
-    # --- Step 3: find main title (largest total VOB size) ---
-    vts_sizes = {
-        vts: sum(e - s for s, e in extents)
-        for vts, extents in vob_extents.items()
-    }
+    vts_sizes = {vts: sum(e - s for s, e in extents) for vts, extents in vob_extents.items()}
     main_vts = max(vts_sizes, key=vts_sizes.get)
-    main_extents = vob_extents[main_vts]
+    return vob_extents[main_vts]
 
-    # --- Step 4: intersect ---
+
+def _intersect_unread_with_extents(
+    unread_extents: "list[tuple[int, int]]",
+    main_extents: "list[tuple[int, int]]",
+) -> int:
+    """Return the total bytes of unread_extents that overlap main_extents."""
     total_lost = 0
     for unread_start, unread_end in unread_extents:
         for vob_start, vob_end in main_extents:
@@ -1990,8 +1982,108 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
             overlap_end = min(unread_end, vob_end)
             if overlap_start < overlap_end:
                 total_lost += overlap_end - overlap_start
-
     return total_lost
+
+
+def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
+    """Compute unread bytes inside the disc's main feature (largest VTS).
+
+    Returns:
+        None  — analysis failed (tool not available, image unreadable, etc.)
+        0     — main title intact (zero unread bytes in main feature)
+        N > 0 — N bytes of main feature are unread
+    """
+    if not map_path.exists():
+        return None
+    unread_extents = _parse_mapfile_unread_extents(map_path)
+    if unread_extents is None:
+        return None
+    if not unread_extents:
+        return 0  # no unread bytes at all
+    main_extents = _parse_vts_extents_from_isoinfo(img_path)
+    if main_extents is None:
+        return None
+    return _intersect_unread_with_extents(unread_extents, main_extents)
+
+
+def _get_or_cache_vts_extents(
+    run_id: int,
+    img_path: Path,
+    session_factory,
+) -> "list[tuple[int, int]] | None":
+    """Return cached main-title VTS extents for this run, running isoinfo if needed.
+
+    On first successful isoinfo run, writes the extents to vts_extents_json in
+    the DB so subsequent calls are instant and survive worker restarts.
+    Returns None when isoinfo fails (filesystem area not yet readable); the
+    caller should retry on the next mapfile update.
+    """
+    import json
+    sess = session_factory()
+    try:
+        run = sess.get(RescueRun, run_id)
+        if run is None:
+            return None
+        if run.vts_extents_json is not None:
+            return [(s, e) for s, e in json.loads(run.vts_extents_json)]
+    except Exception:
+        return None
+    finally:
+        sess.close()
+
+    extents = _parse_vts_extents_from_isoinfo(img_path)
+    if extents is None:
+        return None  # filesystem not yet readable; try again next update
+
+    extents_json = __import__("json").dumps(extents)
+    sess = session_factory()
+    try:
+        run = sess.get(RescueRun, run_id)
+        if run:
+            run.vts_extents_json = extents_json
+            sess.commit()
+    except Exception:
+        pass
+    finally:
+        sess.close()
+
+    return extents
+
+
+def _update_live_main_title(
+    run_id: int,
+    map_path: Path,
+    img_path: Path,
+    session_factory,
+) -> None:
+    """Intersect current mapfile unread extents with cached VTS extents and
+    write the result to main_title_unreadable_bytes.
+
+    Called on each mapfile update during a live ddrescue run.  Silently does
+    nothing if the mapfile is unreadable or VTS extents are not yet available.
+    The end-of-run _write_main_title_unreadable overwrites this with the final
+    value once ddrescue finishes.
+    """
+    unread_extents = _parse_mapfile_unread_extents(map_path)
+    if unread_extents is None:
+        return
+
+    main_extents = _get_or_cache_vts_extents(run_id, img_path, session_factory)
+    if main_extents is None:
+        return  # isoinfo not ready yet; will try again next poll
+
+    result = 0 if not unread_extents else _intersect_unread_with_extents(unread_extents, main_extents)
+
+    sess = session_factory()
+    try:
+        run = sess.get(RescueRun, run_id)
+        if run:
+            run.main_title_unreadable_bytes = result
+            sess.commit()
+    except Exception:
+        logger.warning("Failed to write live main_title_unreadable_bytes for run %s", run_id, exc_info=True)
+    finally:
+        sess.close()
 
 
 def _write_main_title_unreadable(

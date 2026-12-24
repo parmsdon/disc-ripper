@@ -262,11 +262,13 @@ function RescueImagePanel({
           {shownUnread > 0 ? (
             <>
               {`Rescue image: ${fmtBytesShort(shownUnread)} unread`}
-              {mainTitleUnreadable != null && (
+              {mainTitleUnreadable != null ? (
                 mainTitleUnreadable > 0
                   ? <span style={{ fontWeight: 400, color: "var(--error)" }}> · {fmtBytesShort(mainTitleUnreadable)} in main title</span>
                   : <span style={{ fontWeight: 400, color: "var(--good)" }}> · main title intact</span>
-              )}
+              ) : isActive ? (
+                <span style={{ fontWeight: 400 }}> · main title: pending</span>
+              ) : null}
             </>
           ) : "Rescue image: fully recovered — no bad sectors"}
         </div>
