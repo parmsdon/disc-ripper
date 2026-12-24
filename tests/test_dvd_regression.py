@@ -6546,9 +6546,9 @@ def test_rescue_status_cancelled_runs_in_rescue_unreadable_bytes(flask_client):
 # ---------------------------------------------------------------------------
 
 def test_get_or_cache_vts_extents_caches_and_reuses(tmp_path, db):
-    """_get_or_cache_vts_extents must run isoinfo once, cache the result in
-    vts_extents_json, and return the cached result on subsequent calls without
-    running isoinfo again.
+    """_get_or_cache_vts_extents must run isoinfo once (when the filesystem area is
+    finished), cache the result in vts_extents_json, and return the cached result on
+    subsequent calls without running isoinfo again.
     """
     import shutil, unittest.mock
     from ripper_service.rescue_worker import _get_or_cache_vts_extents
@@ -6568,6 +6568,11 @@ def test_get_or_cache_vts_extents_caches_and_reuses(tmp_path, db):
     img_path = tmp_path / "disc.img"
     img_path.write_bytes(b"\x00" * 2048)  # existence stub
 
+    # Use the TMNT mapfile — all non-finished extents are past 1 GB so the
+    # filesystem area (_ISOINFO_SAFE_BYTES = 1 MB) is fully rescued.
+    map_path = tmp_path / "741.map"
+    shutil.copy(_FIXTURES / "disc741.map", map_path)
+
     _ISOINFO_OUT = (_FIXTURES / "disc741_isoinfo.txt").read_text()
     isoinfo_calls = []
 
@@ -6578,9 +6583,9 @@ def test_get_or_cache_vts_extents_caches_and_reuses(tmp_path, db):
         r.stdout = _ISOINFO_OUT
         return r
 
-    # First call — isoinfo should run and result cached.
+    # First call — filesystem area finished so isoinfo should run and result cached.
     with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
-        extents1 = _get_or_cache_vts_extents(run_id, img_path, factory)
+        extents1 = _get_or_cache_vts_extents(run_id, img_path, map_path, factory)
 
     assert extents1 is not None, "first call must return extents"
     assert len(extents1) > 0, "extents must be non-empty for the TMNT fixture"
@@ -6591,9 +6596,9 @@ def test_get_or_cache_vts_extents_caches_and_reuses(tmp_path, db):
     run_after = session.get(RescueRun, run_id)
     assert run_after.vts_extents_json is not None, "vts_extents_json must be populated after first call"
 
-    # Second call — must NOT run isoinfo; reads from DB instead.
+    # Second call — must NOT run isoinfo; reads from DB instead (fast path).
     with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
-        extents2 = _get_or_cache_vts_extents(run_id, img_path, factory)
+        extents2 = _get_or_cache_vts_extents(run_id, img_path, map_path, factory)
 
     assert len(isoinfo_calls) == 1, (
         f"isoinfo must NOT be called again on second call; total calls: {len(isoinfo_calls)}"
@@ -6660,47 +6665,123 @@ def test_update_live_main_title_matches_analyze(tmp_path, db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 128: _update_live_main_title shows pending when isoinfo not ready
+# Scenario 128: isoinfo not called when filesystem area has non-finished extents
 # ---------------------------------------------------------------------------
 
-def test_update_live_main_title_pending_when_isoinfo_unavailable(tmp_path, db):
-    """_update_live_main_title must leave main_title_unreadable_bytes NULL when
-    isoinfo fails (filesystem area not yet readable), so the frontend shows
-    '· main title: pending' rather than a stale or wrong value.
-    """
-    import shutil, unittest.mock
-    from ripper_service.rescue_worker import _update_live_main_title
+def test_get_or_cache_vts_extents_pending_when_filesystem_area_unfinished(tmp_path, db):
+    """_get_or_cache_vts_extents must NOT run isoinfo when non-finished extents
+    exist in the first _ISOINFO_SAFE_BYTES of the image.
 
-    _FIXTURES = Path(__file__).parent / "fixtures"
+    If isoinfo runs against a partially-written image it may successfully parse
+    an incomplete directory tree and return wrong VOB extents, which would then
+    be cached for the entire run and corrupt both the live and end-of-run figures.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _get_or_cache_vts_extents, _ISOINFO_SAFE_BYTES
+
     session, factory, drive_id, cfg, root = db
 
     disc = make_disc(session, drive_id, fingerprint="fp-s128")
     run = RescueRun(
         disc_id=disc.id, action="ddrescue", status="running",
         env="test", created_at=naive_utcnow(),
-        main_title_unreadable_bytes=None,  # explicitly NULL
     )
     session.add(run)
     session.flush()
     run_id = run.id
+
+    img_path = tmp_path / "disc.img"
+    img_path.write_bytes(b"\x00" * 2048)
+
+    # Mapfile with a non-finished (*) extent at LBA 16 (byte 32768) — the ISO9660
+    # volume descriptor sector.  This is squarely inside _ISOINFO_SAFE_BYTES.
+    vol_desc_byte = 16 * 2048  # 32768
+    map_path = tmp_path / "disc.map"
+    map_path.write_text(
+        "# GNU ddrescue mapfile\n"
+        "0x0000000000000000     ?               1\n"
+        "#      pos        size  status\n"
+        f"0x{vol_desc_byte:016x}  0x{2048:016x}  *\n"
+        f"0x{vol_desc_byte + 2048:016x}  0x{2048 * 1000:016x}  +\n"
+    )
+
+    isoinfo_calls = []
+    def _fake_run(cmd, **kw):
+        isoinfo_calls.append(cmd)
+        r = unittest.mock.MagicMock()
+        r.returncode = 0
+        r.stdout = ""
+        return r
+
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        result = _get_or_cache_vts_extents(run_id, img_path, map_path, factory)
+
+    assert result is None, (
+        "Must return None (pending) when filesystem area has non-finished extents; "
+        f"got {result!r}"
+    )
+    assert isoinfo_calls == [], (
+        "isoinfo must NOT be called when ISO9660 volume descriptor area is unfinished; "
+        f"got {len(isoinfo_calls)} calls"
+    )
+
+    session.expire_all()
+    run_after = session.get(RescueRun, run_id)
+    assert run_after.vts_extents_json is None, (
+        "vts_extents_json must remain NULL when filesystem area is not finished; "
+        f"got {run_after.vts_extents_json!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 129: _analyze_main_title_loss always uses fresh isoinfo, not cache
+# ---------------------------------------------------------------------------
+
+def test_analyze_main_title_loss_ignores_vts_extents_cache(tmp_path):
+    """_analyze_main_title_loss must call isoinfo directly and must NOT use
+    _get_or_cache_vts_extents.
+
+    If the vts_extents_json cache on the run contains stale data from an earlier
+    partial image, the end-of-run result must still be correct because it goes
+    straight to isoinfo.
+    """
+    import shutil, unittest.mock
+    from ripper_service import rescue_worker as mod
+
+    _FIXTURES = Path(__file__).parent / "fixtures"
 
     map_path = tmp_path / "741.map"
     shutil.copy(_FIXTURES / "disc741.map", map_path)
     img_path = tmp_path / "741.img"
     img_path.write_bytes(b"\x00" * 2048)
 
-    def _fake_run_fail(cmd, **kw):
+    _ISOINFO_OUT = (_FIXTURES / "disc741_isoinfo.txt").read_text()
+    isoinfo_calls = []
+
+    def _fake_isoinfo(cmd, **kw):
+        isoinfo_calls.append(cmd)
         r = unittest.mock.MagicMock()
-        r.returncode = 1  # isoinfo not ready yet
-        r.stdout = ""
+        r.returncode = 0
+        r.stdout = _ISOINFO_OUT
         return r
 
-    with unittest.mock.patch("subprocess.run", side_effect=_fake_run_fail):
-        _update_live_main_title(run_id, map_path, img_path, factory)
+    # Patch _get_or_cache_vts_extents to track any (unexpected) calls.
+    cache_calls = []
+    def _spy_cache(*args, **kw):
+        cache_calls.append(args)
+        return mod._get_or_cache_vts_extents(*args, **kw)
 
-    session.expire_all()
-    run_after = session.get(RescueRun, run_id)
-    assert run_after.main_title_unreadable_bytes is None, (
-        "When isoinfo fails, main_title_unreadable_bytes must remain NULL "
-        f"(pending); got {run_after.main_title_unreadable_bytes!r}"
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_isoinfo), \
+         unittest.mock.patch.object(mod, "_get_or_cache_vts_extents", side_effect=_spy_cache):
+        result = mod._analyze_main_title_loss(map_path, img_path)
+
+    assert cache_calls == [], (
+        "_analyze_main_title_loss must NOT call _get_or_cache_vts_extents; "
+        f"got {len(cache_calls)} calls"
+    )
+    assert len(isoinfo_calls) == 1, (
+        f"_analyze_main_title_loss must call isoinfo directly; got {len(isoinfo_calls)} calls"
+    )
+    assert result == 140_929_024, (
+        f"_analyze_main_title_loss must return 140929024 for the TMNT mapfile; got {result!r}"
     )

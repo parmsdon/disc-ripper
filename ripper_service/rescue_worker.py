@@ -50,6 +50,19 @@ _active_lock = threading.Lock()
 # {run_id: {"thread": Thread, "proc": Popen|None, "cancelled": Event}}
 _active: dict = {}
 
+# Minimum bytes from start of image that must be fully rescued before isoinfo
+# is trusted.  Covers the ISO9660/UDF volume descriptors (LBA 16–17 = 32–34 KB)
+# and the entire directory tree including all IFO headers (usually < 500 KB on
+# a typical DVD).  1 MiB is intentionally conservative.
+_ISOINFO_SAFE_BYTES = 1 * 1024 * 1024
+
+# Per-run timestamp of the last isoinfo attempt (monotonic seconds).
+# Limits retries to once per _VTS_RETRY_INTERVAL while filesystem area is
+# still being written, so the main update loop is not spammed with isoinfo
+# calls that will fail.
+_vts_extents_last_attempt: dict[int, float] = {}
+_VTS_RETRY_INTERVAL = 30.0
+
 
 def _folder_sizes(folder_path: Path, disc_id: "int | None") -> "tuple[int | None, int | None]":
     """Return (image_bytes, total_bytes) for a rescue work folder."""
@@ -2006,19 +2019,49 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
     return _intersect_unread_with_extents(unread_extents, main_extents)
 
 
+def _filesystem_area_finished(map_path: Path, threshold: int = _ISOINFO_SAFE_BYTES) -> bool:
+    """Return True when no non-finished extents exist in [0, threshold) of the image.
+
+    The ISO9660/UDF volume descriptors and directory tree live in the first
+    _ISOINFO_SAFE_BYTES of the image.  isoinfo may succeed even when parts of
+    this area are still unread or bad; in that case it can silently return
+    incomplete or wrong VOB extents.  Only proceed when this area is clean.
+    """
+    extents = _parse_mapfile_unread_extents(map_path)
+    if extents is None:
+        return False  # mapfile unreadable or missing
+    for start, _end in extents:
+        if start < threshold:
+            return False
+    return True
+
+
 def _get_or_cache_vts_extents(
     run_id: int,
     img_path: Path,
+    map_path: Path,
     session_factory,
 ) -> "list[tuple[int, int]] | None":
-    """Return cached main-title VTS extents for this run, running isoinfo if needed.
+    """Return cached main-title VTS extents, running isoinfo at most once per run.
 
-    On first successful isoinfo run, writes the extents to vts_extents_json in
-    the DB so subsequent calls are instant and survive worker restarts.
-    Returns None when isoinfo fails (filesystem area not yet readable); the
-    caller should retry on the next mapfile update.
+    Safety checks before running isoinfo:
+    1. The first _ISOINFO_SAFE_BYTES of the image must have no non-finished
+       extents in the mapfile — otherwise isoinfo may see an incomplete
+       directory tree and return wrong VOB locations.
+    2. isoinfo is attempted at most once every _VTS_RETRY_INTERVAL seconds
+       while the filesystem area is still being written.
+
+    Once a successful result is cached in vts_extents_json, the DB is read on
+    every call (fast path) and isoinfo is never run again for this run.
+
+    Returns None while the filesystem area is not yet fully rescued or isoinfo
+    fails; the caller shows "pending" and retries on the next poll.
+
+    NOTE: _analyze_main_title_loss (end-of-run) always runs a fresh isoinfo
+    directly — it deliberately does not use this cache.
     """
     import json
+    # Fast path: return from DB if already cached.
     sess = session_factory()
     try:
         run = sess.get(RescueRun, run_id)
@@ -2031,11 +2074,22 @@ def _get_or_cache_vts_extents(
     finally:
         sess.close()
 
-    extents = _parse_vts_extents_from_isoinfo(img_path)
-    if extents is None:
-        return None  # filesystem not yet readable; try again next update
+    # Throttle isoinfo attempts to once per _VTS_RETRY_INTERVAL.
+    now = time.time()
+    if now - _vts_extents_last_attempt.get(run_id, 0.0) < _VTS_RETRY_INTERVAL:
+        return None
 
-    extents_json = __import__("json").dumps(extents)
+    # Only run isoinfo once the filesystem area is fully rescued.
+    if not _filesystem_area_finished(map_path):
+        _vts_extents_last_attempt[run_id] = now
+        return None
+
+    extents = _parse_vts_extents_from_isoinfo(img_path)
+    _vts_extents_last_attempt[run_id] = now
+    if extents is None:
+        return None  # isoinfo failed; try again after retry interval
+
+    extents_json = json.dumps(extents)
     sess = session_factory()
     try:
         run = sess.get(RescueRun, run_id)
@@ -2068,9 +2122,9 @@ def _update_live_main_title(
     if unread_extents is None:
         return
 
-    main_extents = _get_or_cache_vts_extents(run_id, img_path, session_factory)
+    main_extents = _get_or_cache_vts_extents(run_id, img_path, map_path, session_factory)
     if main_extents is None:
-        return  # isoinfo not ready yet; will try again next poll
+        return  # filesystem area not ready or throttled; will try again next poll
 
     result = 0 if not unread_extents else _intersect_unread_with_extents(unread_extents, main_extents)
 
