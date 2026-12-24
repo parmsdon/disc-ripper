@@ -69,7 +69,7 @@ Scenarios:
  59.  rescue_make_iso_fp_mismatch_informational   – fingerprint mismatch → logged, replace proceeds
  60.  rescue_status_has_existing_rip_fields       – /api/rescue/status includes existing_rip_unreadable_bytes and existing_rip_method
  61.  dvd_catalogue_includes_disc_unreadable_bytes – /api/catalog/dvd-catalogue returns disc_unreadable_bytes per disc
- 62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued filters to rescued-quality discs only
+ 62.  dvd_catalogue_rescued_quality_filter        – ?quality=rescued matches rip_method=ddrescue (rescued or clean-via-rescue)
  63.  rescue_eligible_despite_queued_rerip         – dirty disc with queued re-rip job → rescue tab enabled
  64.  rescue_log_reset_recovery                    – log window replaced mid-run → API returns reset=True; client replaces content
  65.  keep_best_rescued_vs_clean                   – rescued disc re-ripped clean → disc replaced, rip_quality=clean
@@ -2896,22 +2896,32 @@ def test_dvd_catalogue_includes_disc_unreadable_bytes(flask_client):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 62: ?quality=rescued filters to rescued-quality discs
+# Scenario 62: ?quality=rescued filters to discs whose installed rip came from ddrescue
 # ---------------------------------------------------------------------------
 
 def test_dvd_catalogue_rescued_quality_filter(flask_client):
-    """?quality=rescued must return only discs with rip_quality='rescued'."""
+    """?quality=rescued must match every disc with rip_method='ddrescue', regardless of
+    rip_quality (rescued or clean-via-rescue).  Discs ripped by other methods must not
+    appear even if their rip_quality matches."""
     client, session, factory, drive_id, cfg_orig, root = flask_client
 
-    # Disc with rescued quality.
+    # Normal rescued disc (ddrescue, rip_quality=rescued).
     disc_rescued = make_disc(session, drive_id, fingerprint="fp-cat62r")
     disc_rescued.status = DiscStatus.ripped
     disc_rescued.rip_quality = "rescued"
+    disc_rescued.rip_method = "ddrescue"
 
-    # Disc with clean quality (should not appear).
-    disc_clean = make_disc(session, drive_id, fingerprint="fp-cat62c")
-    disc_clean.status = DiscStatus.ripped
-    disc_clean.rip_quality = "clean"
+    # Disc rescued to clean (ddrescue, rip_quality=clean) — mirrors prod disc 770.
+    disc_ddrescue_clean = make_disc(session, drive_id, fingerprint="fp-cat62dc")
+    disc_ddrescue_clean.status = DiscStatus.ripped
+    disc_ddrescue_clean.rip_quality = "clean"
+    disc_ddrescue_clean.rip_method = "ddrescue"
+
+    # Plain clean disc ripped by dvdbackup (must NOT appear in rescued filter).
+    disc_clean_dvdbackup = make_disc(session, drive_id, fingerprint="fp-cat62c")
+    disc_clean_dvdbackup.status = DiscStatus.ripped
+    disc_clean_dvdbackup.rip_quality = "clean"
+    disc_clean_dvdbackup.rip_method = "dvdbackup"
     session.commit()
 
     resp = client.get("/api/catalog/dvd-catalogue?quality=rescued")
@@ -2921,8 +2931,11 @@ def test_dvd_catalogue_rescued_quality_filter(flask_client):
     assert disc_rescued.id in ids, (
         f"Rescued disc {disc_rescued.id} must appear in ?quality=rescued; got ids: {ids}"
     )
-    assert disc_clean.id not in ids, (
-        f"Clean disc {disc_clean.id} must NOT appear in ?quality=rescued; got ids: {ids}"
+    assert disc_ddrescue_clean.id in ids, (
+        f"ddrescue-clean disc {disc_ddrescue_clean.id} must appear in ?quality=rescued; got ids: {ids}"
+    )
+    assert disc_clean_dvdbackup.id not in ids, (
+        f"dvdbackup-clean disc {disc_clean_dvdbackup.id} must NOT appear in ?quality=rescued; got ids: {ids}"
     )
 
 

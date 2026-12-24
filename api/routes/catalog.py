@@ -232,7 +232,7 @@ def dvd_catalogue():
         if quality == "dirty":
             return q.where(Disc.rip_quality == "dirty")
         if quality == "rescued":
-            return q.where(Disc.rip_quality == "rescued")
+            return q.where(Disc.rip_method == "ddrescue")
         if quality == "failed":
             return q.where(Disc.status == DiscStatus.error)
         if quality == "legacy":

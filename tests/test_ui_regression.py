@@ -332,6 +332,25 @@ def test_dvd_catalogue_clean_badge_uses_rip_method(ui_page):
         "Clean disc with rip_method=ddrescue must show '✓ Clean · ddrescue', not '✓ Clean · dvdbackup'"
 
 
+def test_dvd_catalogue_rescued_filter_includes_ddrescue_clean(ui_page):
+    """Rescued filter must include discs with rip_method=ddrescue even when rip_quality=clean.
+    Fixture CleanDdrescue (rip_method=ddrescue, rip_quality=clean) must appear under Rescued
+    but not disappear from Clean."""
+    _goto(ui_page, "/dvd-catalogue")
+    # Rescued filter: CleanDdrescue must appear
+    _click_filter(ui_page, "Rescued")
+    rescued_rows = ui_page.locator("table tbody tr")
+    rescued_texts = [rescued_rows.nth(i).inner_text() for i in range(rescued_rows.count())]
+    assert any("CleanDdrescue" in t for t in rescued_texts), \
+        "Rescued filter must include disc with rip_method=ddrescue and rip_quality=clean"
+    # Clean filter: CleanDdrescue must still appear there too
+    _click_filter(ui_page, "Clean")
+    clean_rows = ui_page.locator("table tbody tr")
+    clean_texts = [clean_rows.nth(i).inner_text() for i in range(clean_rows.count())]
+    assert any("CleanDdrescue" in t for t in clean_texts), \
+        "Clean filter must still include the ddrescue-clean disc"
+
+
 def test_dvd_catalogue_no_rip_pill_has_colour(ui_page):
     """Cancelled/failed discs with no usable rip show .status-pill.no-rip (not unstyled)."""
     _goto(ui_page, "/dvd-catalogue")
