@@ -323,6 +323,15 @@ def test_dvd_catalogue_dirty_badge_main_title_modifiers(ui_page):
         "Dirty badge with no main-title data must keep plain dirty class (no mt modifier)"
 
 
+def test_dvd_catalogue_clean_badge_uses_rip_method(ui_page):
+    """Clean badge text uses disc.rip_method, not a hardcoded 'dvdbackup'.
+    Fixture CleanDdrescue has rip_method=ddrescue → badge must read '✓ Clean · ddrescue'."""
+    _goto(ui_page, "/dvd-catalogue")
+    ddrescue_clean = ui_page.locator(".quality-badge.clean").filter(has_text="ddrescue")
+    assert ddrescue_clean.count() >= 1, \
+        "Clean disc with rip_method=ddrescue must show '✓ Clean · ddrescue', not '✓ Clean · dvdbackup'"
+
+
 def test_dvd_catalogue_no_rip_pill_has_colour(ui_page):
     """Cancelled/failed discs with no usable rip show .status-pill.no-rip (not unstyled)."""
     _goto(ui_page, "/dvd-catalogue")

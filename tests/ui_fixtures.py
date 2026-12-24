@@ -386,6 +386,12 @@ def seed_ui_fixtures(engine) -> dict:
                                unreadable_bytes=628_000_000,
                                main_title_unreadable_bytes=140_929_024)
     _d_mt_affected.installed_rip_job_id = _rj_mt_affected.id
+    # Clean via ddrescue: rip_method=ddrescue, rip_quality=clean, no installed_rip_job_id
+    # (mirrors prod rescue-made-clean discs: installed_rip_job_id is explicitly cleared)
+    _disc(None, DiscType.dvd, DiscStatus.ripped,
+          rip_method="ddrescue", rip_quality="clean",
+          temp_name="CleanDdrescue", name_confirmed=True,
+          volume_label="CLEAN_DDRESCUE")
 
     # ------------------------------------------------------------------
     # CD discs (various identification states)

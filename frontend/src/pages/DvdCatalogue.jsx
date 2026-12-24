@@ -64,8 +64,8 @@ function QualityBadge({ row }) {
         </span>
       );
     }
-    if (quality === "dirty") return <span className={`quality-badge dirty${mtClass}`}>⚠ Dirty · dvdbackup · {reRipLabel}{lostSuffix}{mainTitleSuffix}</span>;
-    if (quality === "clean") return <span className="quality-badge clean">✓ Clean · dvdbackup · {reRipLabel}</span>;
+    if (quality === "dirty") return <span className={`quality-badge dirty${mtClass}`}>⚠ Dirty · {method || "dvdbackup"} · {reRipLabel}{lostSuffix}{mainTitleSuffix}</span>;
+    if (quality === "clean") return <span className="quality-badge clean">✓ Clean · {method || "dvdbackup"} · {reRipLabel}</span>;
     return <span className="quality-badge pending">◌ Pending</span>;
   }
 
@@ -99,10 +99,10 @@ function QualityBadge({ row }) {
     );
   }
   if (quality === "dirty") {
-    return <span className={`quality-badge dirty${mtClass}`}>⚠ Dirty · dvdbackup{lostSuffix}{mainTitleSuffix}</span>;
+    return <span className={`quality-badge dirty${mtClass}`}>⚠ Dirty · {method || "dvdbackup"}{lostSuffix}{mainTitleSuffix}</span>;
   }
   if (quality === "clean") {
-    return <span className="quality-badge clean">✓ Clean · dvdbackup</span>;
+    return <span className="quality-badge clean">✓ Clean · {method || "dvdbackup"}</span>;
   }
   return <span className="catalogue-dim">—</span>;
 }
