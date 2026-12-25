@@ -115,6 +115,58 @@ def test_drive_model_shown_in_label(ui_page):
     )
 
 
+def test_drive_model_no_truncation(ui_page, ui_server):
+    """The .drive-model element must not be clipped (scrollWidth <= clientWidth)
+    for the longest expected drive model string.
+
+    Uses 'PBDS CD-RW DVD-ROM DH-48C2S' (27 chars, ~175 px at 11 px Inter) —
+    the predicted model for the prod PBDS drives derived from their hardware_ids.
+    If scrollWidth > clientWidth the text-overflow:ellipsis has fired, meaning
+    the identity column is still too narrow.
+    """
+    import json
+
+    longest_model = "PBDS CD-RW DVD-ROM DH-48C2S"
+
+    mock_drives = [{
+        "id": 9002,
+        "device_path": "/dev/ui_sr_trunctest",
+        "label": "Drive 9002",
+        "drive_type": None,
+        "active": True,
+        "region": None,
+        "region_known": False,
+        "drive_model": longest_model,
+        "pending_action": None,
+        "media_present": False,
+        "tray_open": False,
+        "current_job": None,
+        "current_disc": None,
+    }]
+
+    def _handle(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_drives),
+        )
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    model_el = ui_page.locator(
+        ".drive-row:has(.drive-label-name:text-is('Drive 9002')) .drive-model"
+    )
+    assert model_el.count() == 1, ".drive-model element must be rendered"
+
+    overflow = model_el.evaluate("el => el.scrollWidth - el.clientWidth")
+    assert overflow <= 0, (
+        f".drive-model for {longest_model!r} is clipped: "
+        f"scrollWidth exceeds clientWidth by {overflow}px — "
+        f"widen the identity column (.drive-row grid-template-columns col 1)"
+    )
+
+
 def test_drive_no_model_shows_label_only(ui_page):
     """Drive cards without a model must show just the label (no brackets).
 

@@ -881,7 +881,7 @@ button:disabled {
 
 .drive-row {
   display: grid;
-  grid-template-columns: 140px 200px 100px minmax(160px, 1fr) 300px 36px;
+  grid-template-columns: 220px 200px 100px minmax(160px, 1fr) 300px 36px;
   align-items: center;
   gap: 14px;
   background: var(--panel);
