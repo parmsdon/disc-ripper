@@ -529,24 +529,25 @@ body {
   gap: 4px;
 }
 
-.region-read-btn {
-  font-size: 11px;
-  padding: 2px 6px;
-  white-space: nowrap;
-}
-
-.region-reread-link {
-  background: none;
-  border: none;
-  color: var(--text-dim);
-  text-decoration: underline;
-  font-size: 11px;
-  cursor: pointer;
+.region-reread-icon-btn {
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
   padding: 0;
+  background: transparent;
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
-.region-reread-link:hover {
-  color: var(--accent);
+.region-reread-icon-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
 }
 
 .pending-action-label {
@@ -881,7 +882,7 @@ button:disabled {
 
 .drive-row {
   display: grid;
-  grid-template-columns: 220px 200px 100px minmax(160px, 1fr) 300px 36px;
+  grid-template-columns: 220px 120px 100px minmax(160px, 1fr) 380px 36px;
   align-items: center;
   gap: 14px;
   background: var(--panel);
@@ -903,8 +904,7 @@ button:disabled {
 }
 
 .drive-row-region {
-  display: grid;
-  grid-template-columns: 86px 1fr;
+  display: flex;
   align-items: center;
   gap: 6px;
 }

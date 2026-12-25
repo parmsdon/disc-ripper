@@ -612,22 +612,23 @@ function DrivePanel({ drive, onRefresh, rippingEnabled }) {
         </span>
         {drive.pending_action === "read_region" ? (
           <span className="pending-action-label">Reading…</span>
-        ) : !rippingEnabled && !(disc && (disc.status === "ripping" || disc.status === "building")) && (
-          <button
-            className="region-read-btn"
-            onClick={async () => {
-              await (drive.region_known
-                ? api.rereadRegion(drive.id)
-                : api.startRegionRead(drive.id));
-              onRefresh();
-            }}
-            disabled={!drive.media_present}
-            title={drive.media_present
-              ? (drive.region_known ? "Reread drive region" : "Read drive region")
-              : "Insert a disc to read the drive region"}
-          >
-            {drive.region_known ? "Reread Region" : "Read region"}
-          </button>
+        ) : (
+          !rippingEnabled &&
+          !(disc && (disc.status === "ripping" || disc.status === "building")) &&
+          drive.media_present && (
+            <button
+              className="region-reread-icon-btn"
+              onClick={async () => {
+                await (drive.region_known
+                  ? api.rereadRegion(drive.id)
+                  : api.startRegionRead(drive.id));
+                onRefresh();
+              }}
+              title={drive.region_known ? "Reread region" : "Read region"}
+            >
+              ↻
+            </button>
+          )
         )}
       </div>
 

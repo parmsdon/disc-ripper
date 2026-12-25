@@ -230,10 +230,8 @@ def _mock_drive(*, drive_id, label, region_known, region, media_present,
 
 
 def test_reread_region_enabled_when_disc_present(ui_page):
-    """Spec: Reread Region button is enabled when region is known and a disc
-    is present (ripping disabled). Clicking it triggers one-step reread.
-
-    This tests item 2: the button must not require a second 'Read region' click.
+    """Spec: region reread icon button appears when region is known and a disc
+    is present (ripping disabled). One click triggers the reread directly.
     """
     import json
 
@@ -250,17 +248,19 @@ def test_reread_region_enabled_when_disc_present(ui_page):
 
     row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9010'))")
     assert row.count() == 1, "Drive 9010 must be rendered"
-    btn = row.locator(".region-read-btn")
-    assert btn.count() == 1, "Reread Region button must be present (ripping disabled)"
-    assert btn.inner_text().strip() == "Reread Region", "Button must say 'Reread Region'"
+    btn = row.locator(".region-reread-icon-btn")
+    assert btn.count() == 1, "Region reread icon button must be present when disc present"
     assert not btn.is_disabled(), (
-        "Reread Region button must be enabled when disc is present"
+        "Region reread icon button must be enabled when disc is present"
+    )
+    assert btn.get_attribute("title") == "Reread region", (
+        "Tooltip must say 'Reread region' when region is known"
     )
 
 
-def test_reread_region_disabled_when_no_disc(ui_page):
-    """Spec: Reread Region button is disabled when region is known but no disc
-    is present (the region read requires a disc).
+def test_reread_region_hidden_when_no_disc(ui_page):
+    """Spec: region reread icon button is not shown when no disc is present —
+    the read requires a disc, so the icon is hidden rather than disabled.
     """
     import json
 
@@ -277,18 +277,15 @@ def test_reread_region_disabled_when_no_disc(ui_page):
 
     row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9011'))")
     assert row.count() == 1, "Drive 9011 must be rendered"
-    btn = row.locator(".region-read-btn")
-    assert btn.count() == 1, "Reread Region button must be rendered"
-    assert btn.is_disabled(), "Reread Region must be disabled when no disc present"
+    assert row.locator(".region-reread-icon-btn").count() == 0, (
+        "Region reread icon must not be shown when no disc is present"
+    )
 
 
 def test_region_unknown_disc_present_shows_read_button(ui_page):
     """Spec: when region is unknown and a disc is present (auto-read not yet
-    queued), the 'Read region' button must be enabled.
-
-    This state can appear if the user manually clears the region_known flag
-    before the auto-read fires, or on a UI restart between the insertion and
-    the pending_action being set.
+    queued), the region icon button must be shown and enabled, with tooltip
+    'Read region'.
     """
     import json
 
@@ -305,21 +302,20 @@ def test_region_unknown_disc_present_shows_read_button(ui_page):
 
     row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9012'))")
     assert row.count() == 1, "Drive 9012 must be rendered"
-    btn = row.locator(".region-read-btn")
-    assert btn.count() == 1, "'Read region' button must be present"
-    assert btn.inner_text().strip() == "Read region", "Button must say 'Read region'"
+    btn = row.locator(".region-reread-icon-btn")
+    assert btn.count() == 1, "Region icon button must be present when disc present and region unknown"
     assert not btn.is_disabled(), (
-        "'Read region' button must be enabled when disc is present and region unknown"
+        "Region icon button must be enabled when disc is present and region unknown"
+    )
+    assert btn.get_attribute("title") == "Read region", (
+        "Tooltip must say 'Read region' when region is unknown"
     )
 
 
 def test_region_auto_read_in_progress_shows_reading_label(ui_page):
     """Spec: when pending_action='read_region', the drive card must show
-    'Reading…' and no clickable button — the auto-read (or manual read) is
+    'Reading…' and no icon button — the auto-read (or manual read) is
     already in flight.
-
-    Triggered by both auto-read on disc insertion (item 1) and the one-click
-    Reread Region flow (item 2).
     """
     import json
 
@@ -336,9 +332,9 @@ def test_region_auto_read_in_progress_shows_reading_label(ui_page):
 
     row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9013'))")
     assert row.count() == 1, "Drive 9013 must be rendered"
-    # No clickable button while read is in progress
-    assert row.locator(".region-read-btn").count() == 0, (
-        "No region-read-btn while pending_action='read_region'"
+    # No icon button while read is in progress
+    assert row.locator(".region-reread-icon-btn").count() == 0, (
+        "No region-reread-icon-btn while pending_action='read_region'"
     )
     # 'Reading…' indicator must be visible
     reading_label = row.locator(".pending-action-label")
@@ -363,7 +359,7 @@ def test_drive_status_control_bar(ui_page):
 
 
 def test_drive_1_idle(ui_page):
-    """Drive 1: idle, region known → .status-pill.idle, region badge, region-read-btn."""
+    """Drive 1: idle, region known → .status-pill.idle, region badge; no icon (no disc)."""
     _goto(ui_page, "/drive-status")
     row = _drive_row(ui_page, "Drive 1")
     # idle pill by class
@@ -374,10 +370,10 @@ def test_drive_1_idle(ui_page):
     badge_text = region_badge.inner_text().strip()
     assert "REGION:" in badge_text
     assert "?" not in badge_text, "Region should be known for Drive 1"
-    # Reread Region button visible (ripping disabled) but disabled (no disc)
-    re_read = row.locator(".region-read-btn")
-    assert re_read.count() == 1
-    assert re_read.is_disabled(), "Reread Region should be disabled when no disc present"
+    # Icon button not shown when no disc present (shown only when read can run)
+    assert row.locator(".region-reread-icon-btn").count() == 0, (
+        "Region reread icon must not appear when no disc is present"
+    )
 
 
 def test_drive_2_queued(ui_page):
@@ -454,13 +450,13 @@ def test_drive_10_tray_open(ui_page):
 
 
 def test_region_read_btn_hidden_during_rip(ui_page):
-    """Spec: region read button hidden when a rip is in progress on that drive."""
+    """Spec: region reread icon hidden when a rip is in progress on that drive."""
     _goto(ui_page, "/drive-status")
-    # Drives 3, 4, 5 are actively ripping — no region-read-btn should appear
+    # Drives 3, 4, 5 are actively ripping — no icon button should appear
     for label in ("Drive 3", "Drive 4", "Drive 5"):
         row = _drive_row(ui_page, label)
-        assert row.locator(".region-read-btn").count() == 0, \
-            f"{label} must not show region-read button while ripping"
+        assert row.locator(".region-reread-icon-btn").count() == 0, \
+            f"{label} must not show region reread icon while ripping"
 
 
 def test_region_badge_always_visible(ui_page):
@@ -482,6 +478,49 @@ def test_locked_input_on_clean_confirmed(ui_page):
     # Locked input has readonly attribute
     assert name_input.first.get_attribute("readonly") is not None, \
         "Drive 6 input should be locked (readonly) after name confirmed + rip complete"
+
+
+def test_title_input_wide_enough_for_long_cd_title(ui_page):
+    """The title input column must be wide enough for a typical long CD title.
+
+    'Forever Faithless: The Greatest Hits' (39 chars) is a representative
+    production title. With the region column narrowed (200→120 px) and the
+    title column widened (300→380 px), the input area should be ≥ 260 px wide.
+    """
+    import json
+
+    disc = {
+        "id": 7001, "type": "cd", "status": "ripped",
+        "temp_name": "Forever Faithless: The Greatest Hits",
+        "name_confirmed": False, "volume_label": None,
+        "disc_fingerprint": None, "rip_quality": "clean",
+        "rip_method": None, "rip_reason": None,
+        "progress_percent": None, "progress_stage": None,
+        "mb_lookup_status": "not_found", "needs_rerip": False,
+    }
+    drv = _mock_drive(drive_id=9020, label="Drive 9020",
+                      region_known=True, region="2",
+                      media_present=True)
+    drv["current_disc"] = disc
+
+    def _handle(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps([drv]))
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9020'))")
+    assert row.count() == 1, "Drive 9020 must be rendered"
+    inp = row.locator("input[type='text']")
+    assert inp.count() == 1, "Title input must be rendered for a ripped CD"
+
+    client_width = inp.evaluate("el => el.clientWidth")
+    assert client_width >= 260, (
+        f"Title input is only {client_width}px wide — the title column must be "
+        "at least 380px so typical CD titles (39+ chars) have room; "
+        "check .drive-row grid-template-columns column 5"
+    )
 
 
 # ---------------------------------------------------------------------------
