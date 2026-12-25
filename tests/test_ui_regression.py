@@ -209,6 +209,147 @@ def test_drive_no_model_shows_label_only(ui_page):
     )
 
 
+def _mock_drive(*, drive_id, label, region_known, region, media_present,
+                 pending_action=None, drive_model=None):
+    """Return a minimal drives-API dict for a single drive (ripping disabled)."""
+    return {
+        "id": drive_id,
+        "device_path": f"/dev/ui_sr_mock{drive_id}",
+        "label": label,
+        "drive_type": None,
+        "active": True,
+        "region": region,
+        "region_known": region_known,
+        "drive_model": drive_model,
+        "pending_action": pending_action,
+        "media_present": media_present,
+        "tray_open": False,
+        "current_job": None,
+        "current_disc": None,
+    }
+
+
+def test_reread_region_enabled_when_disc_present(ui_page):
+    """Spec: Reread Region button is enabled when region is known and a disc
+    is present (ripping disabled). Clicking it triggers one-step reread.
+
+    This tests item 2: the button must not require a second 'Read region' click.
+    """
+    import json
+
+    drv = _mock_drive(drive_id=9010, label="Drive 9010",
+                      region_known=True, region="2",
+                      media_present=True)
+
+    def _handle(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps([drv]))
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9010'))")
+    assert row.count() == 1, "Drive 9010 must be rendered"
+    btn = row.locator(".region-read-btn")
+    assert btn.count() == 1, "Reread Region button must be present (ripping disabled)"
+    assert btn.inner_text().strip() == "Reread Region", "Button must say 'Reread Region'"
+    assert not btn.is_disabled(), (
+        "Reread Region button must be enabled when disc is present"
+    )
+
+
+def test_reread_region_disabled_when_no_disc(ui_page):
+    """Spec: Reread Region button is disabled when region is known but no disc
+    is present (the region read requires a disc).
+    """
+    import json
+
+    drv = _mock_drive(drive_id=9011, label="Drive 9011",
+                      region_known=True, region="2",
+                      media_present=False)
+
+    def _handle(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps([drv]))
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9011'))")
+    assert row.count() == 1, "Drive 9011 must be rendered"
+    btn = row.locator(".region-read-btn")
+    assert btn.count() == 1, "Reread Region button must be rendered"
+    assert btn.is_disabled(), "Reread Region must be disabled when no disc present"
+
+
+def test_region_unknown_disc_present_shows_read_button(ui_page):
+    """Spec: when region is unknown and a disc is present (auto-read not yet
+    queued), the 'Read region' button must be enabled.
+
+    This state can appear if the user manually clears the region_known flag
+    before the auto-read fires, or on a UI restart between the insertion and
+    the pending_action being set.
+    """
+    import json
+
+    drv = _mock_drive(drive_id=9012, label="Drive 9012",
+                      region_known=False, region=None,
+                      media_present=True, pending_action=None)
+
+    def _handle(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps([drv]))
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9012'))")
+    assert row.count() == 1, "Drive 9012 must be rendered"
+    btn = row.locator(".region-read-btn")
+    assert btn.count() == 1, "'Read region' button must be present"
+    assert btn.inner_text().strip() == "Read region", "Button must say 'Read region'"
+    assert not btn.is_disabled(), (
+        "'Read region' button must be enabled when disc is present and region unknown"
+    )
+
+
+def test_region_auto_read_in_progress_shows_reading_label(ui_page):
+    """Spec: when pending_action='read_region', the drive card must show
+    'Reading…' and no clickable button — the auto-read (or manual read) is
+    already in flight.
+
+    Triggered by both auto-read on disc insertion (item 1) and the one-click
+    Reread Region flow (item 2).
+    """
+    import json
+
+    drv = _mock_drive(drive_id=9013, label="Drive 9013",
+                      region_known=False, region=None,
+                      media_present=True, pending_action="read_region")
+
+    def _handle(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps([drv]))
+
+    ui_page.route("**/api/drives/", _handle)
+    _goto(ui_page, "/drive-status")
+
+    row = ui_page.locator(".drive-row:has(.drive-label-name:text-is('Drive 9013'))")
+    assert row.count() == 1, "Drive 9013 must be rendered"
+    # No clickable button while read is in progress
+    assert row.locator(".region-read-btn").count() == 0, (
+        "No region-read-btn while pending_action='read_region'"
+    )
+    # 'Reading…' indicator must be visible
+    reading_label = row.locator(".pending-action-label")
+    assert reading_label.count() >= 1, (
+        "'Reading…' pending-action-label must be shown while region read is in progress"
+    )
+    assert "Reading" in reading_label.first.inner_text(), (
+        "pending-action-label must contain 'Reading'"
+    )
+
+
 def test_drive_status_control_bar(ui_page):
     """Control bar has Start/Stop Ripping and Pause Ripping buttons."""
     _goto(ui_page, "/drive-status")

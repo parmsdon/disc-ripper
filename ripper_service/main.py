@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select, update
 
 from common.config import load_config
-from common.models import CDTrack, Disc, DiscStatus, DiscType, Drive, JobStatus, RipJob, Setting
+from common.models import CDTrack, Disc, DiscStatus, DiscType, Drive, JobStatus, RipJob, Setting, naive_utcnow
 from ripper_service.cd_toc import read_table_of_contents
 from ripper_service.lookup_queue import submit_lookup
 from ripper_service.mb_lookup import compute_mb_disc_id, init_useragent, lookup_musicbrainz
@@ -352,11 +352,28 @@ def run(cfg: dict) -> None:
                             # Only DVDs are region-locked - CDs play anywhere,
                             # so they're handled below without this gate.
                             if not state.get("region_known", False):
-                                logger.info(
-                                    "Drive %s has unknown region - disc inserted but will NOT "
-                                    "be processed for ripping. Use Read Region in the UI.",
-                                    label,
-                                )
+                                # Automatically trigger a region read instead of silently
+                                # ignoring the disc. fresh_insert gates this to once per
+                                # physical insertion; the pending_actions loop executes it
+                                # and ejects the disc when done. The user then re-inserts
+                                # and ripping proceeds normally with region_known=True.
+                                if drive_id is not None:
+                                    _auto_drv = session.get(Drive, drive_id)
+                                    if _auto_drv is not None and _auto_drv.pending_action is None:
+                                        _auto_drv.pending_action = "read_region"
+                                        _auto_drv.pending_action_requested_at = naive_utcnow()
+                                        logger.info(
+                                            "Drive %s: region unknown on disc insertion — "
+                                            "auto-triggering region read",
+                                            label,
+                                        )
+                                    else:
+                                        logger.debug(
+                                            "Drive %s: region unknown but pending_action=%r — "
+                                            "skipping auto-read",
+                                            label,
+                                            _auto_drv.pending_action if _auto_drv else None,
+                                        )
                             elif drive_id is not None:
                                 volume_info = read_volume_info(device_path)
                                 volume_label = volume_info["volume_id"] or volume_info["volume_set_id"]

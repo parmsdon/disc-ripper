@@ -9,7 +9,7 @@ tail) will be populated once the ripper service writes job state.
 from flask import Blueprint, jsonify, current_app
 from sqlalchemy import case, select
 
-from common.models import Drive, Disc, DiscStatus, RipJob, JobStatus, naive_utcnow
+from common.models import Drive, Disc, DiscStatus, RipJob, JobStatus, PhysicalDrive, naive_utcnow
 
 drives_bp = Blueprint("drives", __name__)
 
@@ -167,6 +167,14 @@ def reread_region(drive_id):
     if drive.physical_drive is not None:
         drive.physical_drive.region = None
         drive.physical_drive.region_known = False
-        session.commit()
 
+    # If a disc is present, immediately queue the region read so the user
+    # only needs one click (instead of "Reread" → "Read region"). If no
+    # disc is present the button is disabled in the UI; the pending_action
+    # is left unset so the drive stays idle.
+    if drive.media_present:
+        drive.pending_action = "read_region"
+        drive.pending_action_requested_at = naive_utcnow()
+
+    session.commit()
     return jsonify(_drive_summary(drive))

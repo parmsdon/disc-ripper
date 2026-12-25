@@ -61,7 +61,12 @@ def sync_physical_drives(session, cfg: dict) -> dict:
             physical_drive = PhysicalDrive(hardware_id=hardware_id, region_known=False)
             session.add(physical_drive)
         physical_drive.last_seen_at = naive_utcnow()
-        physical_drive.drive_model = read_drive_model(device_path)
+        # Read the model only when it is unset — covers both initial detection
+        # and a drive swap (the new physical row starts with drive_model=None).
+        # This avoids the syscall overhead on every 4-second poll and ensures
+        # a swapped drive gets its model populated on the first successful read.
+        if physical_drive.drive_model is None:
+            physical_drive.drive_model = read_drive_model(device_path)
 
         if drive.physical_drive_id is None:
             drive.physical_drive = physical_drive

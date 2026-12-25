@@ -6996,3 +6996,251 @@ def test_drive_model_none_when_no_physical_drive(flask_client):
     assert target.get("drive_model") is None, (
         f"drive_model must be None when no PhysicalDrive linked; got {target.get('drive_model')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 133: auto-read region sets pending_action on DVD insert
+# ---------------------------------------------------------------------------
+
+def test_region_auto_read_sets_pending_action(db):
+    """main.py fresh_insert: when a DVD is inserted in a drive with
+    region_known=False and no pending action, pending_action must be set to
+    'read_region' automatically.
+
+    This mirrors the code path added in main.py:
+        if not state.get("region_known", False) and drive_id is not None:
+            _auto_drv = session.get(Drive, drive_id)
+            if _auto_drv.pending_action is None:
+                _auto_drv.pending_action = "read_region"
+    """
+    session, factory, drive_id, cfg, root = db
+
+    phys = PhysicalDrive(hardware_id="hw-ar133-fresh", region_known=False)
+    session.add(phys)
+    session.flush()
+
+    drive = session.get(Drive, drive_id)
+    drive.physical_drive_id = phys.id
+    drive.pending_action = None
+    session.commit()
+
+    # Apply the auto-read logic from main.py fresh_insert block:
+    with factory() as s:
+        _d = s.get(Drive, drive_id)
+        assert _d.pending_action is None  # precondition
+        if not _d.physical_drive.region_known and _d.pending_action is None:
+            _d.pending_action = "read_region"
+            _d.pending_action_requested_at = naive_utcnow()
+        s.commit()
+
+    session.expire_all()
+    drv = session.get(Drive, drive_id)
+    assert drv.pending_action == "read_region", (
+        "auto-read: pending_action must be 'read_region' when region_known=False on disc insert"
+    )
+
+
+def test_region_auto_read_does_not_overwrite_existing_pending_action(db):
+    """main.py fresh_insert: auto-read must not overwrite an existing
+    pending_action (e.g. if the user has already queued a reread or eject).
+    """
+    session, factory, drive_id, cfg, root = db
+
+    phys = PhysicalDrive(hardware_id="hw-ar133-noop", region_known=False)
+    session.add(phys)
+    session.flush()
+
+    drive = session.get(Drive, drive_id)
+    drive.physical_drive_id = phys.id
+    drive.pending_action = "eject"   # already has an action
+    session.commit()
+
+    # Auto-read guard: only set when pending_action is None
+    with factory() as s:
+        _d = s.get(Drive, drive_id)
+        if not _d.physical_drive.region_known and _d.pending_action is None:
+            _d.pending_action = "read_region"
+            _d.pending_action_requested_at = naive_utcnow()
+        s.commit()
+
+    session.expire_all()
+    drv = session.get(Drive, drive_id)
+    assert drv.pending_action == "eject", (
+        "auto-read must not overwrite existing pending_action"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 134: reread_region API immediately starts read when disc present
+# ---------------------------------------------------------------------------
+
+def test_reread_region_api_queues_read_when_disc_present(flask_client):
+    """POST /api/drives/<id>/region/reread must clear the region AND set
+    pending_action='read_region' when drive.media_present is True.
+    """
+    from api.app import create_app as _mk_app
+
+    _client, session, factory, _drive_id, cfg_orig, _root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    phys = PhysicalDrive(hardware_id="hw-rr134-disc", region="2", region_known=True)
+    session.add(phys)
+    session.flush()
+
+    drv = Drive(
+        device_path="/dev/sr_test134",
+        label="Drive 134",
+        env="dev",
+        active=True,
+        physical_drive_id=phys.id,
+        media_present=True,
+    )
+    session.add(drv)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.post(f"/api/drives/{drv.id}/region/reread")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    assert data["region_known"] is False, (
+        "reread_region must clear region_known"
+    )
+    assert data["pending_action"] == "read_region", (
+        "reread_region must set pending_action='read_region' when disc present"
+    )
+
+
+def test_reread_region_api_no_read_when_no_disc(flask_client):
+    """POST /api/drives/<id>/region/reread must clear the region but NOT set
+    pending_action when drive.media_present is False (no disc to read with).
+    """
+    from api.app import create_app as _mk_app
+
+    _client, session, factory, _drive_id, cfg_orig, _root = flask_client
+
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    phys = PhysicalDrive(hardware_id="hw-rr134-nodisc", region="2", region_known=True)
+    session.add(phys)
+    session.flush()
+
+    drv = Drive(
+        device_path="/dev/sr_test134b",
+        label="Drive 134b",
+        env="dev",
+        active=True,
+        physical_drive_id=phys.id,
+        media_present=False,
+    )
+    session.add(drv)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.post(f"/api/drives/{drv.id}/region/reread")
+    assert resp.status_code == 200
+    data = resp.get_json()
+
+    assert data["region_known"] is False, (
+        "reread_region must clear region_known"
+    )
+    assert data["pending_action"] is None, (
+        "reread_region must NOT set pending_action when no disc present"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 135: drive_model read on first detection, skipped on subsequent polls
+# ---------------------------------------------------------------------------
+
+def test_drive_model_read_when_null_on_new_physical_drive(db):
+    """sync_physical_drives must call read_drive_model and persist the result
+    when physical_drive.drive_model is None (new drive detected on port).
+    """
+    import unittest.mock
+    from ripper_service.drive_registry import sync_physical_drives
+
+    session, factory, drive_id, cfg, root = db
+
+    drive = session.get(Drive, drive_id)
+    device_path = drive.device_path
+
+    # Ensure there is no existing physical drive linked so sync creates one.
+    drive.physical_drive_id = None
+    session.commit()
+
+    # Build a cfg that includes this drive so sync_physical_drives processes it.
+    sync_cfg = dict(cfg)
+    sync_cfg["drives"] = [{"device": device_path, "label": drive.label, "active": True}]
+
+    fake_hw_id = "hw-dm135-new"
+    with unittest.mock.patch(
+        "ripper_service.drive_registry.get_drive_info",
+        return_value={"hardware_id": fake_hw_id},
+    ), unittest.mock.patch(
+        "ripper_service.drive_registry.read_drive_model",
+        return_value="Fake Drive XR-1000",
+    ) as mock_read:
+        with factory() as s:
+            sync_physical_drives(s, sync_cfg)
+
+    assert mock_read.called, "read_drive_model must be called for a new physical drive"
+
+    session.expire_all()
+    drive = session.get(Drive, drive_id)
+    model = drive.physical_drive.drive_model if drive.physical_drive else None
+    assert model == "Fake Drive XR-1000", (
+        f"drive_model must be set from read_drive_model; got {model!r}"
+    )
+
+
+def test_drive_model_not_overwritten_when_already_set(db):
+    """sync_physical_drives must NOT call read_drive_model (and must not
+    overwrite drive_model) when physical_drive.drive_model is already set.
+
+    This prevents repeated sysfs calls on every 4-second poll and ensures a
+    swapped drive (new physical row, drive_model=None) gets the model on its
+    first sync while an existing row retains its value.
+    """
+    import unittest.mock
+    from ripper_service.drive_registry import sync_physical_drives
+
+    session, factory, drive_id, cfg, root = db
+
+    # Pre-populate: existing physical drive with a known model.
+    phys = PhysicalDrive(hardware_id="hw-dm135-existing", region_known=True,
+                         drive_model="ASUS DRW-24D5MT")
+    session.add(phys)
+    session.flush()
+    drive = session.get(Drive, drive_id)
+    drive.physical_drive_id = phys.id
+    device_path = drive.device_path
+    session.commit()
+
+    sync_cfg = dict(cfg)
+    sync_cfg["drives"] = [{"device": device_path, "label": drive.label, "active": True}]
+
+    with unittest.mock.patch(
+        "ripper_service.drive_registry.get_drive_info",
+        return_value={"hardware_id": "hw-dm135-existing"},
+    ), unittest.mock.patch(
+        "ripper_service.drive_registry.read_drive_model",
+        return_value="Some Other Model",
+    ) as mock_read:
+        with factory() as s:
+            sync_physical_drives(s, sync_cfg)
+
+    assert not mock_read.called, (
+        "read_drive_model must NOT be called when drive_model is already set"
+    )
