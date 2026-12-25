@@ -95,13 +95,14 @@ export const api = {
     const qs = new URLSearchParams(params).toString();
     return request(`/log/${qs ? `?${qs}` : ""}`);
   },
-  getDvdCatalogue: ({ ripStatus, idStatus, mmStatus, search, quality, sort } = {}) => {
+  getDvdCatalogue: ({ ripStatus, idStatus, mmStatus, search, quality, mtStatus, sort } = {}) => {
     const p = new URLSearchParams();
     if (ripStatus) p.set("rip_status", ripStatus);
     if (idStatus) p.set("id_status", idStatus);
     if (mmStatus) p.set("mm_status", mmStatus);
     if (search) p.set("search", search);
     if (quality) p.set("quality", quality);
+    if (mtStatus) p.set("mt_status", mtStatus);
     if (sort) p.set("sort", sort);
     const qs = p.toString();
     return request(`/catalog/dvd-catalogue${qs ? `?${qs}` : ""}`);

@@ -790,6 +790,38 @@ def test_dvd_catalogue_rescue_column_failed_disc(ui_page):
     )
 
 
+def test_dvd_catalogue_mt_intact_filter(ui_page):
+    """'Main title intact' filter shows DirtyIntact (dirty mt=0) and must
+    not show DirtyAffected (dirty mt>0) or RescueFailed (no rip quality)."""
+    _goto(ui_page, "/dvd-catalogue")
+    ui_page.locator("button.catalogue-filter-btn:has-text('Main title intact')").click()
+    ui_page.wait_for_timeout(500)
+    rows = ui_page.locator(".catalogue-row")
+    texts = [rows.nth(i).inner_text() for i in range(rows.count())]
+    assert any("DirtyIntact" in t for t in texts), \
+        "Main title intact filter must include DirtyIntact (dirty with mt=0)"
+    assert not any("DirtyAffected" in t for t in texts), \
+        "Main title intact filter must exclude DirtyAffected (dirty with mt>0)"
+    assert not any("RescueFailed" in t for t in texts), \
+        "Main title intact filter must exclude failed discs with no quality"
+
+
+def test_dvd_catalogue_mt_damaged_filter(ui_page):
+    """'Main title damaged' filter shows DirtyAffected (dirty mt>0) and must
+    not show DirtyIntact (dirty mt=0) or CleanDdrescue (clean)."""
+    _goto(ui_page, "/dvd-catalogue")
+    ui_page.locator("button.catalogue-filter-btn:has-text('Main title damaged')").click()
+    ui_page.wait_for_timeout(500)
+    rows = ui_page.locator(".catalogue-row")
+    texts = [rows.nth(i).inner_text() for i in range(rows.count())]
+    assert any("DirtyAffected" in t for t in texts), \
+        "Main title damaged filter must include DirtyAffected (dirty with mt>0)"
+    assert not any("DirtyIntact" in t for t in texts), \
+        "Main title damaged filter must exclude DirtyIntact (dirty with mt=0)"
+    assert not any("CleanDdrescue" in t for t in texts), \
+        "Main title damaged filter must exclude clean discs"
+
+
 # ---------------------------------------------------------------------------
 # CD Catalogue
 # ---------------------------------------------------------------------------

@@ -7642,3 +7642,144 @@ def test_dvd_catalogue_rescue_summary_cleared(flask_client):
     assert row["disc_rescue_run_summary"] is None, (
         "cleared ddrescue run must not appear in rescue summary"
     )
+
+
+# Scenario 139: dvd-catalogue mt_status filter
+#   139a. mt_status=intact  → includes clean (any method), dirty-mt=0, rescued-mt=0
+#   139b. mt_status=intact  → excludes dirty-mt>0, dirty-mt=None, failed, unripped
+#   139c. mt_status=damaged → includes dirty-mt>0, rescued-mt>0
+#   139d. mt_status=damaged → excludes clean, dirty-mt=0, dirty-mt=None, failed
+
+def _make_disc_mt(session, quality, mt_bytes, status=DiscStatus.ripped,
+                  method="dvdbackup", fingerprint_suffix=""):
+    """Helper: make a disc whose main_title_unreadable_bytes comes via installed_rip_job_id."""
+    disc = Disc(
+        type=DiscType.dvd, status=status,
+        rip_method=method, rip_quality=quality,
+        volume_label=f"MT139{fingerprint_suffix}",
+        temp_name=f"MT139{fingerprint_suffix}",
+        name_confirmed=True,
+    )
+    session.add(disc)
+    session.flush()
+    if quality in ("clean", "dirty") and status == DiscStatus.ripped:
+        rj = RipJob(
+            disc_id=disc.id, drive_id=None,
+            status=JobStatus.done,
+            created_at=naive_utcnow(),
+            outcome=quality,
+            unreadable_bytes=mt_bytes if mt_bytes else None,
+            main_title_unreadable_bytes=mt_bytes,
+        )
+        session.add(rj)
+        session.flush()
+        disc.installed_rip_job_id = rj.id
+        session.flush()
+    return disc
+
+
+def test_dvd_catalogue_mt_intact_includes(flask_client):
+    """mt_status=intact must include: clean (any method), dirty with mt=0, rescued with mt=0."""
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    d_clean    = _make_disc_mt(session, "clean",  None,        fingerprint_suffix="A")
+    d_dirty_0  = _make_disc_mt(session, "dirty",  0,           fingerprint_suffix="B")
+
+    resp = client.get("/api/catalog/dvd-catalogue?mt_status=intact")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    ids = {r["disc_id"] for r in rows if r.get("disc_id")}
+
+    assert d_clean.id in ids, "clean disc must appear under mt_status=intact"
+    assert d_dirty_0.id in ids, "dirty disc with main_title=0 must appear under mt_status=intact"
+
+
+def test_dvd_catalogue_mt_intact_excludes(flask_client):
+    """mt_status=intact must exclude: dirty mt>0, dirty mt=None, failed discs."""
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    d_dirty_pos  = _make_disc_mt(session, "dirty", 140_929_024, fingerprint_suffix="C")
+    d_dirty_none = Disc(
+        type=DiscType.dvd, status=DiscStatus.ripped,
+        rip_method="dvdbackup", rip_quality="dirty",
+        volume_label="MT139DNone", temp_name="MT139DNone", name_confirmed=True,
+    )
+    session.add(d_dirty_none)
+    d_failed = Disc(
+        type=DiscType.dvd, status=DiscStatus.error,
+        rip_method=None, rip_quality=None,
+        volume_label="MT139Fail", temp_name="MT139Fail", name_confirmed=False,
+    )
+    session.add(d_failed)
+    session.flush()
+
+    resp = client.get("/api/catalog/dvd-catalogue?mt_status=intact")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    ids = {r["disc_id"] for r in rows if r.get("disc_id")}
+
+    assert d_dirty_pos.id not in ids, "dirty disc with main_title>0 must not appear under intact"
+    assert d_dirty_none.id not in ids, "dirty disc with unknown main_title must not appear under intact"
+    assert d_failed.id not in ids, "failed disc must not appear under intact"
+
+
+def test_dvd_catalogue_mt_damaged_includes(flask_client):
+    """mt_status=damaged must include: dirty mt>0, rescued mt>0."""
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    d_dirty_pos = _make_disc_mt(session, "dirty", 140_929_024, fingerprint_suffix="E")
+
+    resp = client.get("/api/catalog/dvd-catalogue?mt_status=damaged")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    ids = {r["disc_id"] for r in rows if r.get("disc_id")}
+
+    assert d_dirty_pos.id in ids, "dirty disc with main_title>0 must appear under mt_status=damaged"
+
+
+def test_dvd_catalogue_mt_damaged_excludes(flask_client):
+    """mt_status=damaged must exclude: clean, dirty mt=0, dirty mt=None, failed."""
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    d_clean     = _make_disc_mt(session, "clean", None,        fingerprint_suffix="F")
+    d_dirty_0   = _make_disc_mt(session, "dirty", 0,           fingerprint_suffix="G")
+    d_dirty_none = Disc(
+        type=DiscType.dvd, status=DiscStatus.ripped,
+        rip_method="dvdbackup", rip_quality="dirty",
+        volume_label="MT139HNone", temp_name="MT139HNone", name_confirmed=True,
+    )
+    session.add(d_dirty_none)
+    d_failed = Disc(
+        type=DiscType.dvd, status=DiscStatus.error,
+        rip_method=None, rip_quality=None,
+        volume_label="MT139IFail", temp_name="MT139IFail", name_confirmed=False,
+    )
+    session.add(d_failed)
+    session.flush()
+
+    resp = client.get("/api/catalog/dvd-catalogue?mt_status=damaged")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    ids = {r["disc_id"] for r in rows if r.get("disc_id")}
+
+    assert d_clean.id not in ids,      "clean disc must not appear under damaged"
+    assert d_dirty_0.id not in ids,    "dirty disc with main_title=0 must not appear under damaged"
+    assert d_dirty_none.id not in ids, "dirty disc with unknown main_title must not appear under damaged"
+    assert d_failed.id not in ids,     "failed disc must not appear under damaged"
+
+
+def test_dvd_catalogue_mt_intact_no_unripped_rows(flask_client):
+    """mt_status=intact must not include unripped-placeholder rows (catalog entries
+    with no disc — they have no installed rip quality)."""
+    from common.models import Catalog
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    cat = Catalog(title="MT139Unripped", mymovies_id=99139, year=2000)
+    session.add(cat)
+    session.flush()
+
+    resp = client.get("/api/catalog/dvd-catalogue?mt_status=intact")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    unripped = [r for r in rows if r.get("row_type") == "unripped"]
+    assert len(unripped) == 0, "mt_status filter must exclude unripped-placeholder rows"

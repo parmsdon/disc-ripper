@@ -219,6 +219,8 @@ def dvd_catalogue():
         elif _legacy == "unidentified":
             id_status = "unidentified"
 
+    mt_status  = request.args.get("mt_status",  "").strip() or None     # "intact" | "damaged"
+
     sort_by = request.args.get("sort", "collection")
     rows = []
     dup_roles = load_dup_roles(session)
@@ -450,7 +452,8 @@ def dvd_catalogue():
         rip_status in (None, "unripped") and
         id_status in (None, "unidentified") and
         mm_status in (None, "matched") and
-        rip_status != "protected"
+        rip_status != "protected" and
+        mt_status is None
     )
     if include_unripped:
         has_disc = select(Disc.id).where(Disc.catalog_id == Catalog.id).exists()
@@ -496,6 +499,25 @@ def dvd_catalogue():
                 "catalog_duplicate_role": None, "catalog_link_suffix": None,
                 **_disc_fields(disc),
             })
+
+    if mt_status == "intact":
+        def _intact(r):
+            q = r.get("disc_rip_quality")
+            if q == "clean":
+                return True
+            if q in ("dirty", "rescued"):
+                mt = r.get("disc_main_title_unreadable_bytes")
+                return mt is not None and mt == 0
+            return False
+        rows = [r for r in rows if _intact(r)]
+    elif mt_status == "damaged":
+        def _damaged(r):
+            q = r.get("disc_rip_quality")
+            if q in ("dirty", "rescued"):
+                mt = r.get("disc_main_title_unreadable_bytes")
+                return mt is not None and mt > 0
+            return False
+        rows = [r for r in rows if _damaged(r)]
 
     if sort_by == "collection":
         rows.sort(key=lambda r: (

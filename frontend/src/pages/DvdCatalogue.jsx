@@ -173,22 +173,23 @@ export default function DvdCatalogue() {
   const [group1, setGroup1] = useState(null);    // null | "ripped" | "unripped" | "matched" | "unmatched"
   const [idStatus, setIdStatus] = useState(null); // null | "identified" | "unidentified"
   const [quality, setQuality] = useState(null);   // null | "clean" | "dirty" | "failed" | "legacy"
+  const [mtStatus, setMtStatus] = useState(null); // null | "intact" | "damaged"
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("collection");
 
-  const fetchRows = useCallback((g1, is, q, s, so) => {
+  const fetchRows = useCallback((g1, is, q, mt, s, so) => {
     const rp = ["ripped", "unripped"].includes(g1) ? g1 : null;
     const mp = ["matched", "unmatched"].includes(g1) ? g1 : null;
-    api.getDvdCatalogue({ ripStatus: rp, idStatus: is, mmStatus: mp, quality: q, search: s, sort: so })
+    api.getDvdCatalogue({ ripStatus: rp, idStatus: is, mmStatus: mp, quality: q, mtStatus: mt, search: s, sort: so })
       .then((data) => { setRows(data); setLoadError(null); })
       .catch((e) => setLoadError(e.message))
       .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
-    const handle = setTimeout(() => fetchRows(group1, idStatus, quality, search, sort), SEARCH_DEBOUNCE_MS);
+    const handle = setTimeout(() => fetchRows(group1, idStatus, quality, mtStatus, search, sort), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(handle);
-  }, [group1, idStatus, quality, search, sort, fetchRows]);
+  }, [group1, idStatus, quality, mtStatus, search, sort, fetchRows]);
 
   const refreshSyncStatus = useCallback(() => {
     api.getSyncStatus().then(setSyncStatus).catch(() => {});
@@ -201,11 +202,11 @@ export default function DvdCatalogue() {
     pollRef.current = setInterval(() => {
       api.getSyncStatus().then((data) => {
         setSyncStatus(data);
-        if (!data.running) fetchRows(group1, idStatus, quality, search, sort);
+        if (!data.running) fetchRows(group1, idStatus, quality, mtStatus, search, sort);
       }).catch(() => {});
     }, POLL_INTERVAL_MS);
     return () => clearInterval(pollRef.current);
-  }, [syncStatus?.running, fetchRows, group1, idStatus, quality, search]);
+  }, [syncStatus?.running, fetchRows, group1, idStatus, quality, mtStatus, search]);
 
   const [deleteDiscId, setDeleteDiscId] = useState(null);
   const [clearRescueDiscId, setClearRescueDiscId] = useState(null);
@@ -243,10 +244,10 @@ export default function DvdCatalogue() {
   useEffect(() => {
     if (clearingDiscIds.size === 0) return;
     const id = setInterval(() => {
-      fetchRows(group1, idStatus, quality, search, sort);
+      fetchRows(group1, idStatus, quality, mtStatus, search, sort);
     }, 2000);
     return () => clearInterval(id);
-  }, [clearingDiscIds.size, fetchRows, group1, idStatus, quality, search, sort]);
+  }, [clearingDiscIds.size, fetchRows, group1, idStatus, quality, mtStatus, search, sort]);
 
   // When rows refresh, remove discs whose rescue_files row is now gone.
   useEffect(() => {
@@ -349,6 +350,17 @@ export default function DvdCatalogue() {
                   key={key ?? "all"}
                   className={`catalogue-filter-btn${quality === key ? " active" : ""}${key === "rescued" ? " rescued" : ""}`}
                   onClick={() => { setQuality(key); setLoading(true); }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="catalogue-filters">
+              {[[null, "All"], ["intact", "Main title intact"], ["damaged", "Main title damaged"]].map(([key, label]) => (
+                <button
+                  key={key ?? "all"}
+                  className={`catalogue-filter-btn${mtStatus === key ? " active" : ""}`}
+                  onClick={() => { setMtStatus(key); setLoading(true); }}
                 >
                   {label}
                 </button>
@@ -510,7 +522,7 @@ export default function DvdCatalogue() {
           onClose={() => setDeleteDiscId(null)}
           onDeleted={() => {
             setDeleteDiscId(null);
-            fetchRows(group1, idStatus, quality, search, sort);
+            fetchRows(group1, idStatus, quality, mtStatus, search, sort);
           }}
         />
       )}
