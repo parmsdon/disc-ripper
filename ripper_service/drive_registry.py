@@ -20,7 +20,8 @@ def sync_physical_drives(session, cfg: dict) -> dict:
     For each active configured drive: look up or create its Drive row
     (by device_path + env, mirroring scripts/seed.py), look up or create
     the matching PhysicalDrive row (by hardware_id) and refresh
-    last_seen_at, and link Drive.physical_drive_id if not already set.
+    last_seen_at, and always keep Drive.physical_drive_id pointing at the
+    row for the CURRENT hardware (re-links on swap).
 
     Returns {device_path: {"drive_id", "physical_drive_id", "region",
     "region_known"}} for every active drive in config.
@@ -68,7 +69,13 @@ def sync_physical_drives(session, cfg: dict) -> dict:
         if physical_drive.drive_model is None:
             physical_drive.drive_model = read_drive_model(device_path)
 
-        if drive.physical_drive_id is None:
+        # Always keep Drive.physical_drive linked to the row for the current
+        # hardware. Using "only set when None" leaves a stale link after a
+        # drive swap: _handle_read_region writes region_known=True to the old
+        # row while the main loop reads it from the new row (always False),
+        # causing an infinite auto-read loop.
+        linked = drive.physical_drive  # None or currently-linked PhysicalDrive
+        if linked is None or linked.hardware_id != hardware_id:
             drive.physical_drive = physical_drive
 
         session.flush()

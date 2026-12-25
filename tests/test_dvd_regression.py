@@ -7248,16 +7248,14 @@ def test_drive_model_not_overwritten_when_already_set(db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 136: _handle_read_region does NOT eject on success; DOES eject on fail
+# Scenario 136: _handle_read_region ejects on both success and failure
 # ---------------------------------------------------------------------------
 
-def test_handle_read_region_no_eject_on_success(db):
-    """_handle_read_region must NOT eject the disc when the region read succeeds.
+def test_handle_read_region_ejects_on_success(db):
+    """_handle_read_region must eject the disc even when the region read succeeds.
 
-    After a successful read the disc stays in the drive so the main loop's
-    reconciliation path can detect it as a fresh insert on the next poll and
-    queue ripping automatically, without requiring the user to eject and
-    re-insert.
+    The user re-inserts the disc to rip it. This avoids relying on the
+    reconciliation path and keeps the state machine simple.
     """
     import unittest.mock
     from ripper_service.pending_actions import _handle_read_region
@@ -7276,15 +7274,15 @@ def test_handle_read_region_no_eject_on_success(db):
         return_value={"regions": "2", "raw_output": "RPC Phase II, region 2"},
     ), unittest.mock.patch(
         "ripper_service.pending_actions.eject_drive",
+        return_value=True,
     ) as mock_eject:
         drive_obj = session.get(Drive, drive_id)
         _handle_read_region(drive_obj, drive_obj.label or drive_obj.device_path)
-        # Check in-session ORM state (function modifies in memory, caller commits).
         phys_obj = drive_obj.physical_drive
 
-    assert not mock_eject.called, (
-        "eject_drive must NOT be called after a successful region read; "
-        "the disc should stay in for reconciliation-based rip detection"
+    assert mock_eject.called, (
+        "eject_drive must be called after a successful region read; "
+        "the user re-inserts the disc to rip it"
     )
     assert phys_obj.region_known is True, "region_known must be set to True on success"
     assert phys_obj.region == "2", "region must be stored from read result"
@@ -7326,3 +7324,129 @@ def test_handle_read_region_ejects_on_failure(db):
         "the auto-read loop from retrying every poll"
     )
     assert phys_obj.region_known is False, "region_known must remain False on failure"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 137: sync_physical_drives re-links Drive on hardware swap; no loop
+# ---------------------------------------------------------------------------
+
+def test_sync_physical_drives_relinks_on_swap(db):
+    """sync_physical_drives must update Drive.physical_drive when the hardware
+    changes (drive swap), not only when physical_drive_id is None.
+
+    Root-cause of the prod auto-read loop: Drive kept pointing at the old
+    PhysicalDrive row. _handle_read_region wrote region_known=True to the old
+    row; the main loop read it from the new row (always False) → infinite loop.
+    """
+    import unittest.mock
+    from ripper_service.drive_registry import sync_physical_drives
+
+    session, factory, drive_id, cfg, root = db
+    drive = session.get(Drive, drive_id)
+    device_path = drive.device_path
+
+    old_phys = PhysicalDrive(hardware_id="hw-137-old", region_known=True, region="1")
+    session.add(old_phys)
+    session.flush()
+    drive.physical_drive_id = old_phys.id
+    session.commit()
+
+    sync_cfg = dict(cfg)
+    sync_cfg["drives"] = [{"device": device_path, "label": drive.label, "active": True}]
+
+    new_hw_id = "hw-137-new"
+
+    with unittest.mock.patch(
+        "ripper_service.drive_registry.get_drive_info",
+        return_value={"hardware_id": new_hw_id},
+    ), unittest.mock.patch(
+        "ripper_service.drive_registry.read_drive_model",
+        return_value=None,
+    ):
+        with factory() as s:
+            state = sync_physical_drives(s, sync_cfg)
+
+    assert state[device_path]["region_known"] is False, (
+        "state must reflect the NEW hardware's region_known (False), "
+        "not the old hardware's (True)"
+    )
+
+    with factory() as s:
+        drive_obj = s.get(Drive, drive_id)
+        assert drive_obj.physical_drive is not None
+        assert drive_obj.physical_drive.hardware_id == new_hw_id, (
+            "Drive must be re-linked to the new hardware's PhysicalDrive row; "
+            "if still linked to the old row, _handle_read_region writes to the "
+            "wrong row and the main loop sees region_known=False forever"
+        )
+
+
+def test_region_auto_read_runs_once_not_every_poll(db):
+    """After a successful auto-region-read, the second poll must NOT re-trigger
+    the read.
+
+    Sequence: sync (new hw → region_known=False) → _handle_read_region writes
+    region_known=True to drive.physical_drive → second sync returns
+    region_known=True → no second pending_action="read_region" is set.
+
+    Previously this looped forever because sync_physical_drives always returned
+    region_known=False for the new hardware even after the read succeeded
+    (the write went to the old, still-linked PhysicalDrive row).
+    """
+    import unittest.mock
+    from ripper_service.drive_registry import sync_physical_drives
+    from ripper_service.pending_actions import _handle_read_region
+
+    session, factory, drive_id, cfg, root = db
+    drive = session.get(Drive, drive_id)
+    device_path = drive.device_path
+
+    sync_cfg = dict(cfg)
+    sync_cfg["drives"] = [{"device": device_path, "label": drive.label, "active": True}]
+
+    new_hw_id = "hw-137-tworoll"
+
+    # Poll 1: new hardware, region unknown.
+    with unittest.mock.patch(
+        "ripper_service.drive_registry.get_drive_info",
+        return_value={"hardware_id": new_hw_id},
+    ), unittest.mock.patch(
+        "ripper_service.drive_registry.read_drive_model",
+        return_value=None,
+    ):
+        with factory() as s:
+            state_1 = sync_physical_drives(s, sync_cfg)
+
+    assert state_1[device_path]["region_known"] is False
+
+    # Simulate _handle_read_region: write region_known=True to drive.physical_drive.
+    # With the fix, drive.physical_drive IS the new hardware's row.
+    with unittest.mock.patch(
+        "ripper_service.pending_actions.read_region",
+        return_value={"regions": "2", "raw_output": "ok"},
+    ), unittest.mock.patch(
+        "ripper_service.pending_actions.eject_drive",
+        return_value=True,
+    ):
+        with factory() as s:
+            drive_obj = s.get(Drive, drive_id)
+            _handle_read_region(drive_obj, drive_obj.label or drive_obj.device_path)
+            s.commit()
+
+    # Poll 2: same hardware. Must now see region_known=True.
+    with unittest.mock.patch(
+        "ripper_service.drive_registry.get_drive_info",
+        return_value={"hardware_id": new_hw_id},
+    ), unittest.mock.patch(
+        "ripper_service.drive_registry.read_drive_model",
+        return_value=None,
+    ):
+        with factory() as s:
+            state_2 = sync_physical_drives(s, sync_cfg)
+
+    assert state_2[device_path]["region_known"] is True, (
+        "After a successful region read, the second poll must see "
+        "region_known=True so the auto-read is not re-triggered. "
+        "If this is False, Drive.physical_drive was still pointing at the "
+        "old hardware's row when the read ran."
+    )
