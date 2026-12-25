@@ -7573,6 +7573,43 @@ def test_dvd_catalogue_rescue_summary_running(flask_client):
     assert summary["unreadable_bytes"] is None
 
 
+def test_dvd_catalogue_rescue_summary_failed_disc(flask_client):
+    """Failed disc (status=error) with an uncleared ddrescue run returns
+    disc_rescue_run_summary with the rescue figures. Failed discs must NOT be
+    treated like unripped-placeholder rows (which have no disc and get None)."""
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    disc = Disc(
+        type=DiscType.dvd, status=DiscStatus.error,
+        rip_method=None, rip_quality=None,
+        volume_label="RESCUE138E", temp_name="Rescue138E",
+        name_confirmed=False,
+    )
+    session.add(disc)
+    session.flush()
+
+    rr = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        ddrescue_unreadable_bytes=215_154_688,
+        main_title_unreadable_bytes=215_154_688,
+        env="dev", created_at=naive_utcnow(),
+    )
+    session.add(rr)
+    session.flush()
+
+    resp = client.get("/api/catalog/dvd-catalogue")
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    row = next((r for r in rows if r.get("disc_id") == disc.id), None)
+    assert row is not None, "failed disc must appear in catalogue"
+    summary = row.get("disc_rescue_run_summary")
+    assert summary is not None, (
+        "failed disc with an uncleared rescue run must return disc_rescue_run_summary"
+    )
+    assert summary["is_running"] is False
+    assert summary["unreadable_bytes"] == 215_154_688
+
+
 def test_dvd_catalogue_rescue_summary_cleared(flask_client):
     """Disc whose only ddrescue run has cleared_at set returns disc_rescue_run_summary=None."""
     from datetime import datetime as _dt

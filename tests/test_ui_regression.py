@@ -756,7 +756,7 @@ def test_dvd_catalogue_rescue_column_running(ui_page):
 
 
 def test_dvd_catalogue_rescue_column_none(ui_page):
-    """Disc with no rescue file and rip_method != ddrescue shows '—' in Rescue column
+    """Disc with no rescue runs and rip_method != ddrescue shows '—' in Rescue column
     (Fixture DirtyIntact: dirty dvdbackup disc, no rescue runs)."""
     _goto(ui_page, "/dvd-catalogue")
     rows = ui_page.locator(".catalogue-row")
@@ -770,6 +770,24 @@ def test_dvd_catalogue_rescue_column_none(ui_page):
     rescue_cell_text = found_row.locator("td").nth(6).inner_text().strip()
     assert rescue_cell_text == "—", \
         f"DirtyIntact Rescue cell must be '—', got '{rescue_cell_text}'"
+
+
+def test_dvd_catalogue_rescue_column_failed_disc(ui_page):
+    """Failed disc (status=error) with an uncleared ddrescue run must show unread
+    bytes in the Rescue column, not '—'.
+    (Fixture RescueFailed: status=error, 205.2 MB unread, main title affected)."""
+    _goto(ui_page, "/dvd-catalogue")
+    rows = ui_page.locator(".catalogue-row")
+    found = False
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        if row.inner_text().find("RescueFailed") >= 0:
+            text = row.inner_text()
+            found = "unread" in text and "in main title" in text
+            break
+    assert found, (
+        "Failed disc with rescue run must show unread bytes in Rescue column, not '—'"
+    )
 
 
 # ---------------------------------------------------------------------------

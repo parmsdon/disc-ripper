@@ -125,19 +125,19 @@ function RowTypeBadge({ type, discStatus, discRipQuality, discImported }) {
 }
 
 function RescueCell({ row }) {
-  const { disc_rip_method: method, disc_rescue_file: rf, disc_rescue_run_summary: rrs } = row;
+  const { disc_rip_method: method, disc_rescue_run_summary: rrs } = row;
 
   if (method === "ddrescue") {
     return <span className="catalogue-dim">Installed</span>;
   }
 
-  if (!rf) {
+  if (!rrs) {
     return <span className="catalogue-dim">—</span>;
   }
 
-  const isRunning = rrs?.is_running;
-  const unreadable = rrs?.unreadable_bytes;
-  const mainTitleUnreadable = rrs?.main_title_unreadable_bytes;
+  const isRunning = rrs.is_running;
+  const unreadable = rrs.unreadable_bytes;
+  const mainTitleUnreadable = rrs.main_title_unreadable_bytes;
 
   if (unreadable == null) {
     return <span className="catalogue-dim">{isRunning ? "Running · " : ""}—</span>;

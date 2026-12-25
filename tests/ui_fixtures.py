@@ -457,8 +457,37 @@ def seed_ui_fixtures(engine) -> dict:
     s.flush()
     ids["rescue_files"].append(_rf_running.id)
 
-    # State 3: "Installed" → CleanDdrescue above (rip_method=ddrescue, no rescue_file)
-    # State 4: "—" → all other discs without a rescue_file and rip_method != ddrescue
+    # State 3: Failed disc with rescue run → shows figures (not "—")
+    _d_rescue_failed = _disc(None, DiscType.dvd, DiscStatus.error,
+                             rip_method=None, rip_quality=None,
+                             temp_name="RescueFailed", name_confirmed=False,
+                             volume_label="RESCUE_FAILED")
+    _rr_failed = RescueRun(
+        disc_id=_d_rescue_failed.id,
+        action="ddrescue",
+        status="done",
+        ddrescue_unreadable_bytes=215_154_688,
+        main_title_unreadable_bytes=215_154_688,
+        env="test",
+        created_at=_ago(hours=5),
+    )
+    s.add(_rr_failed)
+    s.flush()
+    ids["rescue_runs"].append(_rr_failed.id)
+    _rf_failed = RescueFile(
+        disc_id=_d_rescue_failed.id,
+        env="test",
+        folder=f"rescue-{_d_rescue_failed.id}-RESCUE_FAILED",
+        image_bytes=4_500_000_000,
+        total_bytes=4_500_000_000,
+        updated_at=_ago(hours=5),
+    )
+    s.add(_rf_failed)
+    s.flush()
+    ids["rescue_files"].append(_rf_failed.id)
+
+    # State 4: "Installed" → CleanDdrescue above (rip_method=ddrescue, no rescue_file)
+    # State 5: "—" → all other discs without rescue runs and rip_method != ddrescue
 
     # ------------------------------------------------------------------
     # CD discs (various identification states)
