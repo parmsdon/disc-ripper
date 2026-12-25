@@ -1772,3 +1772,75 @@ def test_audit_rescue_stale_clearing_state(ui_page, ui_server):
     assert clear_btn.count() == 0, (
         "Clear button must be replaced by 'clearing…' span once in-flight"
     )
+
+
+def test_audit_datastore_storage_bar(ui_page, ui_server):
+    """Audit tab must show a 'Datastore:' storage bar when datastore.storage
+    is present in the API response, using the same RescueStorageBar component
+    as the rescue row but with the 'Datastore:' label.
+    """
+    import json
+
+    mock_data = _mock_audit()
+    # 2 TB total, 1.5 TB free — 25% used (green)
+    mock_data["datastore"] = {
+        "storage": {
+            "total_bytes": 2_000_000_000_000,
+            "free_bytes": 1_500_000_000_000,
+        }
+    }
+
+    def _handle_audit(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_data),
+        )
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "Datastore:" in body_text, (
+        f"Audit tab must show 'Datastore:' label from datastore storage bar; "
+        f"body: {body_text[:800]!r}"
+    )
+    assert "1.5 TB" in body_text or "1500.0 GB" in body_text, (
+        f"Audit tab must show free bytes for datastore (1.5 TB); body: {body_text[:800]!r}"
+    )
+    assert "2.0 TB" in body_text or "2000.0 GB" in body_text, (
+        f"Audit tab must show total bytes for datastore (2.0 TB); body: {body_text[:800]!r}"
+    )
+    assert "25%" in body_text, (
+        f"Audit tab must show 25% used for datastore; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_datastore_storage_bar_absent_when_null(ui_page, ui_server):
+    """Audit tab must NOT show a 'Datastore:' bar when datastore.storage
+    has null bytes (e.g. NFS not mounted).
+    """
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["datastore"] = {
+        "storage": {"total_bytes": None, "free_bytes": None}
+    }
+
+    def _handle_audit(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(mock_data),
+        )
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "Datastore:" not in body_text, (
+        f"Audit tab must NOT show 'Datastore:' bar when storage bytes are null; "
+        f"body: {body_text[:800]!r}"
+    )

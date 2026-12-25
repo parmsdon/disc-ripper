@@ -229,7 +229,7 @@ export default function Audit() {
     });
   }
 
-  const { summary, dvd, cd, jobs, catalog: cat, import: imp, rescue } = data ?? {};
+  const { summary, dvd, cd, jobs, catalog: cat, import: imp, rescue, datastore } = data ?? {};
 
   function handleRescueOrphanConfirmed() {
     const rfId = confirmRescueOrphan;
@@ -701,6 +701,21 @@ export default function Audit() {
             </div>
           </div>
         )}
+        {datastore?.storage?.total_bytes != null && (
+          <div className="audit-check-card audit-check-card--group-start">
+            <div className="audit-check-row">
+              <div className="audit-check-group">Datastore</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <RescueStorageBar
+                  label="Datastore:"
+                  totalBytes={datastore.storage.total_bytes}
+                  freeBytes={datastore.storage.free_bytes}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
         <CheckRow groupLabel={rescue?.storage?.total_bytes != null ? "" : "Rescue"} name="Orphaned rescue folders"
           groupStart={rescue?.storage?.total_bytes == null} count={rescue?.orphaned_folders?.length}
           open={o("rescue-orphans")} onToggle={tog("rescue-orphans")}

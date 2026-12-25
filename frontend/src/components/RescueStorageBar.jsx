@@ -9,7 +9,7 @@ function _fmt(bytes, dp = 1) {
   return `${bytes} B`;
 }
 
-export default function RescueStorageBar({ totalBytes, freeBytes, filesTotalBytes, filesDiscCount }) {
+export default function RescueStorageBar({ label = "Rescue disk:", totalBytes, freeBytes, filesTotalBytes, filesDiscCount }) {
   if (totalBytes == null || freeBytes == null) return null;
 
   const usedBytes = totalBytes - freeBytes;
@@ -26,7 +26,7 @@ export default function RescueStorageBar({ totalBytes, freeBytes, filesTotalByte
   return (
     <div style={{ marginBottom: 10 }}>
       <div className="catalogue-dim" style={{ fontSize: 12, color: textColor }}>
-        Rescue disk: {_fmt(freeBytes)} free of {_fmt(totalBytes)} ({usedPct.toFixed(0)}% used){filesLine}
+        {label} {_fmt(freeBytes)} free of {_fmt(totalBytes)} ({usedPct.toFixed(0)}% used){filesLine}
       </div>
       <div style={{ height: 3, background: "var(--border)", borderRadius: 2, marginTop: 4 }}>
         <div style={{ width: `${Math.min(100, usedPct).toFixed(1)}%`, height: "100%", background: barColor, borderRadius: 2 }} />

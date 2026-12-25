@@ -7821,3 +7821,73 @@ def test_dvd_catalogue_mt_status_response_length_is_filtered(flask_client):
         "damaged disc must NOT appear in mt_status=intact response — "
         "post-filter must run before jsonify()"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 140: audit includes datastore.storage
+# ---------------------------------------------------------------------------
+
+def test_audit_datastore_storage_field(flask_client):
+    """/api/audit must include datastore.storage with total_bytes and free_bytes
+    obtained by statting the configured datastore_root filesystem.
+    """
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    ds = data.get("datastore", {}).get("storage")
+    assert ds is not None, "datastore.storage must be present in audit response"
+
+    total = ds.get("total_bytes")
+    free  = ds.get("free_bytes")
+    assert total is not None and total > 0, (
+        f"datastore.storage.total_bytes must be a positive integer from disk_usage; got {total!r}"
+    )
+    assert free is not None and 0 <= free <= total, (
+        f"datastore.storage.free_bytes must be in [0, total]; got free={free!r} total={total!r}"
+    )
+
+
+def test_audit_datastore_storage_missing_root(flask_client):
+    """/api/audit must return datastore.storage with None values when
+    the configured datastore_root does not exist (e.g. NFS not mounted).
+    """
+    import tempfile, os, shutil as _shutil
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+
+    # Point datastore_root at a path that does not exist.
+    missing = "/nonexistent_datastore_path_audit_test_140b"
+    dev_cfg = dict(cfg_orig)
+    dev_cfg = {**cfg_orig, "storage": {**cfg_orig["storage"], "datastore_root": missing}}
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200, f"Expected 200; got {resp.status_code}"
+    data = resp.get_json()
+
+    ds = data.get("datastore", {}).get("storage")
+    assert ds is not None, "datastore.storage must be present even when root is missing"
+    assert ds.get("total_bytes") is None, (
+        f"datastore.storage.total_bytes must be None for missing root; got {ds.get('total_bytes')!r}"
+    )
+    assert ds.get("free_bytes") is None, (
+        f"datastore.storage.free_bytes must be None for missing root; got {ds.get('free_bytes')!r}"
+    )

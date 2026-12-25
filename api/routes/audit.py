@@ -731,6 +731,14 @@ def run_audit():
         })
     catalog_dup_needs_review.sort(key=lambda g: g["group_key"])
 
+    # ── Datastore: stat the datastore filesystem directly ────────────────────
+    datastore_storage: dict = {"total_bytes": None, "free_bytes": None}
+    try:
+        du = shutil.disk_usage(store_root)
+        datastore_storage = {"total_bytes": du.total, "free_bytes": du.free}
+    except OSError:
+        pass
+
     # ── Rescue: storage stats from ripper-written Settings ───────────────────
     def _setting(key):
         s = session.get(Setting, key)
@@ -873,6 +881,9 @@ def run_audit():
             "stale_files": rescue_stale_files,
             "storage": rescue_storage,
             "files_with_discs": rescue_files_with_discs,
+        },
+        "datastore": {
+            "storage": datastore_storage,
         },
         "summary": {
             "total_issues": dvd_issues + cd_issues + job_issues + catalog_issues + rescue_issues,
