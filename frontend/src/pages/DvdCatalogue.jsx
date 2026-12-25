@@ -6,6 +6,13 @@ import DiscDeleteDialog from "../components/DiscDeleteDialog";
 const SEARCH_DEBOUNCE_MS = 300;
 const POLL_INTERVAL_MS = 3000;
 
+function fmtBytesShort(b) {
+  if (b >= 1e9) return `${(b / 1e9).toFixed(1)} GB`;
+  if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
+  if (b >= 1e3) return `${(b / 1e3).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
 function formatDate(isoStr) {
   if (!isoStr) return null;
   const d = new Date(isoStr);
@@ -21,13 +28,6 @@ function QualityBadge({ row }) {
           disc_main_title_unreadable_bytes: mainTitleUnreadableRaw } = row;
 
   const unreadableBytes = unreadableBytesRaw != null && unreadableBytesRaw > 0 ? unreadableBytesRaw : null;
-  function fmtBytesShort(b) {
-    if (b == null) return "0 B";
-    if (b >= 1e9) return `${(b / 1e9).toFixed(1)} GB`;
-    if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
-    if (b >= 1e3) return `${(b / 1e3).toFixed(1)} KB`;
-    return `${b} B`;
-  }
   const lostSuffix = unreadableBytes ? ` · ${fmtBytesShort(unreadableBytes)} lost` : "";
   // Main-title annotation suffix: only shown when there are lost bytes and analysis ran
   const mainTitleSuffix = unreadableBytes && mainTitleUnreadableRaw != null
@@ -122,6 +122,44 @@ function RowTypeBadge({ type, discStatus, discRipQuality, discImported }) {
     return <span className="status-pill imperfect">Unmatched Rip</span>;
   }
   return null;
+}
+
+function RescueCell({ row }) {
+  const { disc_rip_method: method, disc_rescue_file: rf, disc_rescue_run_summary: rrs } = row;
+
+  if (method === "ddrescue") {
+    return <span className="catalogue-dim">Installed</span>;
+  }
+
+  if (!rf) {
+    return <span className="catalogue-dim">—</span>;
+  }
+
+  const isRunning = rrs?.is_running;
+  const unreadable = rrs?.unreadable_bytes;
+  const mainTitleUnreadable = rrs?.main_title_unreadable_bytes;
+
+  if (unreadable == null) {
+    return <span className="catalogue-dim">{isRunning ? "Running · " : ""}—</span>;
+  }
+
+  if (unreadable === 0) {
+    return <span>{isRunning ? "Running · " : ""}Fully recovered</span>;
+  }
+
+  return (
+    <span>
+      {isRunning ? "Running · " : ""}
+      {fmtBytesShort(unreadable)} unread
+      {mainTitleUnreadable != null ? (
+        mainTitleUnreadable > 0
+          ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(mainTitleUnreadable)} in main title</span>
+          : <span style={{ color: "var(--good)" }}> · main title intact</span>
+      ) : isRunning ? (
+        <span> · main title: pending</span>
+      ) : null}
+    </span>
+  );
 }
 
 export default function DvdCatalogue() {
@@ -371,6 +409,7 @@ export default function DvdCatalogue() {
                 <th>DVD</th>
                 <th>Ripped</th>
                 <th>Quality</th>
+                <th>Rescue</th>
                 <th></th>
               </tr>
             </thead>
@@ -427,6 +466,7 @@ export default function DvdCatalogue() {
                       : <span className="catalogue-dim">—</span>}
                   </td>
                   <td><QualityBadge row={row} /></td>
+                  <td style={{ whiteSpace: "nowrap", fontSize: 12 }}><RescueCell row={row} /></td>
                   <td style={{ whiteSpace: "nowrap" }}>
                     {row.disc_id && row.disc_rescue_file && (
                       clearingDiscIds.has(row.disc_id) ? (

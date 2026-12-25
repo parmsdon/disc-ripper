@@ -705,6 +705,73 @@ def test_dvd_catalogue_imported_disc_shows_unmatched_rip(ui_page):
     )
 
 
+def test_dvd_catalogue_rescue_column_header(ui_page):
+    """DVD catalogue table must have a 'Rescue' column header."""
+    _goto(ui_page, "/dvd-catalogue")
+    rescue_th = ui_page.locator("table.catalogue-table th").filter(has_text="Rescue")
+    assert rescue_th.count() >= 1, "DVD catalogue must have a 'Rescue' column header"
+
+
+def test_dvd_catalogue_rescue_column_installed(ui_page):
+    """Disc with rip_method=ddrescue shows 'Installed' in Rescue column
+    (Fixture CleanDdrescue: rip_method=ddrescue, no rescue file)."""
+    _goto(ui_page, "/dvd-catalogue")
+    rows = ui_page.locator(".catalogue-row")
+    found = False
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        if row.inner_text().find("CleanDdrescue") >= 0:
+            found = row.inner_text().find("Installed") >= 0
+            break
+    assert found, "CleanDdrescue row must show 'Installed' in its Rescue column cell"
+
+
+def test_dvd_catalogue_rescue_column_unread_bytes(ui_page):
+    """Disc with uncleared done ddrescue run shows unread bytes in Rescue column
+    (Fixture RescueDirty: 147.8 MB unread, main title affected)."""
+    _goto(ui_page, "/dvd-catalogue")
+    rows = ui_page.locator(".catalogue-row")
+    found = False
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        if row.inner_text().find("RescueDirty") >= 0:
+            text = row.inner_text()
+            found = "unread" in text and "in main title" in text
+            break
+    assert found, "RescueDirty row must show unread bytes and main title info in Rescue column"
+
+
+def test_dvd_catalogue_rescue_column_running(ui_page):
+    """Disc with active ddrescue run shows 'Running' prefix in Rescue column
+    (Fixture RescueRunning: status=running, no unreadable_bytes yet)."""
+    _goto(ui_page, "/dvd-catalogue")
+    rows = ui_page.locator(".catalogue-row")
+    found = False
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        if row.inner_text().find("RescueRunning") >= 0:
+            found = row.inner_text().find("Running") >= 0
+            break
+    assert found, "RescueRunning row must show 'Running' prefix in its Rescue column cell"
+
+
+def test_dvd_catalogue_rescue_column_none(ui_page):
+    """Disc with no rescue file and rip_method != ddrescue shows '—' in Rescue column
+    (Fixture DirtyIntact: dirty dvdbackup disc, no rescue runs)."""
+    _goto(ui_page, "/dvd-catalogue")
+    rows = ui_page.locator(".catalogue-row")
+    found_row = None
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        if row.inner_text().find("DirtyIntact") >= 0:
+            found_row = row
+            break
+    assert found_row is not None, "DirtyIntact fixture must appear in catalogue"
+    rescue_cell_text = found_row.locator("td").nth(6).inner_text().strip()
+    assert rescue_cell_text == "—", \
+        f"DirtyIntact Rescue cell must be '—', got '{rescue_cell_text}'"
+
+
 # ---------------------------------------------------------------------------
 # CD Catalogue
 # ---------------------------------------------------------------------------

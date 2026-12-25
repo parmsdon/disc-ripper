@@ -288,6 +288,39 @@ def dvd_catalogue():
             _disc_unreadable[r.disc_id] = r.unreadable_bytes
             _disc_main_title_unreadable[r.disc_id] = r.main_title_unreadable_bytes
 
+    # Pre-fetch most-recent uncleared ddrescue RescueRun per disc (for the rescue column).
+    _rr_rn = func.row_number().over(
+        partition_by=RescueRun.disc_id,
+        order_by=RescueRun.created_at.desc(),
+    ).label("rn")
+    _rr_sub = select(
+        RescueRun.disc_id,
+        RescueRun.status,
+        RescueRun.ddrescue_unreadable_bytes,
+        RescueRun.main_title_unreadable_bytes,
+        _rr_rn,
+    ).where(
+        RescueRun.action == "ddrescue",
+        RescueRun.disc_id.isnot(None),
+        RescueRun.cleared_at.is_(None),
+    ).subquery()
+    _rescue_run_rows = session.execute(
+        select(
+            _rr_sub.c.disc_id,
+            _rr_sub.c.status,
+            _rr_sub.c.ddrescue_unreadable_bytes,
+            _rr_sub.c.main_title_unreadable_bytes,
+        ).where(_rr_sub.c.rn == 1)
+    ).all()
+    _disc_rescue_run: dict = {
+        r.disc_id: {
+            "is_running": r.status in ("pending", "running"),
+            "unreadable_bytes": r.ddrescue_unreadable_bytes,
+            "main_title_unreadable_bytes": r.main_title_unreadable_bytes,
+        }
+        for r in _rescue_run_rows
+    }
+
     # For rescued discs: find the ddrescue run that fed the installed ISO.
     # Same logic as _should_replace_rescued in job_starter.py:
     # most-recent done make_iso_and_replace run, then the most-recent ddrescue
@@ -363,6 +396,11 @@ def dvd_catalogue():
                 "image_bytes": rf.image_bytes,
                 "total_bytes": rf.total_bytes,
             } if rf else None,
+            "disc_rescue_run_summary": (
+                _disc_rescue_run.get(disc.id)
+                if disc.rip_method != "ddrescue"
+                else None
+            ),
         }
 
     def _catalog_fields(catalog):
@@ -428,7 +466,7 @@ def dvd_catalogue():
                 "disc_rip_quality": None, "disc_status": None,
                 "disc_rip_method": None, "disc_rip_reason": None, "disc_imported": False,
                 "disc_unreadable_bytes": None, "disc_main_title_unreadable_bytes": None,
-                "disc_rescue_file": None,
+                "disc_rescue_file": None, "disc_rescue_run_summary": None,
             })
 
     # ── unmatched_rip rows: DVD discs with no catalog entry ───────────────────

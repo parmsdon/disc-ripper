@@ -33,7 +33,7 @@ from sqlalchemy.orm import sessionmaker
 
 from common.models import (
     Catalog, CDTrack, Disc, DiscStatus, DiscType, Drive, EncodeJob,
-    EncodeProfile, JobStatus, LookupCandidate, PhysicalDrive, RipJob,
+    EncodeProfile, JobStatus, LookupCandidate, PhysicalDrive, RescueFile, RescueRun, RipJob,
 )
 
 # 2026-12-05T12:00:00 UTC  (matches browser-side FROZEN_TS_MS = 1796472000000)
@@ -57,6 +57,8 @@ def seed_ui_fixtures(engine) -> dict:
         "encode_jobs": [],
         "cd_tracks": [],
         "lookup_candidates": [],
+        "rescue_runs": [],
+        "rescue_files": [],
         "deactivated_drive_ids": [],   # restored in cleanup
     }
 
@@ -395,6 +397,70 @@ def seed_ui_fixtures(engine) -> dict:
           volume_label="CLEAN_DDRESCUE")
 
     # ------------------------------------------------------------------
+    # Rescue column fixtures
+    # ------------------------------------------------------------------
+    # State 1: uncleared rescue run, done, main title affected → "140.9 MB unread · X in main title"
+    _d_rescue_dirty = _disc(None, DiscType.dvd, DiscStatus.ripped,
+                            rip_method="dvdbackup", rip_quality="dirty",
+                            temp_name="RescueDirty", name_confirmed=True,
+                            volume_label="RESCUE_DIRTY")
+    _rr_done = RescueRun(
+        disc_id=_d_rescue_dirty.id,
+        action="ddrescue",
+        status="done",
+        ddrescue_unreadable_bytes=147_849_216,
+        main_title_unreadable_bytes=147_849_216,
+        env="test",
+        created_at=_ago(hours=3),
+    )
+    s.add(_rr_done)
+    s.flush()
+    ids["rescue_runs"].append(_rr_done.id)
+    _rf_dirty = RescueFile(
+        disc_id=_d_rescue_dirty.id,
+        env="test",
+        folder=f"rescue-{_d_rescue_dirty.id}-RESCUE_DIRTY",
+        image_bytes=4_700_000_000,
+        total_bytes=4_700_000_000,
+        updated_at=_ago(hours=3),
+    )
+    s.add(_rf_dirty)
+    s.flush()
+    ids["rescue_files"].append(_rf_dirty.id)
+
+    # State 2: ddrescue run currently running, no unreadable_bytes yet → "Running · …"
+    _d_rescue_running = _disc(None, DiscType.dvd, DiscStatus.ripped,
+                              rip_method="dvdbackup", rip_quality="dirty",
+                              temp_name="RescueRunning", name_confirmed=True,
+                              volume_label="RESCUE_RUNNING")
+    _rr_running = RescueRun(
+        disc_id=_d_rescue_running.id,
+        action="ddrescue",
+        status="running",
+        ddrescue_unreadable_bytes=None,
+        main_title_unreadable_bytes=None,
+        env="test",
+        created_at=_ago(minutes=10),
+    )
+    s.add(_rr_running)
+    s.flush()
+    ids["rescue_runs"].append(_rr_running.id)
+    _rf_running = RescueFile(
+        disc_id=_d_rescue_running.id,
+        env="test",
+        folder=f"rescue-{_d_rescue_running.id}-RESCUE_RUNNING",
+        image_bytes=2_000_000_000,
+        total_bytes=2_000_000_000,
+        updated_at=_ago(minutes=5),
+    )
+    s.add(_rf_running)
+    s.flush()
+    ids["rescue_files"].append(_rf_running.id)
+
+    # State 3: "Installed" → CleanDdrescue above (rip_method=ddrescue, no rescue_file)
+    # State 4: "—" → all other discs without a rescue_file and rip_method != ddrescue
+
+    # ------------------------------------------------------------------
     # CD discs (various identification states)
     # ------------------------------------------------------------------
     disc_cd_identified = _disc(None, DiscType.cd, DiscStatus.done,
@@ -622,6 +688,18 @@ def cleanup_ui_fixtures(engine, ids: dict) -> None:
     s = Sess()
 
     # Delete in reverse dependency order
+    for rid in ids.get("rescue_files", []):
+        obj = s.get(RescueFile, rid)
+        if obj:
+            s.delete(obj)
+    s.flush()
+
+    for rid in ids.get("rescue_runs", []):
+        obj = s.get(RescueRun, rid)
+        if obj:
+            s.delete(obj)
+    s.flush()
+
     for eid in ids.get("encode_jobs", []):
         obj = s.get(EncodeJob, eid)
         if obj:
