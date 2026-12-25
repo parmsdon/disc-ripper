@@ -6999,7 +6999,8 @@ def test_drive_model_none_when_no_physical_drive(flask_client):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 133: auto-read region sets pending_action on DVD insert
+# Scenario 133: auto-read region sets pending_action on DVD insert; disc
+#               stays in drive after successful read (no eject on success)
 # ---------------------------------------------------------------------------
 
 def test_region_auto_read_sets_pending_action(db):
@@ -7244,3 +7245,84 @@ def test_drive_model_not_overwritten_when_already_set(db):
     assert not mock_read.called, (
         "read_drive_model must NOT be called when drive_model is already set"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 136: _handle_read_region does NOT eject on success; DOES eject on fail
+# ---------------------------------------------------------------------------
+
+def test_handle_read_region_no_eject_on_success(db):
+    """_handle_read_region must NOT eject the disc when the region read succeeds.
+
+    After a successful read the disc stays in the drive so the main loop's
+    reconciliation path can detect it as a fresh insert on the next poll and
+    queue ripping automatically, without requiring the user to eject and
+    re-insert.
+    """
+    import unittest.mock
+    from ripper_service.pending_actions import _handle_read_region
+
+    session, factory, drive_id, cfg, root = db
+
+    phys = PhysicalDrive(hardware_id="hw-rr136-ok", region_known=False)
+    session.add(phys)
+    session.flush()
+    drive = session.get(Drive, drive_id)
+    drive.physical_drive_id = phys.id
+    session.commit()
+
+    with unittest.mock.patch(
+        "ripper_service.pending_actions.read_region",
+        return_value={"regions": "2", "raw_output": "RPC Phase II, region 2"},
+    ), unittest.mock.patch(
+        "ripper_service.pending_actions.eject_drive",
+    ) as mock_eject:
+        drive_obj = session.get(Drive, drive_id)
+        _handle_read_region(drive_obj, drive_obj.label or drive_obj.device_path)
+        # Check in-session ORM state (function modifies in memory, caller commits).
+        phys_obj = drive_obj.physical_drive
+
+    assert not mock_eject.called, (
+        "eject_drive must NOT be called after a successful region read; "
+        "the disc should stay in for reconciliation-based rip detection"
+    )
+    assert phys_obj.region_known is True, "region_known must be set to True on success"
+    assert phys_obj.region == "2", "region must be stored from read result"
+
+
+def test_handle_read_region_ejects_on_failure(db):
+    """_handle_read_region must eject the disc when the region read fails.
+
+    Without an eject on failure the main loop would re-trigger auto-read every
+    poll (region_known=False, media_present=True → fresh_insert via
+    reconciliation → pending_action='read_region' again), creating an
+    infinite retry loop.
+    """
+    import unittest.mock
+    from ripper_service.pending_actions import _handle_read_region
+
+    session, factory, drive_id, cfg, root = db
+
+    phys = PhysicalDrive(hardware_id="hw-rr136-fail", region_known=False)
+    session.add(phys)
+    session.flush()
+    drive = session.get(Drive, drive_id)
+    drive.physical_drive_id = phys.id
+    session.commit()
+
+    with unittest.mock.patch(
+        "ripper_service.pending_actions.read_region",
+        return_value={"regions": None, "raw_output": "regionset: error reading region"},
+    ), unittest.mock.patch(
+        "ripper_service.pending_actions.eject_drive",
+        return_value=True,
+    ) as mock_eject:
+        drive_obj = session.get(Drive, drive_id)
+        _handle_read_region(drive_obj, drive_obj.label or drive_obj.device_path)
+        phys_obj = drive_obj.physical_drive
+
+    assert mock_eject.called, (
+        "eject_drive must be called after a failed region read to prevent "
+        "the auto-read loop from retrying every poll"
+    )
+    assert phys_obj.region_known is False, "region_known must remain False on failure"

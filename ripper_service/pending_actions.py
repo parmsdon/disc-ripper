@@ -83,7 +83,15 @@ def _handle_read_region(drive: Drive, label: str) -> None:
         else:
             drive.physical_drive.region = regions
             drive.physical_drive.region_known = True
-            logger.info("Region read for %s: region(s) %s", label, regions)
+            logger.info(
+                "Region read for %s: region(s) %s — disc stays in drive; "
+                "reconciliation will queue it for ripping on the next poll",
+                label, regions,
+            )
+        # On success, leave the disc in the drive. The main loop's
+        # reconciliation path (disc present, no active Disc row) treats the
+        # next poll as a fresh insert, so ripping starts automatically without
+        # requiring the user to eject and re-insert.
     else:
         # Covers both hard failures (no disc, regionset missing, nonzero
         # exit) and successful-but-unparseable output - either way there's
@@ -92,11 +100,11 @@ def _handle_read_region(drive: Drive, label: str) -> None:
         logger.warning("Region read failed for drive %s: %s", label, raw_output)
         if drive.physical_drive is not None:
             drive.physical_drive.notes = raw_output
-
-    # Eject whatever was in the drive for the region read - it wasn't queued
-    # for ripping. Harmless no-op if there was no disc to begin with.
-    if not eject_drive(drive.device_path):
-        logger.warning("Failed to eject %s after region read", label)
+        # Eject on failure so the drive doesn't sit in an infinite auto-read
+        # retry loop (the main loop would re-trigger read_region every poll
+        # while media_present=True and region_known=False).
+        if not eject_drive(drive.device_path):
+            logger.warning("Failed to eject %s after failed region read", label)
 
 
 def _handle_eject(drive: Drive, label: str) -> None:
