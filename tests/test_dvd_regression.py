@@ -7783,3 +7783,41 @@ def test_dvd_catalogue_mt_intact_no_unripped_rows(flask_client):
     rows = resp.get_json()
     unripped = [r for r in rows if r.get("row_type") == "unripped"]
     assert len(unripped) == 0, "mt_status filter must exclude unripped-placeholder rows"
+
+
+def test_dvd_catalogue_mt_status_response_length_is_filtered(flask_client):
+    """The post-filter runs BEFORE jsonify() — the returned array is already filtered
+    so rows.length (used for 'Showing N entries' on the frontend) is correct.
+
+    Proof: create 2 intact + 1 damaged disc; unfiltered response must contain all 3;
+    mt_status=intact response must contain only the 2 intact discs.
+    """
+    client, session, factory, drive_id, cfg, root = flask_client
+
+    d_intact  = _make_disc_mt(session, "clean", None,        fingerprint_suffix="cnt_a")
+    d_intact2 = _make_disc_mt(session, "dirty", 0,           fingerprint_suffix="cnt_b")
+    d_damaged = _make_disc_mt(session, "dirty", 140_929_024, fingerprint_suffix="cnt_c")
+
+    resp_all    = client.get("/api/catalog/dvd-catalogue")
+    resp_intact = client.get("/api/catalog/dvd-catalogue?mt_status=intact")
+    assert resp_all.status_code == 200
+    assert resp_intact.status_code == 200
+
+    all_ids    = {r["disc_id"] for r in resp_all.get_json()    if r.get("disc_id")}
+    intact_ids = {r["disc_id"] for r in resp_intact.get_json() if r.get("disc_id")}
+
+    # All three discs are present in the unfiltered response
+    assert d_intact.id  in all_ids, "intact disc must appear in unfiltered response"
+    assert d_intact2.id in all_ids, "intact2 disc must appear in unfiltered response"
+    assert d_damaged.id in all_ids, "damaged disc must appear in unfiltered response"
+
+    # Filtered response includes both intact discs
+    assert d_intact.id  in intact_ids, "intact disc must appear in mt_status=intact response"
+    assert d_intact2.id in intact_ids, "intact2 disc must appear in mt_status=intact response"
+
+    # Damaged disc is excluded from the filtered response — proves post-filter ran
+    # before jsonify(), not after. If the filter ran after, all 3 would be in intact_ids.
+    assert d_damaged.id not in intact_ids, (
+        "damaged disc must NOT appear in mt_status=intact response — "
+        "post-filter must run before jsonify()"
+    )
