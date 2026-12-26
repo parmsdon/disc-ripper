@@ -210,6 +210,40 @@ def cleanup_empty_failed_raw_dirs():
     return jsonify({"deleted": deleted, "errors": errors})
 
 
+def _rescued_disc_is_stale(session, disc) -> bool:
+    """Return True if a rescued disc's files are no longer needed.
+
+    A rescued disc is stale when no ddrescue run has started since the
+    Make ISO & Replace that produced the installed rip.
+
+    If installed_rip_job_id is set, compare run timestamps against the job.
+    If not (old data before backfill), fall back to: stale when no uncleared
+    ddrescue run exists at all.
+    """
+    if disc.installed_rip_job_id is not None:
+        installed_job = session.get(RipJob, disc.installed_rip_job_id)
+        if installed_job is not None:
+            later_run = session.scalar(
+                select(RescueRun.id).where(
+                    RescueRun.disc_id == disc.id,
+                    RescueRun.action == "ddrescue",
+                    RescueRun.cleared_at.is_(None),
+                    RescueRun.created_at > installed_job.created_at,
+                ).limit(1)
+            )
+            return later_run is None
+
+    # Fallback for old discs without installed_rip_job_id.
+    uncleared = session.scalar(
+        select(RescueRun.id).where(
+            RescueRun.disc_id == disc.id,
+            RescueRun.action == "ddrescue",
+            RescueRun.cleared_at.is_(None),
+        ).limit(1)
+    )
+    return uncleared is None
+
+
 @audit_bp.route("/", methods=["GET"])
 def run_audit():
     Session = current_app.config["DB_SESSION"]
@@ -834,10 +868,17 @@ def run_audit():
             disc = session.get(Disc, rf.disc_id)
             if disc is None:
                 continue
-            # Stale when: (a) clean rip from any method, or (b) rescue image was
-            # successfully installed (rip_method==ddrescue).
-            # Failed discs (status==error) are NOT stale — rescue work is in progress.
-            if disc.rip_quality == "clean" or disc.rip_method == "ddrescue":
+            # Stale when:
+            #   (a) clean rip from any method — rescue no longer needed.
+            #   (b) rip_method==ddrescue AND no ddrescue run started after the
+            #       Make ISO & Replace (i.e. no new rescue work since installation).
+            # Failed discs (status==error) are NOT stale — rescue is in progress.
+            stale = False
+            if disc.rip_quality == "clean":
+                stale = True
+            elif disc.rip_method == "ddrescue":
+                stale = _rescued_disc_is_stale(session, disc)
+            if stale:
                 rescue_stale_files.append({
                     "rf_id": rf.id,
                     "disc_id": disc.id,

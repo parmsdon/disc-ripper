@@ -7961,8 +7961,8 @@ def test_audit_stale_files_excludes_error_disc(flask_client):
 
 
 def test_audit_stale_files_includes_ddrescue_disc(flask_client):
-    """Disc with rip_method=ddrescue (Make ISO & Replace succeeded) must appear
-    in rescue.stale_files because the rescue image is now the installed rip.
+    """Disc with rip_method=ddrescue and no runs at all must appear in stale_files
+    (fallback: no uncleared ddrescue runs → stale).
     """
     app, session = _audit_app(flask_client)
 
@@ -7971,13 +7971,108 @@ def test_audit_stale_files_includes_ddrescue_disc(flask_client):
         rip_method="ddrescue", rip_quality="dirty",
         vol_suffix="B",
     )
+    # No RescueRun created → fallback applies → stale.
 
     with app.test_client() as c:
         resp = c.get("/api/audit/")
     assert resp.status_code == 200
     stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
     assert disc.id in stale_ids, (
-        "Disc with rip_method=ddrescue must be in stale_files (rescue installed)"
+        "Disc with rip_method=ddrescue and no runs must be in stale_files"
+    )
+
+
+def test_audit_stale_files_ddrescue_run_after_make_iso_not_stale(flask_client):
+    """A rescued disc with an uncleared ddrescue run created AFTER its
+    installed rip job must NOT be in stale_files — new rescue work is in progress.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.ripped,
+        rip_method="ddrescue", rip_quality="dirty",
+        vol_suffix="F",
+    )
+
+    # Create the installed RipJob (Make ISO & Replace) at T1.
+    t1 = naive_utcnow()
+    rj = RipJob(
+        disc_id=disc.id, drive_id=None,
+        status=JobStatus.done,
+        created_at=t1,
+        completed_at=t1,
+    )
+    session.add(rj)
+    session.flush()
+    disc.installed_rip_job_id = rj.id
+    session.flush()
+
+    # Ddrescue run started AFTER T1 (new work since Make ISO).
+    from datetime import timedelta
+    t2 = t1 + timedelta(seconds=60)
+    rr = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        ddrescue_unreadable_bytes=100_000_000,
+        main_title_unreadable_bytes=100_000_000,
+        env="dev", created_at=t2,
+    )
+    session.add(rr)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
+    assert disc.id not in stale_ids, (
+        "Rescued disc with an uncleared ddrescue run AFTER its Make ISO must NOT "
+        "be in stale_files — the rescue folder is still being worked on"
+    )
+
+
+def test_audit_stale_files_ddrescue_run_before_make_iso_is_stale(flask_client):
+    """A rescued disc whose only ddrescue run is BEFORE the installed rip job
+    must appear in stale_files — no new rescue work since Make ISO.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.ripped,
+        rip_method="ddrescue", rip_quality="dirty",
+        vol_suffix="G",
+    )
+
+    from datetime import timedelta
+    t1 = naive_utcnow()
+    t0 = t1 - timedelta(seconds=60)   # run was BEFORE the Make ISO
+
+    # Ddrescue run at T0 (produced the rescue image that was installed).
+    rr = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        ddrescue_unreadable_bytes=50_000_000,
+        main_title_unreadable_bytes=50_000_000,
+        env="dev", created_at=t0,
+    )
+    session.add(rr)
+    session.flush()
+
+    # Installed RipJob at T1 (after the rescue run).
+    rj = RipJob(
+        disc_id=disc.id, drive_id=None,
+        status=JobStatus.done,
+        created_at=t1,
+        completed_at=t1,
+    )
+    session.add(rj)
+    session.flush()
+    disc.installed_rip_job_id = rj.id
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
+    assert disc.id in stale_ids, (
+        "Rescued disc with no ddrescue run AFTER its Make ISO must be in stale_files"
     )
 
 
