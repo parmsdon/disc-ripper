@@ -7983,9 +7983,11 @@ def test_audit_stale_files_includes_ddrescue_disc(flask_client):
 
 
 def test_audit_stale_files_ddrescue_run_after_make_iso_not_stale(flask_client):
-    """A rescued disc with an uncleared ddrescue run created AFTER its
-    installed rip job must NOT be in stale_files — new rescue work is in progress.
+    """A rescued disc (installed_rip_job_id NULL, real shape) with a ddrescue
+    run created AFTER its successful make_iso_and_replace run must NOT be in
+    stale_files — new rescue work started after the installation.
     """
+    from datetime import timedelta
     app, session = _audit_app(flask_client)
 
     disc, _rf = _make_rescue_disc(
@@ -7993,30 +7995,32 @@ def test_audit_stale_files_ddrescue_run_after_make_iso_not_stale(flask_client):
         rip_method="ddrescue", rip_quality="dirty",
         vol_suffix="F",
     )
+    # installed_rip_job_id is NULL — that is the real shape for rescued discs.
+    assert disc.installed_rip_job_id is None
 
-    # Create the installed RipJob (Make ISO & Replace) at T1.
-    t1 = naive_utcnow()
-    rj = RipJob(
-        disc_id=disc.id, drive_id=None,
-        status=JobStatus.done,
-        created_at=t1,
-        completed_at=t1,
-    )
-    session.add(rj)
-    session.flush()
-    disc.installed_rip_job_id = rj.id
-    session.flush()
+    t0 = naive_utcnow()
+    t1 = t0 + timedelta(seconds=30)   # make_iso_and_replace
+    t2 = t1 + timedelta(seconds=60)   # ddrescue AFTER Make ISO → not stale
 
-    # Ddrescue run started AFTER T1 (new work since Make ISO).
-    from datetime import timedelta
-    t2 = t1 + timedelta(seconds=60)
-    rr = RescueRun(
+    # Ddrescue pass that built the rescue image (before Make ISO).
+    session.add(RescueRun(
         disc_id=disc.id, action="ddrescue", status="done",
         ddrescue_unreadable_bytes=100_000_000,
         main_title_unreadable_bytes=100_000_000,
+        env="dev", created_at=t0,
+    ))
+    # Successful Make ISO & Replace.
+    session.add(RescueRun(
+        disc_id=disc.id, action="make_iso_and_replace", status="done",
+        env="dev", created_at=t1,
+    ))
+    # New ddrescue pass started after Make ISO — rescue files still needed.
+    session.add(RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        ddrescue_unreadable_bytes=80_000_000,
+        main_title_unreadable_bytes=80_000_000,
         env="dev", created_at=t2,
-    )
-    session.add(rr)
+    ))
     session.flush()
 
     with app.test_client() as c:
@@ -8024,15 +8028,18 @@ def test_audit_stale_files_ddrescue_run_after_make_iso_not_stale(flask_client):
     assert resp.status_code == 200
     stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
     assert disc.id not in stale_ids, (
-        "Rescued disc with an uncleared ddrescue run AFTER its Make ISO must NOT "
-        "be in stale_files — the rescue folder is still being worked on"
+        "Rescued disc with a ddrescue run AFTER its make_iso_and_replace must NOT "
+        "be in stale_files"
     )
 
 
-def test_audit_stale_files_ddrescue_run_before_make_iso_is_stale(flask_client):
-    """A rescued disc whose only ddrescue run is BEFORE the installed rip job
-    must appear in stale_files — no new rescue work since Make ISO.
+def test_audit_stale_files_ddrescue_runs_only_before_make_iso_is_stale(flask_client):
+    """A rescued disc (installed_rip_job_id NULL) whose only ddrescue runs are
+    all BEFORE the successful make_iso_and_replace must appear in stale_files —
+    no new rescue work since the installation.
+    This is the real shape for Monsters vs Aliens and similar prod discs.
     """
+    from datetime import timedelta
     app, session = _audit_app(flask_client)
 
     disc, _rf = _make_rescue_disc(
@@ -8040,31 +8047,23 @@ def test_audit_stale_files_ddrescue_run_before_make_iso_is_stale(flask_client):
         rip_method="ddrescue", rip_quality="dirty",
         vol_suffix="G",
     )
+    assert disc.installed_rip_job_id is None
 
-    from datetime import timedelta
-    t1 = naive_utcnow()
-    t0 = t1 - timedelta(seconds=60)   # run was BEFORE the Make ISO
+    t0 = naive_utcnow()
+    t1 = t0 + timedelta(seconds=30)   # ddrescue pass
+    t2 = t1 + timedelta(seconds=30)   # make_iso_and_replace
 
-    # Ddrescue run at T0 (produced the rescue image that was installed).
-    rr = RescueRun(
+    session.add(RescueRun(
         disc_id=disc.id, action="ddrescue", status="done",
         ddrescue_unreadable_bytes=50_000_000,
         main_title_unreadable_bytes=50_000_000,
-        env="dev", created_at=t0,
-    )
-    session.add(rr)
-    session.flush()
-
-    # Installed RipJob at T1 (after the rescue run).
-    rj = RipJob(
-        disc_id=disc.id, drive_id=None,
-        status=JobStatus.done,
-        created_at=t1,
-        completed_at=t1,
-    )
-    session.add(rj)
-    session.flush()
-    disc.installed_rip_job_id = rj.id
+        env="dev", created_at=t1,
+    ))
+    # Successful Make ISO — no ddrescue runs after this.
+    session.add(RescueRun(
+        disc_id=disc.id, action="make_iso_and_replace", status="done",
+        env="dev", created_at=t2,
+    ))
     session.flush()
 
     with app.test_client() as c:
@@ -8072,7 +8071,8 @@ def test_audit_stale_files_ddrescue_run_before_make_iso_is_stale(flask_client):
     assert resp.status_code == 200
     stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
     assert disc.id in stale_ids, (
-        "Rescued disc with no ddrescue run AFTER its Make ISO must be in stale_files"
+        "Rescued disc with no ddrescue run after make_iso_and_replace must be in "
+        "stale_files (Monsters vs Aliens / real prod shape)"
     )
 
 

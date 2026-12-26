@@ -211,29 +211,37 @@ def cleanup_empty_failed_raw_dirs():
 
 
 def _rescued_disc_is_stale(session, disc) -> bool:
-    """Return True if a rescued disc's files are no longer needed.
+    """Return True if a rescued disc's rescue files are no longer needed.
 
-    A rescued disc is stale when no ddrescue run has started since the
-    Make ISO & Replace that produced the installed rip.
+    Stale iff no ddrescue run was created after the last successful
+    Make ISO & Replace run.  installed_rip_job_id is NULL for rescued discs
+    (the rescue worker clears it when installing a rescue ISO), so we use
+    the make_iso_and_replace RescueRun timestamp instead.
 
-    If installed_rip_job_id is set, compare run timestamps against the job.
-    If not (old data before backfill), fall back to: stale when no uncleared
-    ddrescue run exists at all.
+    Fallback when no Make ISO run exists on record: stale if no uncleared
+    ddrescue run is present (ongoing work would leave an uncleared run).
     """
-    if disc.installed_rip_job_id is not None:
-        installed_job = session.get(RipJob, disc.installed_rip_job_id)
-        if installed_job is not None:
-            later_run = session.scalar(
-                select(RescueRun.id).where(
-                    RescueRun.disc_id == disc.id,
-                    RescueRun.action == "ddrescue",
-                    RescueRun.cleared_at.is_(None),
-                    RescueRun.created_at > installed_job.created_at,
-                ).limit(1)
-            )
-            return later_run is None
+    last_make_iso = session.scalar(
+        select(RescueRun)
+        .where(
+            RescueRun.disc_id == disc.id,
+            RescueRun.action == "make_iso_and_replace",
+            RescueRun.status == "done",
+        )
+        .order_by(RescueRun.created_at.desc())
+        .limit(1)
+    )
+    if last_make_iso is not None:
+        later_ddrescue = session.scalar(
+            select(RescueRun.id).where(
+                RescueRun.disc_id == disc.id,
+                RescueRun.action == "ddrescue",
+                RescueRun.created_at > last_make_iso.created_at,
+            ).limit(1)
+        )
+        return later_ddrescue is None
 
-    # Fallback for old discs without installed_rip_job_id.
+    # No Make ISO run on record — stale when no uncleared ddrescue runs remain.
     uncleared = session.scalar(
         select(RescueRun.id).where(
             RescueRun.disc_id == disc.id,
