@@ -7891,3 +7891,173 @@ def test_audit_datastore_storage_missing_root(flask_client):
     assert ds.get("free_bytes") is None, (
         f"datastore.storage.free_bytes must be None for missing root; got {ds.get('free_bytes')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 141: audit stale_files logic and files_with_discs rescue column
+#   141a. Failed disc (status=error) must NOT appear in stale_files
+#   141b. ddrescue disc (rip_method=ddrescue, ripped) must appear in stale_files
+#   141c. Clean disc must appear in stale_files
+#   141d. files_with_discs includes rescue_run_summary and disc_rip_method
+#   141e. files_with_discs includes rescue_run_summary=None for disc with no run
+# ---------------------------------------------------------------------------
+
+def _audit_app(flask_client):
+    """Return a Flask test app wired to the same rolled-back session."""
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    dev_cfg = dict(cfg_orig)
+    dev_cfg["environment"] = "dev"
+    app.config["DISCRIPPER_CFG"] = dev_cfg
+    return app, session
+
+
+def _make_rescue_disc(session, *, status, rip_method=None, rip_quality=None,
+                      vol_suffix="", env="dev"):
+    """Create a Disc + RescueFile and return (disc, rescue_file)."""
+    disc = Disc(
+        type=DiscType.dvd,
+        status=status,
+        rip_method=rip_method,
+        rip_quality=rip_quality,
+        volume_label=f"VOL141{vol_suffix}",
+        temp_name=f"Title141{vol_suffix}",
+        name_confirmed=True,
+    )
+    session.add(disc)
+    session.flush()
+    rf = RescueFile(
+        disc_id=disc.id, env=env,
+        folder=f"rescue-{disc.id}-141{vol_suffix}",
+        image_bytes=4_700_000_000, total_bytes=4_750_000_000,
+        updated_at=naive_utcnow(),
+    )
+    session.add(rf)
+    session.flush()
+    return disc, rf
+
+
+def test_audit_stale_files_excludes_error_disc(flask_client):
+    """Failed discs (status=error) must NOT appear in rescue.stale_files —
+    rescue work is still in progress for them.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.error, rip_quality=None,
+        vol_suffix="A",
+    )
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
+    assert disc.id not in stale_ids, (
+        "Failed disc must NOT be in stale_files — rescue is still in progress"
+    )
+
+
+def test_audit_stale_files_includes_ddrescue_disc(flask_client):
+    """Disc with rip_method=ddrescue (Make ISO & Replace succeeded) must appear
+    in rescue.stale_files because the rescue image is now the installed rip.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.ripped,
+        rip_method="ddrescue", rip_quality="dirty",
+        vol_suffix="B",
+    )
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
+    assert disc.id in stale_ids, (
+        "Disc with rip_method=ddrescue must be in stale_files (rescue installed)"
+    )
+
+
+def test_audit_stale_files_includes_clean_disc(flask_client):
+    """Disc with rip_quality=clean must appear in stale_files regardless of method."""
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.ripped,
+        rip_method="makemkv", rip_quality="clean",
+        vol_suffix="C",
+    )
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    stale_ids = {r["disc_id"] for r in resp.get_json()["rescue"]["stale_files"]}
+    assert disc.id in stale_ids, (
+        "Clean disc must be in stale_files (clean rip = rescue no longer needed)"
+    )
+
+
+def test_audit_files_with_discs_rescue_run_summary(flask_client):
+    """files_with_discs items must include rescue_run_summary with is_running,
+    unreadable_bytes, and main_title_unreadable_bytes from the most-recent
+    uncleared ddrescue RescueRun.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.error,
+        rip_method="dvdbackup", rip_quality=None,
+        vol_suffix="D",
+    )
+    rr = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        ddrescue_unreadable_bytes=147_849_216,
+        main_title_unreadable_bytes=147_849_216,
+        env="dev", created_at=naive_utcnow(),
+    )
+    session.add(rr)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    files = resp.get_json()["rescue"]["files_with_discs"]
+    item = next((f for f in files if f["disc_id"] == disc.id), None)
+    assert item is not None, "disc with rescue file must be in files_with_discs"
+
+    rrs = item.get("rescue_run_summary")
+    assert rrs is not None, "rescue_run_summary must be present for disc with ddrescue run"
+    assert rrs["is_running"] is False, "done run must report is_running=False"
+    assert rrs["unreadable_bytes"] == 147_849_216
+    assert rrs["main_title_unreadable_bytes"] == 147_849_216
+
+    assert item.get("disc_rip_method") == "dvdbackup", (
+        "disc_rip_method must be included in files_with_discs items"
+    )
+
+
+def test_audit_files_with_discs_rescue_run_summary_none(flask_client):
+    """files_with_discs items without any ddrescue run must have
+    rescue_run_summary=None.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.error,
+        rip_method=None, rip_quality=None,
+        vol_suffix="E",
+    )
+    # No RescueRun added.
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    files = resp.get_json()["rescue"]["files_with_discs"]
+    item = next((f for f in files if f["disc_id"] == disc.id), None)
+    assert item is not None
+    assert item.get("rescue_run_summary") is None, (
+        "rescue_run_summary must be None when no ddrescue run exists"
+    )

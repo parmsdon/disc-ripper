@@ -1844,3 +1844,123 @@ def test_audit_datastore_storage_bar_absent_when_null(ui_page, ui_server):
         f"Audit tab must NOT show 'Datastore:' bar when storage bytes are null; "
         f"body: {body_text[:800]!r}"
     )
+
+
+def test_audit_stale_files_status_label(ui_page, ui_server):
+    """Stale rescue files table must show 'Failed' (not raw 'error') in the
+    Status column, and 'failed' quality for a disc with null rip_quality.
+    """
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["stale_files"] = [
+        {
+            "rf_id": 1, "disc_id": 9901,
+            "disc_title": "Some Failed Film",
+            "disc_rip_method": "ddrescue",
+            "disc_quality": None,
+            "disc_status": "error",
+            "image_bytes": 4_700_000_000, "total_bytes": 4_750_000_000,
+        },
+    ]
+    # summary counts
+    mock_data["summary"]["rescue_issues"] = 1
+    mock_data["summary"]["total_issues"] = 1
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "Failed" in body_text, (
+        f"stale_files Status column must show 'Failed' (not 'error'); body: {body_text[:800]!r}"
+    )
+    assert "error" not in body_text, (
+        f"raw 'error' status must not appear in stale_files table; body: {body_text[:800]!r}"
+    )
+    assert "failed" in body_text.lower(), (
+        f"stale_files Quality column must show 'failed' for null-quality error disc; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_all_discs_rescue_image_column(ui_page, ui_server):
+    """All discs with rescue files table must show a 'Rescue image' column
+    with unreadable byte counts coloured per the rescue column rules.
+    """
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        {
+            "rf_id": 2, "disc_id": 9902,
+            "disc_title": "Cowboys & Aliens",
+            "disc_rip_method": "dvdbackup",
+            "disc_quality": None,
+            "disc_status": "error",
+            "total_bytes": 4_750_000_000, "image_bytes": 4_700_000_000,
+            "folder": "rescue-9902-cowboys",
+            "last_run_at": None, "last_run_action": None, "last_run_status": None,
+            "run_in_progress": False,
+            "rescue_run_summary": {
+                "is_running": False,
+                "unreadable_bytes": 147_849_216,
+                "main_title_unreadable_bytes": 147_849_216,
+            },
+        },
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    # files_with_discs has 1 item → computeOpen auto-opens the section.
+    body_text = ui_page.locator("body").inner_text()
+    assert "rescue image" in body_text.lower(), (
+        f"files_with_discs table must have a 'Rescue image' column header; body: {body_text[:800]!r}"
+    )
+    assert "unread" in body_text, (
+        f"rescue_run_summary with unreadable bytes must render 'unread' text; body: {body_text[:800]!r}"
+    )
+    assert "in main title" in body_text, (
+        f"main_title_unreadable_bytes > 0 must render 'in main title' text; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_all_discs_rescue_image_installed(ui_page, ui_server):
+    """A disc with rip_method=ddrescue must show 'Installed' in the Rescue image column."""
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        {
+            "rf_id": 3, "disc_id": 9903,
+            "disc_title": "Monsters vs Aliens",
+            "disc_rip_method": "ddrescue",
+            "disc_quality": "dirty",
+            "disc_status": "ripped",
+            "total_bytes": 4_750_000_000, "image_bytes": 4_700_000_000,
+            "folder": "rescue-9903-mva",
+            "last_run_at": None, "last_run_action": None, "last_run_status": None,
+            "run_in_progress": False,
+            "rescue_run_summary": None,
+        },
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    # files_with_discs has 1 item → computeOpen auto-opens the section.
+    body_text = ui_page.locator("body").inner_text()
+    assert "Installed" in body_text, (
+        f"ddrescue disc must show 'Installed' in Rescue image column; body: {body_text[:800]!r}"
+    )

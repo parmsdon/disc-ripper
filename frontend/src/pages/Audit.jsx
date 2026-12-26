@@ -68,6 +68,42 @@ function fmtBytes(b) {
   return `${b} B`;
 }
 
+function fmtBytesShort(b) {
+  if (b == null) return "—";
+  if (b >= 1e12) return `${(b / 1e12).toFixed(1)} TB`;
+  if (b >= 1e9)  return `${(b / 1e9).toFixed(1)} GB`;
+  if (b >= 1e6)  return `${(b / 1e6).toFixed(1)} MB`;
+  if (b >= 1e3)  return `${(b / 1e3).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
+const DISC_STATUS_LABELS = { ripped: "Ripped", error: "Failed", cancelled: "Cancelled", protected: "Protected" };
+function discStatusLabel(s) { return DISC_STATUS_LABELS[s] || s || "—"; }
+
+function rescueQualityLabel(r) {
+  if (r.disc_quality) return r.disc_quality;
+  return r.disc_status === "error" ? "failed" : "—";
+}
+
+function RescueImageCell({ method, rrs }) {
+  if (method === "ddrescue") return <span className="catalogue-dim">Installed</span>;
+  if (!rrs) return <span className="catalogue-dim">—</span>;
+  const { is_running: isRunning, unreadable_bytes: unreadable, main_title_unreadable_bytes: mainTitle } = rrs;
+  if (unreadable == null) return <span className="catalogue-dim">{isRunning ? "Running · " : ""}—</span>;
+  if (unreadable === 0)   return <span>{isRunning ? "Running · " : ""}Fully recovered</span>;
+  return (
+    <span>
+      {isRunning ? "Running · " : ""}
+      {fmtBytesShort(unreadable)} unread
+      {mainTitle != null ? (
+        mainTitle > 0
+          ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(mainTitle)} in main title</span>
+          : <span style={{ color: "var(--good)" }}> · main title intact</span>
+      ) : isRunning ? <span> · main title: pending</span> : null}
+    </span>
+  );
+}
+
 function CheckRow({ groupLabel, name, count, open, onToggle, action, groupStart = false, issueLabel = "issue", children }) {
   const isPending = count === undefined;
   const hasIssues = !isPending && count > 0;
@@ -737,8 +773,8 @@ export default function Audit() {
           <IssueTable columns={["Disc", "Quality", "Status", "Size", "Action"]}
             rows={(rescue?.stale_files ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
-              r.disc_quality || "—",
-              r.disc_status,
+              rescueQualityLabel(r),
+              discStatusLabel(r.disc_status),
               fmtBytes(r.total_bytes),
               clearingRescueStaleIds.has(r.disc_id)
                 ? <span key="a" className="catalogue-clearing" style={{ opacity: 0.6, fontSize: 12 }}>clearing…</span>
@@ -760,10 +796,11 @@ export default function Audit() {
               {clearingAllRescue ? "Clearing…" : `Clear all rescue files (${fmtBytes((rescue?.files_with_discs ?? []).reduce((s, r) => s + (r.total_bytes ?? 0), 0))})`}
             </button>
           )}>
-          <IssueTable columns={["Disc", "Quality", "Size", "Last run", "Action"]}
+          <IssueTable columns={["Disc", "Quality", "Rescue image", "Size", "Last run", "Action"]}
             rows={(rescue?.files_with_discs ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
-              r.disc_quality || "—",
+              rescueQualityLabel(r),
+              <RescueImageCell key="ri" method={r.disc_rip_method} rrs={r.rescue_run_summary} />,
               fmtBytes(r.total_bytes),
               r.last_run_at
                 ? new Date(r.last_run_at + (r.last_run_at.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {

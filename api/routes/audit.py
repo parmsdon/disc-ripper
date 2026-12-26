@@ -782,10 +782,29 @@ def run_audit():
                 RescueRun.status.in_(["pending", "running"]),
             )
         )
+        # Most-recent uncleared ddrescue run — drives the "Rescue image" column.
+        ddrescue_run = session.scalar(
+            select(RescueRun)
+            .where(
+                RescueRun.disc_id == rf.disc_id,
+                RescueRun.action == "ddrescue",
+                RescueRun.cleared_at.is_(None),
+            )
+            .order_by(RescueRun.created_at.desc())
+            .limit(1)
+        )
+        rescue_run_summary = None
+        if ddrescue_run:
+            rescue_run_summary = {
+                "is_running": ddrescue_run.status in ("pending", "running"),
+                "unreadable_bytes": ddrescue_run.ddrescue_unreadable_bytes,
+                "main_title_unreadable_bytes": ddrescue_run.main_title_unreadable_bytes,
+            }
         rescue_files_with_discs.append({
             "rf_id": rf.id,
             "disc_id": rf.disc_id,
             "disc_title": _disc_title(rf_disc),
+            "disc_rip_method": rf_disc.rip_method,
             "disc_quality": rf_disc.rip_quality,
             "disc_status": rf_disc.status,
             "total_bytes": rf.total_bytes,
@@ -795,6 +814,7 @@ def run_audit():
             "last_run_action": last_run.action if last_run else None,
             "last_run_status": last_run.status if last_run else None,
             "run_in_progress": active_run is not None,
+            "rescue_run_summary": rescue_run_summary,
         })
 
     # ── Rescue: orphaned folders and stale rescue files ──────────────────────
@@ -814,11 +834,15 @@ def run_audit():
             disc = session.get(Disc, rf.disc_id)
             if disc is None:
                 continue
-            if disc.rip_quality == "clean" or disc.status in (DiscStatus.cancelled, DiscStatus.error):
+            # Stale when: (a) clean rip from any method, or (b) rescue image was
+            # successfully installed (rip_method==ddrescue).
+            # Failed discs (status==error) are NOT stale — rescue work is in progress.
+            if disc.rip_quality == "clean" or disc.rip_method == "ddrescue":
                 rescue_stale_files.append({
                     "rf_id": rf.id,
                     "disc_id": disc.id,
                     "disc_title": _disc_title(disc),
+                    "disc_rip_method": disc.rip_method,
                     "disc_quality": disc.rip_quality,
                     "disc_status": disc.status,
                     "image_bytes": rf.image_bytes,
