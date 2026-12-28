@@ -8156,3 +8156,108 @@ def test_audit_files_with_discs_rescue_run_summary_none(flask_client):
     assert item.get("rescue_run_summary") is None, (
         "rescue_run_summary must be None when no ddrescue run exists"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 142: audit files_with_discs includes rescue_drives column
+# ---------------------------------------------------------------------------
+
+def test_audit_files_with_discs_rescue_drives(flask_client):
+    """files_with_discs items must include rescue_drives: a compact string of
+    drive numbers (ascending) from uncleared ddrescue RescueRuns with a
+    drive_label, matching the Rescue tab's drive-pill source.
+    """
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.error,
+        rip_method="dvdbackup", rip_quality=None,
+        vol_suffix="H",
+    )
+
+    # Three ddrescue runs on drives 1, 4, 6 (uncleared).
+    for drive_num in (4, 1, 6):
+        session.add(RescueRun(
+            disc_id=disc.id, action="ddrescue", status="done",
+            drive_label=f"Drive {drive_num}",
+            ddrescue_unreadable_bytes=100_000_000,
+            main_title_unreadable_bytes=100_000_000,
+            env="dev", created_at=naive_utcnow(),
+        ))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    files = resp.get_json()["rescue"]["files_with_discs"]
+    item = next((f for f in files if f["disc_id"] == disc.id), None)
+    assert item is not None, "disc with rescue file must be in files_with_discs"
+
+    drives = item.get("rescue_drives")
+    assert drives == "146", (
+        f"rescue_drives must be digits in ascending order; got {drives!r}"
+    )
+
+
+def test_audit_files_with_discs_rescue_drives_none(flask_client):
+    """files_with_discs item with no ddrescue runs must have rescue_drives=None."""
+    app, session = _audit_app(flask_client)
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.error,
+        rip_method=None, rip_quality=None,
+        vol_suffix="I",
+    )
+    # No runs.
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    files = resp.get_json()["rescue"]["files_with_discs"]
+    item = next((f for f in files if f["disc_id"] == disc.id), None)
+    assert item is not None
+    assert item.get("rescue_drives") is None, (
+        "rescue_drives must be None when no ddrescue runs with drive_label exist"
+    )
+
+
+def test_audit_files_with_discs_rescue_drives_excludes_cleared(flask_client):
+    """Cleared ddrescue runs must not contribute drive numbers."""
+    app, session = _audit_app(flask_client)
+    from datetime import timedelta
+
+    disc, _rf = _make_rescue_disc(
+        session, status=DiscStatus.error,
+        rip_method=None, rip_quality=None,
+        vol_suffix="J",
+    )
+
+    # Drive 2: cleared → must not appear.
+    session.add(RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 2",
+        ddrescue_unreadable_bytes=90_000_000,
+        main_title_unreadable_bytes=90_000_000,
+        cleared_at=naive_utcnow(),
+        env="dev", created_at=naive_utcnow(),
+    ))
+    # Drive 5: uncleared → must appear.
+    session.add(RescueRun(
+        disc_id=disc.id, action="ddrescue", status="done",
+        drive_label="Drive 5",
+        ddrescue_unreadable_bytes=80_000_000,
+        main_title_unreadable_bytes=80_000_000,
+        env="dev", created_at=naive_utcnow(),
+    ))
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    files = resp.get_json()["rescue"]["files_with_discs"]
+    item = next((f for f in files if f["disc_id"] == disc.id), None)
+    assert item is not None
+    drives = item.get("rescue_drives")
+    assert drives == "5", (
+        f"cleared runs must be excluded from rescue_drives; got {drives!r}"
+    )

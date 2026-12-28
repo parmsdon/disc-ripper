@@ -796,11 +796,12 @@ export default function Audit() {
               {clearingAllRescue ? "Clearing…" : `Clear all rescue files (${fmtBytes((rescue?.files_with_discs ?? []).reduce((s, r) => s + (r.total_bytes ?? 0), 0))})`}
             </button>
           )}>
-          <IssueTable columns={["Disc", "Quality", "Rescue image", "Size", "Last run", "Action"]}
+          <IssueTable columns={["Disc", "Quality", "Rescue image", "Drives", "Size", "Last run", "Action"]}
             rows={(rescue?.files_with_discs ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
               rescueQualityLabel(r),
               <RescueImageCell key="ri" method={r.disc_rip_method} rrs={r.rescue_run_summary} />,
+              r.rescue_drives || "—",
               fmtBytes(r.total_bytes),
               r.last_run_at
                 ? new Date(r.last_run_at + (r.last_run_at.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {

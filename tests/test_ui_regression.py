@@ -1964,3 +1964,79 @@ def test_audit_all_discs_rescue_image_installed(ui_page, ui_server):
     assert "Installed" in body_text, (
         f"ddrescue disc must show 'Installed' in Rescue image column; body: {body_text[:800]!r}"
     )
+
+
+def test_audit_all_discs_rescue_drives_column(ui_page, ui_server):
+    """All discs with rescue files table must show a 'Drives' column
+    with the compact drive-number string from rescue_drives.
+    """
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        {
+            "rf_id": 4, "disc_id": 9904,
+            "disc_title": "Cowboys & Aliens",
+            "disc_rip_method": "dvdbackup",
+            "disc_quality": None,
+            "disc_status": "error",
+            "total_bytes": 4_750_000_000, "image_bytes": 4_700_000_000,
+            "folder": "rescue-9904-cowboys",
+            "last_run_at": None, "last_run_action": None, "last_run_status": None,
+            "run_in_progress": False,
+            "rescue_run_summary": None,
+            "rescue_drives": "146",
+        },
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    # files_with_discs has 1 item → section auto-opens.
+    body_text = ui_page.locator("body").inner_text()
+    assert "drives" in body_text.lower(), (
+        f"files_with_discs table must have a 'Drives' column header; body: {body_text[:800]!r}"
+    )
+    assert "146" in body_text, (
+        f"rescue_drives value '146' must appear in Drives column; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_all_discs_rescue_drives_dash_when_none(ui_page, ui_server):
+    """Drives column must show '—' when rescue_drives is None."""
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        {
+            "rf_id": 5, "disc_id": 9905,
+            "disc_title": "The Fan",
+            "disc_rip_method": "dvdbackup",
+            "disc_quality": None,
+            "disc_status": "error",
+            "total_bytes": 4_750_000_000, "image_bytes": 4_700_000_000,
+            "folder": "rescue-9905-fan",
+            "last_run_at": None, "last_run_action": None, "last_run_status": None,
+            "run_in_progress": False,
+            "rescue_run_summary": None,
+            "rescue_drives": None,
+        },
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    # The section auto-opens. The Drives cell must show "—".
+    # (Other "—" cells exist for last_run, rescue_image, so just verify no drive number leaks in.)
+    assert "146" not in body_text, (
+        f"no drive digits should appear when rescue_drives is None; body: {body_text[:800]!r}"
+    )

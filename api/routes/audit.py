@@ -3,6 +3,7 @@ Audit API — DB/filesystem consistency checks.
 """
 
 import logging
+import re
 import shutil
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -842,6 +843,25 @@ def run_audit():
                 "unreadable_bytes": ddrescue_run.ddrescue_unreadable_bytes,
                 "main_title_unreadable_bytes": ddrescue_run.main_title_unreadable_bytes,
             }
+        # Drive numbers tried: distinct drive labels from uncleared ddrescue runs,
+        # same source as the Rescue tab's drive pills.
+        _drive_label_rows = session.scalars(
+            select(RescueRun.drive_label)
+            .where(
+                RescueRun.disc_id == rf.disc_id,
+                RescueRun.action == "ddrescue",
+                RescueRun.status.in_(["done", "failed", "cancelled", "running", "pending"]),
+                RescueRun.drive_label.isnot(None),
+                RescueRun.cleared_at.is_(None),
+            )
+            .distinct()
+        ).all()
+        _drive_nums = set()
+        for _lbl in _drive_label_rows:
+            _m = re.search(r"(\d+)\s*$", _lbl)
+            if _m:
+                _drive_nums.add(int(_m.group(1)))
+        rescue_drives = "".join(str(n) for n in sorted(_drive_nums)) or None
         rescue_files_with_discs.append({
             "rf_id": rf.id,
             "disc_id": rf.disc_id,
@@ -857,6 +877,7 @@ def run_audit():
             "last_run_status": last_run.status if last_run else None,
             "run_in_progress": active_run is not None,
             "rescue_run_summary": rescue_run_summary,
+            "rescue_drives": rescue_drives,
         })
 
     # ── Rescue: orphaned folders and stale rescue files ──────────────────────
