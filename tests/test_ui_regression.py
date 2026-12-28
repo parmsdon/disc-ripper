@@ -1847,8 +1847,9 @@ def test_audit_datastore_storage_bar_absent_when_null(ui_page, ui_server):
 
 
 def test_audit_stale_files_status_label(ui_page, ui_server):
-    """Stale rescue files table must show 'Failed' (not raw 'error') in the
-    Status column, and 'failed' quality for a disc with null rip_quality.
+    """Stale rescue files table must show 'failed' quality for a disc with null
+    rip_quality and status=error; the Status column has been removed so only
+    the Quality value should be visible.
     """
     import json
 
@@ -1875,14 +1876,12 @@ def test_audit_stale_files_status_label(ui_page, ui_server):
     _wait_ready(ui_page)
 
     body_text = ui_page.locator("body").inner_text()
-    assert "Failed" in body_text, (
-        f"stale_files Status column must show 'Failed' (not 'error'); body: {body_text[:800]!r}"
-    )
-    assert "error" not in body_text, (
-        f"raw 'error' status must not appear in stale_files table; body: {body_text[:800]!r}"
-    )
     assert "failed" in body_text.lower(), (
         f"stale_files Quality column must show 'failed' for null-quality error disc; body: {body_text[:800]!r}"
+    )
+    # Status column removed — raw status value must not be rendered.
+    assert "error" not in body_text, (
+        f"raw 'error' status must not appear in stale_files table; body: {body_text[:800]!r}"
     )
 
 

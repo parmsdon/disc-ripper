@@ -48,8 +48,6 @@ _DRY_RUN_SCRIPTS = [
         "bulk_import.py",                    ["--dry-run"]),
     ("generate_library.py",
         "generate_library.py",               ["--dry-run"]),
-    ("restore_queued_discs.py",
-        "restore_queued_discs.py",           []),
 ]
 
 

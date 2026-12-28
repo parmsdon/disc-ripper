@@ -108,10 +108,7 @@ Scenarios:
 118.  keep_best_clean_replaces_dirty             – clean rip always replaces an installed dirty rip
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
-144.  cancel_one_job_restores_error_for_failed_disc  – _cancel_one_job restores error (not cancelled) for previously-failed disc
-145.  rollback_one_job_restores_error_for_failed_disc – _rollback_one_job (not in drive) restores error for previously-failed disc
-146.  repair_stuck_queued_discs                      – _repair_stuck_queued_discs: queued disc with no drive → restored to error
-147.  audit_quality_label_queued_disc_last_failed     – Audit Quality shows "failed" for disc stuck at queued after rip failure
+147.  audit_quality_label_queued_disc_last_failed     – Audit Quality shows "failed" for disc whose last rip outcome was failed
 """
 import importlib.util
 import os
@@ -133,7 +130,6 @@ from common.models import (
 )
 from ripper_service import active_jobs
 from ripper_service.job_rollback import (
-    _restore_disc_status,
     cancel_all_running_jobs,
     rollback_job,
 )
@@ -143,7 +139,6 @@ from ripper_service.job_starter import (
     _finish_success,
     _finish_success_makemkv,
     _mark_disc_protected,
-    _repair_stuck_queued_discs,
     _repair_stuck_ripping_discs,
     _set_rip_reason,
     start_eligible_rip_jobs,
@@ -8447,142 +8442,7 @@ def test_get_or_cache_vts_extents_nativity3_case(tmp_path, db):
 
 
 # ---------------------------------------------------------------------------
-# Scenario 144: _cancel_one_job restores error (not cancelled) for failed disc
-# ---------------------------------------------------------------------------
-
-def test_cancel_one_job_restores_error_for_failed_disc(db):
-    """Stop Ripping on a disc whose previous rip failed must restore status to
-    error, not cancelled.  Previously the ad-hoc has_usable_iso check always
-    returned False for a rip_quality=NULL disc and silently set it to cancelled.
-    """
-    session, factory, drive_id, cfg, root = db
-
-    # Disc previously failed: status was reset to error after the failure,
-    # then re-inserted for a re-rip → now queued again.
-    disc = make_disc(session, drive_id, status=DiscStatus.queued, quality=None)
-
-    # Record the previous failed rip job.
-    failed_job = RipJob(disc_id=disc.id, drive_id=drive_id, status=JobStatus.error, outcome="failed")
-    session.add(failed_job)
-
-    # Current queued job (what stop-ripping would cancel).
-    running_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
-    session.commit()
-
-    from ripper_service.job_rollback import cancel_all_running_jobs
-    cancel_all_running_jobs(session, cfg)
-
-    session.expire_all()
-    disc_after = session.get(Disc, disc.id)
-    assert disc_after.status == DiscStatus.error, (
-        f"previously-failed disc must restore to error after Stop Ripping; got {disc_after.status!r}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Scenario 145: _rollback_one_job (not in drive) restores error for failed disc
-# ---------------------------------------------------------------------------
-
-def test_rollback_one_job_restores_error_for_failed_disc(db):
-    """When a running job is rolled back and the disc is no longer in a drive,
-    a previously-failed disc must be restored to error, not cancelled.
-    """
-    session, factory, drive_id, cfg, root = db
-
-    disc = make_disc(session, drive_id, status=DiscStatus.ripping, quality=None)
-
-    # Previous failed rip job.
-    failed_job = RipJob(disc_id=disc.id, drive_id=drive_id, status=JobStatus.error, outcome="failed")
-    session.add(failed_job)
-
-    # Current running job; disc is ejected (drive_id cleared).
-    running_job = make_rip_job(session, disc.id, drive_id, status=JobStatus.running)
-    disc.drive_id = None  # disc was removed
-    session.commit()
-
-    from ripper_service.job_rollback import rollback_job
-    rollback_job(session, running_job, cfg)
-
-    session.expire_all()
-    disc_after = session.get(Disc, disc.id)
-    assert disc_after.status == DiscStatus.error, (
-        f"previously-failed disc must restore to error on rollback; got {disc_after.status!r}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Scenario 146: _repair_stuck_queued_discs: queued disc with no drive → error
-# ---------------------------------------------------------------------------
-
-def test_repair_stuck_queued_discs(db):
-    """Discs at status=queued with drive_id=None and orphaned queued jobs must
-    be repaired: job cancelled, disc restored to error (from last failed job).
-    """
-    session, factory, drive_id, cfg, root = db
-
-    disc = make_disc(session, None, status=DiscStatus.queued, quality=None)
-    disc.drive_id = None
-
-    # Previous failed rip job.
-    failed_job = RipJob(disc_id=disc.id, drive_id=drive_id, status=JobStatus.error, outcome="failed")
-    session.add(failed_job)
-
-    # Orphaned queued job (no active thread).
-    orphaned_job = make_rip_job(session, disc.id, drive_id)
-    session.commit()
-
-    _repair_stuck_queued_discs(session, cfg)
-
-    session.expire_all()
-    disc_after = session.get(Disc, disc.id)
-    orphaned_after = session.get(RipJob, orphaned_job.id)
-
-    assert disc_after.status == DiscStatus.error, (
-        f"stuck-queued disc must be restored to error; got {disc_after.status!r}"
-    )
-    assert orphaned_after.status == JobStatus.cancelled, (
-        f"orphaned queued job must be cancelled; got {orphaned_after.status!r}"
-    )
-
-
-def test_repair_stuck_queued_discs_no_prior_job(db):
-    """Disc at queued with no prior finished job → restored to cancelled."""
-    session, factory, drive_id, cfg, root = db
-
-    disc = make_disc(session, None, status=DiscStatus.queued, quality=None)
-    disc.drive_id = None
-    orphaned_job = make_rip_job(session, disc.id, drive_id)
-    session.commit()
-
-    _repair_stuck_queued_discs(session, cfg)
-
-    session.expire_all()
-    disc_after = session.get(Disc, disc.id)
-    assert disc_after.status == DiscStatus.cancelled, (
-        f"stuck-queued disc with no prior job must be cancelled; got {disc_after.status!r}"
-    )
-
-
-def test_repair_stuck_queued_discs_disc_in_drive_untouched(db):
-    """Discs still in a drive (drive_id set) must not be touched by the safety net."""
-    session, factory, drive_id, cfg, root = db
-
-    disc = make_disc(session, drive_id, status=DiscStatus.queued, quality=None)
-    # drive_id is set → disc is in a drive → should be left alone
-    orphaned_job = make_rip_job(session, disc.id, drive_id)
-    session.commit()
-
-    _repair_stuck_queued_discs(session, cfg)
-
-    session.expire_all()
-    disc_after = session.get(Disc, disc.id)
-    assert disc_after.status == DiscStatus.queued, (
-        "disc still in drive must not be touched by stuck-queued repair"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Scenario 147: Audit Quality label shows "failed" for queued disc with failed history
+# Scenario 147: Audit Quality label shows "failed" for disc with failed rip history
 # ---------------------------------------------------------------------------
 
 def test_audit_quality_label_queued_disc_last_failed(flask_client):

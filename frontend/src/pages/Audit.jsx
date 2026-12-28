@@ -771,11 +771,10 @@ export default function Audit() {
           count={rescue?.stale_files?.length}
           open={o("rescue-stale")} onToggle={tog("rescue-stale")}
           issueLabel="disc">
-          <IssueTable columns={["Disc", "Quality", "Status", "Size", "Action"]}
+          <IssueTable columns={["Disc", "Quality", "Size", "Action"]}
             rows={(rescue?.stale_files ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
               rescueQualityLabel(r),
-              discStatusLabel(r.disc_status),
               fmtBytes(r.total_bytes),
               clearingRescueStaleIds.has(r.disc_id)
                 ? <span key="a" className="catalogue-clearing" style={{ opacity: 0.6, fontSize: 12 }}>clearing…</span>
