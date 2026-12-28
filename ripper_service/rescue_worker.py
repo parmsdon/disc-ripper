@@ -50,10 +50,8 @@ _active_lock = threading.Lock()
 # {run_id: {"thread": Thread, "proc": Popen|None, "cancelled": Event}}
 _active: dict = {}
 
-# Minimum bytes from start of image that must be fully rescued before isoinfo
-# is trusted.  Covers the ISO9660/UDF volume descriptors (LBA 16–17 = 32–34 KB)
-# and the entire directory tree including all IFO headers (usually < 500 KB on
-# a typical DVD).  1 MiB is intentionally conservative.
+# Conservative fallback: first 1 MiB must be fully rescued before trusting
+# isoinfo.  Used only when the PVD cannot be parsed from the image stub.
 _ISOINFO_SAFE_BYTES = 1 * 1024 * 1024
 
 # Per-run timestamp of the last isoinfo attempt (monotonic seconds).
@@ -1941,7 +1939,7 @@ def _parse_vts_extents_from_isoinfo(img_path: Path) -> "list[tuple[int, int]] | 
     try:
         result = subprocess.run(
             ["isoinfo", "-l", "-i", str(img_path)],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, timeout=30,
         )
         if result.returncode != 0:
             return None
@@ -2020,19 +2018,120 @@ def _analyze_main_title_loss(map_path: Path, img_path: Path) -> "int | None":
 
 
 def _filesystem_area_finished(map_path: Path, threshold: int = _ISOINFO_SAFE_BYTES) -> bool:
-    """Return True when no non-finished extents exist in [0, threshold) of the image.
-
-    The ISO9660/UDF volume descriptors and directory tree live in the first
-    _ISOINFO_SAFE_BYTES of the image.  isoinfo may succeed even when parts of
-    this area are still unread or bad; in that case it can silently return
-    incomplete or wrong VOB extents.  Only proceed when this area is clean.
-    """
+    """Conservative fallback: return True when [0, threshold) has no non-finished extents."""
     extents = _parse_mapfile_unread_extents(map_path)
     if extents is None:
-        return False  # mapfile unreadable or missing
+        return False
     for start, _end in extents:
         if start < threshold:
             return False
+    return True
+
+
+def _isoinfo_deps_finished(map_path: Path, img_path: Path) -> bool:
+    """Return True when the sectors that isoinfo depends on are all finished.
+
+    Checks the primary volume descriptor area (sector 16 to terminator), the
+    L-path table, the root directory extent, and the VIDEO_TS directory extent —
+    all taken from the PVD and root directory of the image.  This is more precise
+    than the 1 MiB gate: a disc whose directory records are in sectors 16–30 but
+    has unread sectors in the 192–511 range (still within 1 MiB) will correctly
+    return True here.
+
+    Falls back to _filesystem_area_finished if the PVD cannot be parsed (e.g. the
+    image is a small stub used in tests).
+    """
+    import struct as _struct
+
+    _S = 2048
+
+    unread = _parse_mapfile_unread_extents(map_path)
+    if unread is None:
+        return False
+    if not unread:
+        return True
+
+    def _ok(start_byte: int, length: int) -> bool:
+        end = start_byte + max(length, _S)
+        for u_s, u_e in unread:
+            if u_s < end and u_e > start_byte:
+                return False
+        return True
+
+    def _lba_ok(lba: int, length: int = _S) -> bool:
+        return _ok(lba * _S, length)
+
+    # Sector 16 (PVD) must be finished before we try to read it.
+    if not _lba_ok(16):
+        return False
+
+    try:
+        with open(img_path, "rb") as _f:
+            _f.seek(16 * _S)
+            pvd = _f.read(_S)
+    except OSError:
+        return _filesystem_area_finished(map_path)
+
+    if len(pvd) < _S or pvd[1:6] != b"CD001" or pvd[0] not in (1, 2):
+        # Image is a stub or not yet written — fall back to conservative check.
+        return _filesystem_area_finished(map_path)
+
+    # Check descriptor sectors 16 to the terminator (type 255), max sector 32.
+    for lba in range(17, 33):
+        if not _lba_ok(lba):
+            return False
+        try:
+            with open(img_path, "rb") as _f:
+                _f.seek(lba * _S)
+                desc_type = _f.read(1)
+        except OSError:
+            return False
+        if desc_type and desc_type[0] == 255:
+            break
+
+    # Path table: size (LE) at PVD offset 132; LBA (LE) at offset 140.
+    pt_size = _struct.unpack_from("<I", pvd, 132)[0]
+    pt_lba = _struct.unpack_from("<I", pvd, 140)[0]
+    if pt_lba > 0 and not _lba_ok(pt_lba, max(pt_size, _S)):
+        return False
+
+    # Root directory record embedded in PVD at offset 156.
+    # LBA (LE) at 156+2 = 158; size (LE) at 156+10 = 166.
+    root_lba = _struct.unpack_from("<I", pvd, 158)[0]
+    root_size = _struct.unpack_from("<I", pvd, 166)[0]
+    if not _lba_ok(root_lba, max(root_size, _S)):
+        return False
+
+    # Read root directory to find VIDEO_TS.
+    try:
+        with open(img_path, "rb") as _f:
+            _f.seek(root_lba * _S)
+            root_data = _f.read(max(root_size, _S))
+    except OSError:
+        return False
+
+    pos = 0
+    while pos < len(root_data):
+        rec_len = root_data[pos]
+        if rec_len == 0:
+            pos = ((pos // _S) + 1) * _S
+            if pos >= len(root_data):
+                break
+            continue
+        if pos + rec_len > len(root_data):
+            break
+        name_len = root_data[pos + 32]
+        if name_len > 0 and pos + 33 + name_len <= len(root_data):
+            raw = root_data[pos + 33: pos + 33 + name_len]
+            name = raw.decode("latin-1", errors="replace").split(";")[0].rstrip("\x00")
+            if name == "VIDEO_TS":
+                vts_lba = _struct.unpack_from("<I", root_data, pos + 2)[0]
+                vts_size = _struct.unpack_from("<I", root_data, pos + 10)[0]
+                if not _lba_ok(vts_lba, max(vts_size, _S)):
+                    return False
+                break
+        pos += rec_len
+
     return True
 
 
@@ -2079,15 +2178,14 @@ def _get_or_cache_vts_extents(
     if now - _vts_extents_last_attempt.get(run_id, 0.0) < _VTS_RETRY_INTERVAL:
         return None
 
-    # Only run isoinfo once the filesystem area is fully rescued.
-    if not _filesystem_area_finished(map_path):
-        _vts_extents_last_attempt[run_id] = now
-        return None
-
+    # Run isoinfo; accept the result only when the sectors it depends on are
+    # finished in the mapfile (PVD, path table, root dir, VIDEO_TS dir).
     extents = _parse_vts_extents_from_isoinfo(img_path)
     _vts_extents_last_attempt[run_id] = now
     if extents is None:
-        return None  # isoinfo failed; try again after retry interval
+        return None  # isoinfo failed or not yet ready; retry after interval
+    if not _isoinfo_deps_finished(map_path, img_path):
+        return None  # directory sectors not yet rescued; retry
 
     extents_json = json.dumps(extents)
     sess = session_factory()

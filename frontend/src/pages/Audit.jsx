@@ -99,7 +99,7 @@ function RescueImageCell({ method, rrs }) {
         mainTitle > 0
           ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(mainTitle)} in main title</span>
           : <span style={{ color: "var(--good)" }}> · main title intact</span>
-      ) : isRunning ? <span> · main title: pending</span> : null}
+      ) : isRunning ? <span style={{ color: "var(--text)" }}> · main title: pending</span> : null}
     </span>
   );
 }

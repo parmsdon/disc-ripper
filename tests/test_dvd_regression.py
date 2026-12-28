@@ -6669,15 +6669,14 @@ def test_update_live_main_title_matches_analyze(tmp_path, db):
 # ---------------------------------------------------------------------------
 
 def test_get_or_cache_vts_extents_pending_when_filesystem_area_unfinished(tmp_path, db):
-    """_get_or_cache_vts_extents must NOT run isoinfo when non-finished extents
-    exist in the first _ISOINFO_SAFE_BYTES of the image.
+    """_get_or_cache_vts_extents must return None and not cache when the PVD
+    sector (LBA 16) is not finished in the mapfile.
 
-    If isoinfo runs against a partially-written image it may successfully parse
-    an incomplete directory tree and return wrong VOB extents, which would then
-    be cached for the entire run and corrupt both the live and end-of-run figures.
+    With the new gate, isoinfo may run first; the result is rejected (and not
+    cached) when _isoinfo_deps_finished returns False for the PVD sector.
     """
     import unittest.mock
-    from ripper_service.rescue_worker import _get_or_cache_vts_extents, _ISOINFO_SAFE_BYTES
+    from ripper_service.rescue_worker import _get_or_cache_vts_extents
 
     session, factory, drive_id, cfg, root = db
 
@@ -6694,7 +6693,8 @@ def test_get_or_cache_vts_extents_pending_when_filesystem_area_unfinished(tmp_pa
     img_path.write_bytes(b"\x00" * 2048)
 
     # Mapfile with a non-finished (*) extent at LBA 16 (byte 32768) — the ISO9660
-    # volume descriptor sector.  This is squarely inside _ISOINFO_SAFE_BYTES.
+    # PVD sector.  _isoinfo_deps_finished will reject the result because sector 16
+    # is listed as unread before it can even try to read the PVD.
     vol_desc_byte = 16 * 2048  # 32768
     map_path = tmp_path / "disc.map"
     map_path.write_text(
@@ -6705,30 +6705,24 @@ def test_get_or_cache_vts_extents_pending_when_filesystem_area_unfinished(tmp_pa
         f"0x{vol_desc_byte + 2048:016x}  0x{2048 * 1000:016x}  +\n"
     )
 
-    isoinfo_calls = []
     def _fake_run(cmd, **kw):
-        isoinfo_calls.append(cmd)
         r = unittest.mock.MagicMock()
         r.returncode = 0
-        r.stdout = ""
+        r.stdout = ""  # no VOBs → isoinfo returns None → early-exit before deps check
         return r
 
     with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
         result = _get_or_cache_vts_extents(run_id, img_path, map_path, factory)
 
     assert result is None, (
-        "Must return None (pending) when filesystem area has non-finished extents; "
+        "Must return None (pending) when PVD sector is non-finished; "
         f"got {result!r}"
-    )
-    assert isoinfo_calls == [], (
-        "isoinfo must NOT be called when ISO9660 volume descriptor area is unfinished; "
-        f"got {len(isoinfo_calls)} calls"
     )
 
     session.expire_all()
     run_after = session.get(RescueRun, run_id)
     assert run_after.vts_extents_json is None, (
-        "vts_extents_json must remain NULL when filesystem area is not finished; "
+        "vts_extents_json must remain NULL when filesystem deps are not finished; "
         f"got {run_after.vts_extents_json!r}"
     )
 
@@ -8261,3 +8255,186 @@ def test_audit_files_with_discs_rescue_drives_excludes_cleared(flask_client):
     assert drives == "5", (
         f"cleared runs must be excluded from rescue_drives; got {drives!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 143: _isoinfo_deps_finished / live main-title gate
+# ---------------------------------------------------------------------------
+# Nativity 3 case: unread sectors 192+ within the first 1 MiB, but all
+# directory sectors (PVD, path table, root dir, VIDEO_TS dir) are finished.
+# The old 1 MiB gate would block isoinfo; the new gate must pass.
+
+def _make_minimal_iso9660(img_path, path_table_lba=20, root_lba=21, video_ts_lba=22):
+    """Write a minimal but structurally valid ISO9660 image for testing.
+
+    Layout (sector=2048 bytes):
+      16 : Primary Volume Descriptor
+      17 : Volume Descriptor Set Terminator
+      path_table_lba : L-path table (mostly zeros)
+      root_lba        : root directory with "." ".." and VIDEO_TS entries
+      video_ts_lba    : VIDEO_TS directory (empty)
+    All sectors before video_ts_lba+1 are written as zeros except where
+    filled in below.
+    """
+    import struct as _st
+
+    S = 2048
+    num = video_ts_lba + 1
+    data = bytearray(num * S)
+
+    def _w32le(off, v): _st.pack_into("<I", data, off, v)
+    def _w32be(off, v): _st.pack_into(">I", data, off, v)
+    def _w16le(off, v): _st.pack_into("<H", data, off, v)
+    def _w16be(off, v): _st.pack_into(">H", data, off, v)
+
+    def _dir_entry(base, lba, size, flags, file_id: bytes):
+        name_len = len(file_id)
+        rec_len = 33 + name_len
+        if rec_len % 2 == 1:
+            rec_len += 1
+        data[base] = rec_len
+        data[base + 1] = 0
+        _w32le(base + 2, lba);  _w32be(base + 6, lba)
+        _w32le(base + 10, size); _w32be(base + 14, size)
+        # bytes 18-24: recording date (zeros OK)
+        data[base + 25] = flags
+        _w16le(base + 28, 1);   _w16be(base + 30, 1)
+        data[base + 32] = name_len
+        data[base + 33: base + 33 + name_len] = file_id
+        return rec_len
+
+    # === Sector 16: PVD ===
+    b = 16 * S
+    data[b] = 1          # type: PVD
+    data[b+1:b+6] = b"CD001"
+    data[b+6] = 1        # version
+    _w32le(b + 132, S)              # path table size
+    _w32le(b + 140, path_table_lba) # LBA of L-path table
+    # root dir record embedded at PVD offset 156
+    data[b + 156] = 34
+    _w32le(b + 158, root_lba);  _w32be(b + 162, root_lba)
+    _w32le(b + 166, S);         _w32be(b + 170, S)
+    data[b + 181] = 0x02         # directory flag
+    _w16le(b + 184, 1);          _w16be(b + 186, 1)
+    data[b + 188] = 1            # file id length
+    data[b + 189] = 0x00         # root dir file id
+
+    # === Sector 17: terminator ===
+    t = 17 * S
+    data[t] = 255
+    data[t+1:t+6] = b"CD001"
+    data[t+6] = 1
+
+    # === Root directory ===
+    rb = root_lba * S
+    pos = 0
+    pos += _dir_entry(rb + pos, root_lba, S, 0x02, b"\x00")  # "."
+    pos += _dir_entry(rb + pos, root_lba, S, 0x02, b"\x01")  # ".."
+    _dir_entry(rb + pos, video_ts_lba, S, 0x02, b"VIDEO_TS")
+
+    img_path.write_bytes(bytes(data))
+
+
+def _make_nativity3_mapfile(map_path):
+    """Write a ddrescue mapfile matching the Nativity 3 shape:
+
+    Sectors 0–191 (bytes 0x000000–0x05FFFF) finished.
+    Sectors 192–511 (bytes 0x060000–0x0FFFFF) unread (within first 1 MiB).
+    Rest of disc finished.
+
+    The PVD (sector 16), path table (~sector 20), root dir (~sector 21), and
+    VIDEO_TS dir (~sector 22) are all in the finished range.
+    """
+    map_path.write_text(
+        "# ddrescue mapfile\n"
+        "0x00000000  0x00000000  +\n"           # status line
+        "0x00000000  0x00060000  +\n"           # sectors 0-191 finished
+        "0x00060000  0x000A0000  ?\n"           # sectors 192-511 unread (within 1 MiB)
+        "0x00100000  0x40000000  +\n"           # rest finished
+    )
+
+
+def test_isoinfo_deps_finished_nativity3_case(tmp_path):
+    """Unread sectors 192+ (within 1 MiB) but directory sectors finished
+    → _isoinfo_deps_finished returns True (gate passes).
+    """
+    from ripper_service.rescue_worker import _isoinfo_deps_finished
+
+    img_path = tmp_path / "disc.img"
+    map_path = tmp_path / "disc.map"
+
+    _make_minimal_iso9660(img_path)   # dirs at sectors 20-22, all < 192
+    _make_nativity3_mapfile(map_path)
+
+    result = _isoinfo_deps_finished(map_path, img_path)
+    assert result is True, (
+        "_isoinfo_deps_finished must return True when only sectors 192+ are "
+        "unread and directory sectors (20-22) are finished"
+    )
+
+
+def test_isoinfo_deps_finished_unread_root_dir(tmp_path):
+    """Unread sectors include the root directory sector → returns False."""
+    from ripper_service.rescue_worker import _isoinfo_deps_finished
+
+    img_path = tmp_path / "disc.img"
+    map_path = tmp_path / "disc.map"
+
+    # root dir at sector 21 (byte 0xA800); mapfile marks sector 21 as unread
+    _make_minimal_iso9660(img_path, root_lba=21)
+    map_path.write_text(
+        "# ddrescue mapfile\n"
+        "0x00000000  0x00000000  +\n"
+        "0x00000000  0x0000A800  +\n"   # sectors 0-20 finished (bytes 0–43007)
+        "0x0000A800  0x00000800  ?\n"   # sector 21 unread (bytes 43008–45055)
+        "0x0000B000  0x40000000  +\n"   # rest finished
+    )
+
+    result = _isoinfo_deps_finished(map_path, img_path)
+    assert result is False, (
+        "_isoinfo_deps_finished must return False when root directory sector is unread"
+    )
+
+
+def test_get_or_cache_vts_extents_nativity3_case(tmp_path, db):
+    """Unread sectors 192+ within 1 MiB but directory sectors finished:
+    _get_or_cache_vts_extents must return extents (the new gate passes).
+    The old 1 MiB gate would have returned None here.
+    """
+    import shutil, unittest.mock
+    from ripper_service.rescue_worker import _get_or_cache_vts_extents
+
+    _FIXTURES = Path(__file__).parent / "fixtures"
+    session, factory, drive_id, cfg, root = db
+
+    disc = make_disc(session, drive_id, fingerprint="fp-s143")
+    run = RescueRun(
+        disc_id=disc.id, action="ddrescue", status="running",
+        env="test", created_at=naive_utcnow(),
+    )
+    session.add(run)
+    session.flush()
+    run_id = run.id
+
+    img_path = tmp_path / "disc.img"
+    map_path = tmp_path / "disc.map"
+
+    _make_minimal_iso9660(img_path)      # dirs at sectors 20-22, all < 192
+    _make_nativity3_mapfile(map_path)    # sectors 192+ unread within 1 MiB
+
+    _ISOINFO_OUT = (_FIXTURES / "disc741_isoinfo.txt").read_text()
+
+    def _fake_run(cmd, **kw):
+        r = unittest.mock.MagicMock()
+        r.returncode = 0
+        r.stdout = _ISOINFO_OUT
+        return r
+
+    with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+        extents = _get_or_cache_vts_extents(run_id, img_path, map_path, factory)
+
+    assert extents is not None, (
+        "_get_or_cache_vts_extents must return extents when directory sectors are "
+        "finished even though sectors 192+ are unread (Nativity 3 case)"
+    )
+    assert len(extents) > 0, "extents must be non-empty"

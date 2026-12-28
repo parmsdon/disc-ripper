@@ -156,7 +156,7 @@ function RescueCell({ row }) {
           ? <span style={{ color: "var(--error)" }}> · {fmtBytesShort(mainTitleUnreadable)} in main title</span>
           : <span style={{ color: "var(--good)" }}> · main title intact</span>
       ) : isRunning ? (
-        <span> · main title: pending</span>
+        <span style={{ color: "var(--text)" }}> · main title: pending</span>
       ) : null}
     </span>
   );
