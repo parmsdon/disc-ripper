@@ -862,6 +862,17 @@ def run_audit():
             if _m:
                 _drive_nums.add(int(_m.group(1)))
         rescue_drives = "".join(str(n) for n in sorted(_drive_nums)) or None
+        # Last finished rip job outcome — used for Quality label even when
+        # disc.status is not "error" (e.g. stuck at "queued" after a failure).
+        _last_rip_job = session.scalars(
+            select(RipJob)
+            .where(
+                RipJob.disc_id == rf.disc_id,
+                RipJob.status.in_([JobStatus.done, JobStatus.error]),
+            )
+            .order_by(RipJob.created_at.desc())
+            .limit(1)
+        ).first()
         rescue_files_with_discs.append({
             "rf_id": rf.id,
             "disc_id": rf.disc_id,
@@ -869,6 +880,7 @@ def run_audit():
             "disc_rip_method": rf_disc.rip_method,
             "disc_quality": rf_disc.rip_quality,
             "disc_status": rf_disc.status,
+            "last_rip_outcome": _last_rip_job.outcome if _last_rip_job else None,
             "total_bytes": rf.total_bytes,
             "image_bytes": rf.image_bytes,
             "folder": rf.folder,

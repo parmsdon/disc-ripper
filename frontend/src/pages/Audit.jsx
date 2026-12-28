@@ -82,7 +82,8 @@ function discStatusLabel(s) { return DISC_STATUS_LABELS[s] || s || "—"; }
 
 function rescueQualityLabel(r) {
   if (r.disc_quality) return r.disc_quality;
-  return r.disc_status === "error" ? "failed" : "—";
+  if (r.disc_status === "error" || r.last_rip_outcome === "failed") return "failed";
+  return "—";
 }
 
 function RescueImageCell({ method, rrs }) {

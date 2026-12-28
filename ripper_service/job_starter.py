@@ -28,7 +28,14 @@ from common.encode_queue import create_encode_jobs
 from common.models import CDTrack, Disc, DiscStatus, DiscType, Drive, EncodeJob, JobStatus, RescueRun, RipJob, RipQuality, Setting, naive_utcnow
 from ripper_service import active_jobs
 from ripper_service.cd_toc import read_table_of_contents
-from ripper_service.job_rollback import cancel_all_running_jobs, rollback_excess_jobs, rollback_job
+from ripper_service.job_rollback import (
+    _dirty_iso_exists,
+    _restore_disc_status,
+    _ripped_or_done,
+    cancel_all_running_jobs,
+    rollback_excess_jobs,
+    rollback_job,
+)
 from ripper_service.log_writer import write_log_event
 from ripper_service.region_patcher import patch_region_if_needed
 from ripper_service.disc_id import compute_dvd_id
@@ -244,6 +251,47 @@ def _repair_stuck_ripping_discs(session, cfg) -> None:
         session.commit()
 
 
+def _repair_stuck_queued_discs(session, cfg) -> None:
+    """Safety net: find discs stuck at status=queued with drive_id=None and
+    cancel their orphaned queued jobs.
+
+    Covers the case where the ripper service was offline when a disc was
+    physically removed — the ejection poll never fired, so the queued job
+    was never cancelled and the disc remains at queued indefinitely.
+    """
+    datastore_root = cfg.get("storage", {}).get("datastore_root")
+    stuck = session.scalars(
+        select(Disc)
+        .where(
+            Disc.status == DiscStatus.queued,
+            Disc.drive_id.is_(None),
+            select(RipJob.id).where(
+                RipJob.disc_id == Disc.id,
+                RipJob.status == JobStatus.queued,
+            ).correlate(Disc).exists(),
+        )
+    ).all()
+    for disc in stuck:
+        queued_jobs = session.scalars(
+            select(RipJob).where(
+                RipJob.disc_id == disc.id,
+                RipJob.status == JobStatus.queued,
+            )
+        ).all()
+        for job in queued_jobs:
+            job.status = JobStatus.cancelled
+            job.outcome = "cancelled"
+            job.error_message = "Disc not in any drive at service startup; cancelling orphaned job"
+        _restore_disc_status(session, disc, datastore_root)
+        logger.warning(
+            "Safety net (queued): disc #%s (%s) stuck at queued with no drive — "
+            "cancelled %d job(s), restored to %s",
+            disc.id, disc.disc_fingerprint, len(queued_jobs), disc.status.value,
+        )
+    if stuck:
+        session.commit()
+
+
 def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
     global _drain_logged
     now = naive_utcnow()
@@ -302,6 +350,7 @@ def start_eligible_rip_jobs(session, cfg: dict, session_factory) -> None:
         return  # never start new jobs while draining
 
     _drain_logged = False  # reset when not draining (drain was cleared externally)
+    _repair_stuck_queued_discs(session, cfg)
 
     active_count = _count_running(session)
     if active_count > max_rippers:
@@ -1260,76 +1309,6 @@ def _get_installed_rip_job(session, disc):
         .order_by(RipJob.created_at.desc())
         .limit(1)
     ).first()
-
-
-def _dirty_iso_exists(disc, datastore_root: str) -> bool:
-    """Return True if the disc's ISO file is present on disk."""
-    disc_label = disc.volume_label or f"disc_{disc.id}"
-    from pathlib import Path as _Path
-    iso_path = _Path(datastore_root) / disc.raw_path / f"{disc_label}.iso"
-    return iso_path.is_file()
-
-
-def _restore_disc_status(session, disc, datastore_root: str | None = None) -> None:
-    """Set disc.status after a failed rip, keeping any usable prior result.
-
-    DVD: prior ISO file still on disk → ripped/done (depending on encode state).
-    CD: at least one good/imperfect track → ripped/done.
-    Fallback: infer from the most recent completed rip job.
-
-    Preserves DiscStatus.done: if all existing encode jobs are in a terminal-good
-    state (done), the disc was fully encoded before the re-rip attempt and must
-    return to done — not ripped — so encoding is not re-triggered.
-
-    Used by _fail_job, _fail_cd_job, and _repair_stuck_ripping_discs.
-    """
-    if disc.type == DiscType.dvd:
-        if (disc.rip_quality in ("clean", "dirty", "rescued")
-                and disc.raw_path is not None
-                and datastore_root is not None
-                and _dirty_iso_exists(disc, datastore_root)):
-            disc.status = _ripped_or_done(session, disc)
-            return
-
-    if disc.type == DiscType.cd:
-        has_usable = any(
-            t.rip_quality in (RipQuality.good, RipQuality.imperfect)
-            for t in disc.tracks
-        )
-        if has_usable:
-            disc.status = _ripped_or_done(session, disc)
-            return
-
-    last_done = session.scalars(
-        select(RipJob)
-        .where(
-            RipJob.disc_id == disc.id,
-            RipJob.status.in_([JobStatus.done, JobStatus.error]),
-        )
-        .order_by(RipJob.created_at.desc())
-        .limit(1)
-    ).first()
-    if last_done is not None:
-        disc.status = (
-            _ripped_or_done(session, disc)
-            if last_done.outcome in ("clean", "dirty")
-            else DiscStatus.error
-        )
-    else:
-        disc.status = DiscStatus.cancelled
-
-
-def _ripped_or_done(session, disc) -> DiscStatus:
-    """Return DiscStatus.done if all encode jobs for the disc are complete,
-    DiscStatus.ripped otherwise.  Prevents a failed re-rip from resetting a
-    fully-encoded disc back to ripped and triggering duplicate encode jobs.
-    """
-    encode_jobs = session.scalars(
-        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
-    ).all()
-    if encode_jobs and all(ej.status == JobStatus.done for ej in encode_jobs):
-        return DiscStatus.done
-    return DiscStatus.ripped
 
 
 def _fail_job(

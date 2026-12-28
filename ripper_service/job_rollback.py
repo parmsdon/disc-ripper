@@ -15,13 +15,75 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from common.models import DiscStatus, JobStatus, RipJob
+from common.models import CDTrack, Disc, DiscStatus, DiscType, EncodeJob, JobStatus, RipJob, RipQuality
 from ripper_service import active_jobs
 
 logger = logging.getLogger(__name__)
 
 _TERMINATE_TIMEOUT_SECONDS = 5
 _KILL_TIMEOUT_SECONDS = 5
+
+
+def _dirty_iso_exists(disc, datastore_root: str) -> bool:
+    """Return True if the disc's ISO file is present on disk."""
+    disc_label = disc.volume_label or f"disc_{disc.id}"
+    iso_path = Path(datastore_root) / disc.raw_path / f"{disc_label}.iso"
+    return iso_path.is_file()
+
+
+def _ripped_or_done(session, disc) -> DiscStatus:
+    """Return DiscStatus.done if all encode jobs for the disc are complete,
+    DiscStatus.ripped otherwise.
+    """
+    encode_jobs = session.scalars(
+        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
+    ).all()
+    if encode_jobs and all(ej.status == JobStatus.done for ej in encode_jobs):
+        return DiscStatus.done
+    return DiscStatus.ripped
+
+
+def _restore_disc_status(session, disc, datastore_root: str | None = None) -> None:
+    """Set disc.status after a cancelled or failed rip, keeping any usable prior result.
+
+    DVD: prior ISO file still on disk → ripped/done.
+    CD: at least one good/imperfect track → ripped/done.
+    Fallback: infer from the most recent completed rip job.
+    """
+    if disc.type == DiscType.dvd:
+        if (disc.rip_quality in ("clean", "dirty", "rescued")
+                and disc.raw_path is not None
+                and datastore_root is not None
+                and _dirty_iso_exists(disc, datastore_root)):
+            disc.status = _ripped_or_done(session, disc)
+            return
+
+    if disc.type == DiscType.cd:
+        has_usable = any(
+            t.rip_quality in (RipQuality.good, RipQuality.imperfect)
+            for t in disc.tracks
+        )
+        if has_usable:
+            disc.status = _ripped_or_done(session, disc)
+            return
+
+    last_done = session.scalars(
+        select(RipJob)
+        .where(
+            RipJob.disc_id == disc.id,
+            RipJob.status.in_([JobStatus.done, JobStatus.error]),
+        )
+        .order_by(RipJob.created_at.desc())
+        .limit(1)
+    ).first()
+    if last_done is not None:
+        disc.status = (
+            _ripped_or_done(session, disc)
+            if last_done.outcome in ("clean", "dirty")
+            else DiscStatus.error
+        )
+    else:
+        disc.status = DiscStatus.cancelled
 
 
 def rollback_job(session, rip_job: RipJob, cfg: dict) -> None:
@@ -65,8 +127,8 @@ def _cancel_one_job(session, rip_job: RipJob, cfg: dict) -> None:
     rip_job.error_message = "Stopped by user"
 
     if disc is not None and disc.status in (DiscStatus.queued, DiscStatus.ripping, DiscStatus.building):
-        has_usable_iso = disc.rip_quality in ("clean", "dirty", "rescued") and disc.raw_path
-        disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
+        datastore_root = cfg.get("storage", {}).get("datastore_root")
+        _restore_disc_status(session, disc, datastore_root)
         disc.error_message = None
 
     session.commit()
@@ -125,8 +187,8 @@ def _rollback_one_job(session, rip_job: RipJob, cfg: dict) -> None:
         rip_job.outcome = "cancelled"
         rip_job.error_message = "Disc ejected while ripping; re-insert to retry"
         if disc is not None and disc.status in (DiscStatus.queued, DiscStatus.ripping, DiscStatus.building):
-            has_usable_iso = disc.rip_quality in ("clean", "dirty") and disc.raw_path
-            disc.status = DiscStatus.ripped if has_usable_iso else DiscStatus.cancelled
+            datastore_root = cfg.get("storage", {}).get("datastore_root")
+            _restore_disc_status(session, disc, datastore_root)
 
     session.commit()
 
