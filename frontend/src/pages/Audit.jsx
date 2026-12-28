@@ -80,12 +80,6 @@ function fmtBytesShort(b) {
 const DISC_STATUS_LABELS = { ripped: "Ripped", error: "Failed", cancelled: "Cancelled", protected: "Protected" };
 function discStatusLabel(s) { return DISC_STATUS_LABELS[s] || s || "—"; }
 
-function rescueQualityLabel(r) {
-  if (r.disc_quality) return r.disc_quality;
-  if (r.disc_status === "error" || r.last_rip_outcome === "failed") return "failed";
-  return "—";
-}
-
 function RescueImageCell({ method, rrs }) {
   if (method === "ddrescue") return <span className="catalogue-dim">Installed</span>;
   if (!rrs) return <span className="catalogue-dim">—</span>;
@@ -771,10 +765,9 @@ export default function Audit() {
           count={rescue?.stale_files?.length}
           open={o("rescue-stale")} onToggle={tog("rescue-stale")}
           issueLabel="disc">
-          <IssueTable columns={["Disc", "Quality", "Size", "Action"]}
+          <IssueTable columns={["Disc", "Size", "Action"]}
             rows={(rescue?.stale_files ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
-              rescueQualityLabel(r),
               fmtBytes(r.total_bytes),
               clearingRescueStaleIds.has(r.disc_id)
                 ? <span key="a" className="catalogue-clearing" style={{ opacity: 0.6, fontSize: 12 }}>clearing…</span>
@@ -796,10 +789,9 @@ export default function Audit() {
               {clearingAllRescue ? "Clearing…" : `Clear all rescue files (${fmtBytes((rescue?.files_with_discs ?? []).reduce((s, r) => s + (r.total_bytes ?? 0), 0))})`}
             </button>
           )}>
-          <IssueTable columns={["Disc", "Quality", "Rescue image", "Drives", "Size", "Last run", "Action"]}
+          <IssueTable columns={["Disc", "Rescue image", "Drives", "Size", "Last run", "Action"]}
             rows={(rescue?.files_with_discs ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
-              rescueQualityLabel(r),
               <RescueImageCell key="ri" method={r.disc_rip_method} rrs={r.rescue_run_summary} />,
               r.rescue_drives || "—",
               fmtBytes(r.total_bytes),

@@ -108,7 +108,6 @@ Scenarios:
 118.  keep_best_clean_replaces_dirty             – clean rip always replaces an installed dirty rip
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
-147.  audit_quality_label_queued_disc_last_failed     – Audit Quality shows "failed" for disc whose last rip outcome was failed
 """
 import importlib.util
 import os
@@ -8441,33 +8440,3 @@ def test_get_or_cache_vts_extents_nativity3_case(tmp_path, db):
     assert len(extents) > 0, "extents must be non-empty"
 
 
-# ---------------------------------------------------------------------------
-# Scenario 147: Audit Quality label shows "failed" for disc with failed rip history
-# ---------------------------------------------------------------------------
-
-def test_audit_quality_label_queued_disc_last_failed(flask_client):
-    """Quality label must show 'failed' for a disc stuck at queued whose last
-    finished rip job outcome was 'failed' — not only when disc.status == error.
-    """
-    app, session = _audit_app(flask_client)
-
-    disc, _rf = _make_rescue_disc(
-        session, status=DiscStatus.queued,
-        rip_method=None, rip_quality=None,
-        vol_suffix="K",
-    )
-    # Previous rip job: failed.
-    failed_job = RipJob(disc_id=disc.id, drive_id=None, status=JobStatus.error, outcome="failed")
-    session.add(failed_job)
-    session.flush()
-
-    with app.test_client() as c:
-        resp = c.get("/api/audit/")
-    assert resp.status_code == 200
-    files = resp.get_json()["rescue"]["files_with_discs"]
-    item = next((f for f in files if f["disc_id"] == disc.id), None)
-    assert item is not None
-
-    assert item.get("last_rip_outcome") == "failed", (
-        f"last_rip_outcome must be 'failed'; got {item.get('last_rip_outcome')!r}"
-    )

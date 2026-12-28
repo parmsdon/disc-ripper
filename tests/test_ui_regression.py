@@ -1846,10 +1846,9 @@ def test_audit_datastore_storage_bar_absent_when_null(ui_page, ui_server):
     )
 
 
-def test_audit_stale_files_status_label(ui_page, ui_server):
-    """Stale rescue files table must show 'failed' quality for a disc with null
-    rip_quality and status=error; the Status column has been removed so only
-    the Quality value should be visible.
+def test_audit_stale_files_no_status_or_quality_columns(ui_page, ui_server):
+    """Stale rescue files table must not render Status or Quality columns;
+    the disc title and size must be visible.
     """
     import json
 
@@ -1864,7 +1863,6 @@ def test_audit_stale_files_status_label(ui_page, ui_server):
             "image_bytes": 4_700_000_000, "total_bytes": 4_750_000_000,
         },
     ]
-    # summary counts
     mock_data["summary"]["rescue_issues"] = 1
     mock_data["summary"]["total_issues"] = 1
 
@@ -1876,12 +1874,17 @@ def test_audit_stale_files_status_label(ui_page, ui_server):
     _wait_ready(ui_page)
 
     body_text = ui_page.locator("body").inner_text()
-    assert "failed" in body_text.lower(), (
-        f"stale_files Quality column must show 'failed' for null-quality error disc; body: {body_text[:800]!r}"
+    assert "Some Failed Film" in body_text, (
+        f"disc title must appear in stale_files table; body: {body_text[:800]!r}"
     )
-    # Status column removed — raw status value must not be rendered.
+    # Status column removed — raw "error" status value must not be rendered.
     assert "error" not in body_text, (
         f"raw 'error' status must not appear in stale_files table; body: {body_text[:800]!r}"
+    )
+    # Quality column removed — the stale_files section must have no Quality header.
+    stale_section = ui_page.locator("text=Rescue files no longer needed").locator("..").locator("..")
+    assert stale_section.locator("text=Quality").count() == 0, (
+        "Quality column header must not appear in the stale_files table"
     )
 
 
@@ -2041,39 +2044,3 @@ def test_audit_all_discs_rescue_drives_dash_when_none(ui_page, ui_server):
     )
 
 
-def test_audit_quality_label_queued_disc_last_failed(ui_page, ui_server):
-    """Quality column must show 'failed' for a disc whose disc_status is 'queued'
-    but last_rip_outcome is 'failed' — not only when disc_status == 'error'.
-    """
-    import json
-
-    mock_data = _mock_audit()
-    mock_data["rescue"]["files_with_discs"] = [
-        {
-            "rf_id": 6, "disc_id": 9906,
-            "disc_title": "Stuck At Queued",
-            "disc_rip_method": None,
-            "disc_quality": None,
-            "disc_status": "queued",
-            "last_rip_outcome": "failed",
-            "total_bytes": 4_750_000_000, "image_bytes": 4_700_000_000,
-            "folder": "rescue-9906-stuck",
-            "last_run_at": None, "last_run_action": None, "last_run_status": None,
-            "run_in_progress": False,
-            "rescue_run_summary": None,
-            "rescue_drives": None,
-        },
-    ]
-
-    def _handle_audit(route):
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
-
-    ui_page.route("**/api/audit/**", _handle_audit)
-    _goto(ui_page, "/audit")
-    _wait_ready(ui_page)
-
-    body_text = ui_page.locator("body").inner_text()
-    assert "failed" in body_text.lower(), (
-        f"Quality column must show 'failed' for stuck-queued disc with last_rip_outcome=failed; "
-        f"body: {body_text[:800]!r}"
-    )
