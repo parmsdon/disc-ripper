@@ -108,7 +108,7 @@ Scenarios:
 118.  keep_best_clean_replaces_dirty             – clean rip always replaces an installed dirty rip
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
-148.  v1_collection_auth         – 401/404 auth cases; correct payload for matched disc
+148.  v1_collection_auth         – 401/404 auth cases (no-key=404, missing/wrong-key=401); matched+unmatched included
 149.  v1_collection_grouping     – multi-disc rips of same catalog_id → one entry
 150.  v1_collection_field_types  – year int, discs list of int, tmdb_id only when present
 """
@@ -8506,12 +8506,12 @@ def test_v1_collection_no_key_configured(flask_client):
 
 
 def test_v1_collection_missing_header(flask_client):
-    """Endpoint returns 401 when X-API-Key header is absent."""
-    app, _session = _collection_app(flask_client)
+    """Endpoint returns 401 (not 404) when key IS configured but X-API-Key header is absent."""
+    app, _session = _collection_app(flask_client)  # key IS configured
     with app.test_client() as c:
         resp = c.get("/api/v1/collection/")
     assert resp.status_code == 401, (
-        f"must return 401 when X-API-Key header is missing; got {resp.status_code}"
+        f"must return 401 when key is configured but X-API-Key header is absent; got {resp.status_code}"
     )
 
 
@@ -8542,17 +8542,21 @@ def test_v1_collection_matched_disc_returned(flask_client):
     assert item is not None, "matched disc must appear in collection response"
     assert item["title"] == "Jaws"
     assert item["id"] == 4821
+    assert item["matched"] is True
     assert item["location"] == "#192"
     assert item["discs"] == [192]
 
 
-def test_v1_collection_unmatched_disc_excluded(flask_client):
-    """A disc without a catalog_id must NOT appear in the response."""
+def test_v1_collection_unmatched_disc_included(flask_client):
+    """A disc without a catalog_id must appear in the response as an unmatched
+    entry with id='disc-<id>', matched=False, imdb_id=null, location=null, discs=[].
+    """
     app, session = _collection_app(flask_client)
     unmatched = Disc(
         type=DiscType.dvd,
         status=DiscStatus.ripped,
         catalog_id=None,
+        temp_name="Unknown Film",
         volume_label="NOMATCH",
         name_confirmed=False,
     )
@@ -8561,10 +8565,15 @@ def test_v1_collection_unmatched_disc_excluded(flask_client):
     with app.test_client() as c:
         resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
     assert resp.status_code == 200
-    disc_ids_in_response = {e["id"] for e in resp.get_json()}
-    assert unmatched.id not in disc_ids_in_response, (
-        "unmatched disc (no catalog_id) must not appear in collection"
-    )
+    items = resp.get_json()
+    expected_id = f"disc-{unmatched.id}"
+    item = next((e for e in items if e.get("id") == expected_id), None)
+    assert item is not None, f"unmatched disc must appear with id={expected_id!r}"
+    assert item["matched"] is False
+    assert item["title"] == "Unknown Film"
+    assert item["imdb_id"] is None
+    assert item["location"] is None
+    assert item["discs"] == []
 
 
 # Scenario 149: multi-disc grouping
