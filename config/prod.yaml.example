@@ -93,3 +93,11 @@ dvd:
   # disc is detected as copy-protected, dvdbackup fails, or the rip is dirty.
   # Requires MakeMKV to be installed on the ripper machine (see DEPLOYMENT.md).
   makemkv_fallback: false
+
+# External read-only collection API (GET /api/v1/collection).
+# Set api_key to a long random string to enable the endpoint; leave the section
+# out or set api_key to empty/null to disable it (the endpoint returns 404).
+# Never log or commit this key. Use different keys for dev and prod.
+# Generate a key: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+# external_api:
+#   api_key: "your-secret-key-here"

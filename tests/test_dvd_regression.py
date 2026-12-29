@@ -108,6 +108,9 @@ Scenarios:
 118.  keep_best_clean_replaces_dirty             – clean rip always replaces an installed dirty rip
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
+148.  v1_collection_auth         – 401/404 auth cases; correct payload for matched disc
+149.  v1_collection_grouping     – multi-disc rips of same catalog_id → one entry
+150.  v1_collection_field_types  – year int, discs list of int, tmdb_id only when present
 """
 import importlib.util
 import os
@@ -8439,4 +8442,200 @@ def test_get_or_cache_vts_extents_nativity3_case(tmp_path, db):
     )
     assert len(extents) > 0, "extents must be non-empty"
 
+
+# ---------------------------------------------------------------------------
+# Scenarios 148–150: external collection API (GET /api/v1/collection)
+# ---------------------------------------------------------------------------
+
+_COLLECTION_API_KEY = "test-api-key-abc123"
+
+
+def _collection_app(flask_client, *, api_key=_COLLECTION_API_KEY):
+    """Return a Flask test app wired to the same rolled-back session, with the
+    external_api.api_key set in the config (or absent when api_key is None)."""
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    cfg = dict(cfg_orig)
+    if api_key is not None:
+        cfg["external_api"] = {"api_key": api_key}
+    else:
+        cfg.pop("external_api", None)
+    app.config["DISCRIPPER_CFG"] = cfg
+    return app, session
+
+
+def _make_catalog_disc(session, *, title, year=2000, imdb_id=None,
+                       mymovies_id="9001", collection_number=100,
+                       edition=None, raw_metadata=None, vol_suffix=""):
+    """Create a Catalog entry and a matching DVD Disc row."""
+    cat = Catalog(
+        title=title,
+        year=year,
+        imdb_id=imdb_id,
+        mymovies_id=mymovies_id,
+        collection_number=collection_number,
+        edition=edition,
+        raw_metadata=raw_metadata,
+    )
+    session.add(cat)
+    session.flush()
+    disc = Disc(
+        type=DiscType.dvd,
+        status=DiscStatus.done,
+        catalog_id=cat.id,
+        volume_label=f"DISC{vol_suffix}",
+        name_confirmed=True,
+    )
+    session.add(disc)
+    session.flush()
+    return cat, disc
+
+
+# Scenario 148: auth cases
+def test_v1_collection_no_key_configured(flask_client):
+    """Endpoint returns 404 when no api_key is set in config."""
+    app, _session = _collection_app(flask_client, api_key=None)
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": "whatever"})
+    assert resp.status_code == 404, (
+        f"must return 404 when external_api.api_key not configured; got {resp.status_code}"
+    )
+
+
+def test_v1_collection_missing_header(flask_client):
+    """Endpoint returns 401 when X-API-Key header is absent."""
+    app, _session = _collection_app(flask_client)
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/")
+    assert resp.status_code == 401, (
+        f"must return 401 when X-API-Key header is missing; got {resp.status_code}"
+    )
+
+
+def test_v1_collection_wrong_key(flask_client):
+    """Endpoint returns 401 when the wrong API key is supplied."""
+    app, _session = _collection_app(flask_client)
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": "wrong-key"})
+    assert resp.status_code == 401, (
+        f"must return 401 for a wrong key; got {resp.status_code}"
+    )
+
+
+def test_v1_collection_matched_disc_returned(flask_client):
+    """A disc matched to a My Movies catalog entry appears in the response."""
+    app, session = _collection_app(flask_client)
+    _cat, _disc = _make_catalog_disc(
+        session, title="Jaws", year=1975,
+        imdb_id="tt0073195", mymovies_id="4821",
+        collection_number=192,
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert isinstance(data, list) and len(data) >= 1
+    item = next((e for e in data if e["imdb_id"] == "tt0073195"), None)
+    assert item is not None, "matched disc must appear in collection response"
+    assert item["title"] == "Jaws"
+    assert item["id"] == 4821
+    assert item["location"] == "#192"
+    assert item["discs"] == [192]
+
+
+def test_v1_collection_unmatched_disc_excluded(flask_client):
+    """A disc without a catalog_id must NOT appear in the response."""
+    app, session = _collection_app(flask_client)
+    unmatched = Disc(
+        type=DiscType.dvd,
+        status=DiscStatus.ripped,
+        catalog_id=None,
+        volume_label="NOMATCH",
+        name_confirmed=False,
+    )
+    session.add(unmatched)
+    session.flush()
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
+    assert resp.status_code == 200
+    disc_ids_in_response = {e["id"] for e in resp.get_json()}
+    assert unmatched.id not in disc_ids_in_response, (
+        "unmatched disc (no catalog_id) must not appear in collection"
+    )
+
+
+# Scenario 149: multi-disc grouping
+def test_v1_collection_multi_disc_grouped(flask_client):
+    """Two Disc rows linked to the same Catalog entry → one collection entry."""
+    app, session = _collection_app(flask_client)
+    cat, disc1 = _make_catalog_disc(
+        session, title="LOTR Fellowship", year=2001,
+        imdb_id="tt0120737", mymovies_id="5103",
+        collection_number=748, edition="Extended Edition",
+        vol_suffix="A",
+    )
+    # Second physical disc (re-rip or Disc 2 of set) — same catalog entry.
+    disc2 = Disc(
+        type=DiscType.dvd,
+        status=DiscStatus.done,
+        catalog_id=cat.id,
+        volume_label="LOTRB",
+        name_confirmed=True,
+    )
+    session.add(disc2)
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
+    assert resp.status_code == 200
+    items = [e for e in resp.get_json() if e.get("imdb_id") == "tt0120737"]
+    assert len(items) == 1, (
+        f"two disc rows for the same catalog entry must produce one collection entry; got {len(items)}"
+    )
+    assert items[0]["edition"] == "Extended Edition"
+
+
+# Scenario 150: field types
+def test_v1_collection_field_types(flask_client):
+    """year is int, discs is list of int; tmdb_id included only when in raw_metadata."""
+    app, session = _collection_app(flask_client)
+
+    # Title with tmdb_id in raw_metadata.
+    _cat_with_tmdb, _d1 = _make_catalog_disc(
+        session, title="Aliens", year=1986,
+        imdb_id="tt0090605", mymovies_id="6001",
+        collection_number=55,
+        raw_metadata={"tmdb_id": 679},
+        vol_suffix="X",
+    )
+    # Title without tmdb_id.
+    _cat_no_tmdb, _d2 = _make_catalog_disc(
+        session, title="Zulu", year=1964,
+        imdb_id="tt0058777", mymovies_id="6002",
+        collection_number=99,
+        vol_suffix="Y",
+    )
+
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
+    assert resp.status_code == 200
+    items = {e["imdb_id"]: e for e in resp.get_json()}
+
+    aliens = items["tt0090605"]
+    assert isinstance(aliens["year"], int), "year must be int"
+    assert isinstance(aliens["discs"], list), "discs must be a list"
+    assert aliens["discs"] == [55], "discs must be list of shelf-number ints"
+    assert "tmdb_id" in aliens, "tmdb_id must be present when in raw_metadata"
+    assert aliens["tmdb_id"] == 679
+
+    zulu = items["tt0058777"]
+    assert "tmdb_id" not in zulu, "tmdb_id must be absent when not in raw_metadata"
+
+    # Response sorted by title — Aliens before Zulu.
+    all_items = resp.get_json()
+    titles = [e["title"] for e in all_items if e.get("imdb_id") in ("tt0090605", "tt0058777")]
+    assert titles == sorted(titles, key=str.casefold), "results must be sorted by title"
 
