@@ -109,6 +109,7 @@ Scenarios:
 107.  rescue_new_drive_check_ignores_cleared     – Drive 1 cleared then reused → counted as new drive → -M
 109.  rescue_make_iso_disabled_when_matches_installed – rescued disc: Make ISO disabled when image = installed ISO
 148.  v1_collection_auth         – 401/404 auth cases (no-key=404, missing/wrong-key=401); unmatched excluded
+151.  v1_collection_imdb_norm    – empty/whitespace/tt0000000/tt0+ IMDb IDs normalised to null
 149.  v1_collection_grouping     – multi-disc rips of same catalog_id → one entry
 150.  v1_collection_field_types  – year int, discs list of int, tmdb_id only when present
 """
@@ -8567,6 +8568,56 @@ def test_v1_collection_unmatched_disc_excluded(flask_client):
     )
     assert f"disc-{unmatched.id}" not in ids_in_response, (
         "unmatched disc must not appear under any id form"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 151: IMDb ID normalisation — placeholders → null
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw_imdb,label", [
+    ("",          "empty string"),
+    ("   ",       "whitespace-only"),
+    ("tt0000000", "all-zero tt0000000"),
+    ("tt000",     "shorter all-zero tt000"),
+])
+def test_v1_collection_imdb_placeholder_normalised(flask_client, raw_imdb, label):
+    """Placeholder IMDb values must be returned as null, not forwarded verbatim."""
+    app, session = _collection_app(flask_client)
+    suffix = abs(hash(raw_imdb)) % 10000
+    _make_catalog_disc(
+        session, title=f"PlaceholderFilm{suffix}", year=2000,
+        imdb_id=raw_imdb, mymovies_id=str(70000 + suffix),
+        collection_number=700 + suffix,
+        vol_suffix=str(suffix),
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
+    assert resp.status_code == 200
+    item = next(
+        (e for e in resp.get_json() if str(e["id"]) == str(70000 + suffix)), None
+    )
+    assert item is not None, f"entry must appear for {label!r}"
+    assert item["imdb_id"] is None, (
+        f"imdb_id must be null for {label!r} ({raw_imdb!r}); got {item['imdb_id']!r}"
+    )
+
+
+def test_v1_collection_valid_imdb_preserved(flask_client):
+    """A well-formed IMDb ID must be returned unchanged."""
+    app, session = _collection_app(flask_client)
+    _make_catalog_disc(
+        session, title="Real Film", year=1999,
+        imdb_id="tt0133093", mymovies_id="80001",
+        collection_number=801, vol_suffix="R",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/v1/collection/", headers={"X-API-Key": _COLLECTION_API_KEY})
+    assert resp.status_code == 200
+    item = next((e for e in resp.get_json() if e["id"] == 80001), None)
+    assert item is not None
+    assert item["imdb_id"] == "tt0133093", (
+        f"valid IMDb ID must be preserved; got {item['imdb_id']!r}"
     )
 
 

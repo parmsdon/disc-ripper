@@ -7,6 +7,7 @@ GET /api/v1/collection
 """
 
 import hmac
+import re
 from collections import defaultdict
 
 from flask import Blueprint, current_app, jsonify, request
@@ -14,6 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import joinedload
 
 from common.models import Catalog, Disc, DiscType
+
+_IMDB_PLACEHOLDER = re.compile(r"^tt0+$")
 
 collection_v1_bp = Blueprint("v1_collection", __name__)
 
@@ -62,12 +65,15 @@ def collection():
         else:
             group_id = min(d.id for d in disc_list)
 
+        raw_imdb = (cat.imdb_id or "").strip()
+        imdb_id = None if (not raw_imdb or _IMDB_PLACEHOLDER.match(raw_imdb)) else raw_imdb
+
         entry: dict = {
             "id": group_id,
             "title": cat.title,
             "year": cat.year,
             "type": "movie",
-            "imdb_id": cat.imdb_id,
+            "imdb_id": imdb_id,
             "format": "DVD",
             "location": f"#{cat.collection_number}" if cat.collection_number is not None else None,
             "edition": cat.edition,

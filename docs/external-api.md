@@ -84,7 +84,7 @@ curl -s -H "X-API-Key: your-secret-key-here" \
 | `title` | string | Movie title as stored in My Movies. |
 | `year` | integer \| null | Production year from My Movies. |
 | `type` | string | Always `"movie"` for DVD titles. |
-| `imdb_id` | string \| null | IMDb ID in `tt` format, e.g. `"tt0073195"`. Null if not in My Movies. |
+| `imdb_id` | string \| null | IMDb ID in `tt` format, e.g. `"tt0073195"`. Null if not in My Movies or if the stored value is a placeholder (empty, whitespace-only, or `tt` followed only by zeros such as `tt0000000`). |
 | `tmdb_id` | integer | Only present when a TMDb ID is already held in the catalog. Omitted otherwise. |
 | `format` | string | Always `"DVD"` for the current implementation. |
 | `location` | string \| null | Shelf position formatted as `"#192"`. Null if no shelf number is recorded. |
