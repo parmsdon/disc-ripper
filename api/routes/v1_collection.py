@@ -40,28 +40,23 @@ def collection():
 
     dvd_discs = session.scalars(
         select(Disc)
-        .where(Disc.type == DiscType.dvd)
+        .where(Disc.type == DiscType.dvd, Disc.catalog_id.isnot(None))
         .options(joinedload(Disc.catalog))
     ).all()
 
-    # Split into matched (have a catalog entry) and unmatched.
-    matched_groups: dict[int, list] = defaultdict(list)
-    unmatched_discs: list = []
+    # Group disc rows by catalog_id — all rips of the same My Movies title.
+    groups: dict[int, list] = defaultdict(list)
     for disc in dvd_discs:
-        if disc.catalog_id is not None:
-            matched_groups[disc.catalog_id].append(disc)
-        else:
-            unmatched_discs.append(disc)
+        groups[disc.catalog_id].append(disc)
 
     result = []
-
-    for _catalog_id, disc_list in matched_groups.items():
+    for _catalog_id, disc_list in groups.items():
         cat: Catalog = disc_list[0].catalog
 
         # Stable group id: My Movies numeric title id, else lowest disc id.
         if cat.mymovies_id:
             try:
-                group_id: int | str = int(cat.mymovies_id)
+                group_id = int(cat.mymovies_id)
             except (ValueError, TypeError):
                 group_id = min(d.id for d in disc_list)
         else:
@@ -72,7 +67,6 @@ def collection():
             "title": cat.title,
             "year": cat.year,
             "type": "movie",
-            "matched": True,
             "imdb_id": cat.imdb_id,
             "format": "DVD",
             "location": f"#{cat.collection_number}" if cat.collection_number is not None else None,
@@ -89,20 +83,6 @@ def collection():
                 pass
 
         result.append(entry)
-
-    for disc in unmatched_discs:
-        result.append({
-            "id": f"disc-{disc.id}",
-            "title": disc.temp_name or disc.volume_label,
-            "year": None,
-            "type": "movie",
-            "matched": False,
-            "imdb_id": None,
-            "format": "DVD",
-            "location": None,
-            "edition": None,
-            "discs": [],
-        })
 
     result.sort(key=lambda e: (e["title"] or "").casefold())
     return jsonify(result)

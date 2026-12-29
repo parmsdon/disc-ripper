@@ -29,12 +29,9 @@ Every request must include an API key in the `X-API-Key` header.
 
 ### `GET /api/v1/collection`
 
-Returns the DVD collection as a JSON array, one object per title, sorted
-alphabetically by title.
-
-- **Matched** entries: DVDs linked to a My Movies catalog entry. `"matched": true`.
-- **Unmatched** entries: DVDs not yet matched to My Movies (still physical media).
-  `"matched": false`, `"imdb_id": null`, `"location": null`, `"discs": []`.
+Returns the DVD collection as a JSON array, one object per My Movies title,
+sorted alphabetically by title. Only DVDs matched to a My Movies catalog entry
+are included; unmatched discs are omitted.
 
 #### Request
 
@@ -59,7 +56,6 @@ curl -s -H "X-API-Key: your-secret-key-here" \
     "title": "Jaws",
     "year": 1975,
     "type": "movie",
-    "matched": true,
     "imdb_id": "tt0073195",
     "format": "DVD",
     "location": "#192",
@@ -71,24 +67,11 @@ curl -s -H "X-API-Key: your-secret-key-here" \
     "title": "The Lord of the Rings: The Fellowship of the Ring",
     "year": 2001,
     "type": "movie",
-    "matched": true,
     "imdb_id": "tt0120737",
     "format": "DVD",
     "location": "#748",
     "edition": "Extended Edition",
     "discs": [748]
-  },
-  {
-    "id": "disc-312",
-    "title": "MYSTERY_DISC",
-    "year": null,
-    "type": "movie",
-    "matched": false,
-    "imdb_id": null,
-    "format": "DVD",
-    "location": null,
-    "edition": null,
-    "discs": []
   }
 ]
 ```
@@ -97,17 +80,16 @@ curl -s -H "X-API-Key: your-secret-key-here" \
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `id` | integer or string | Matched: My Movies numeric title ID when available, else lowest internal disc ID. Unmatched: `"disc-<id>"`. |
-| `title` | string \| null | Matched: title from My Movies. Unmatched: working title if assigned, else ISO volume label. |
-| `year` | integer \| null | Production year from My Movies. Always null for unmatched entries. |
-| `type` | string | Always `"movie"`. |
-| `matched` | boolean | `true` if linked to a My Movies catalog entry, `false` otherwise. |
-| `imdb_id` | string \| null | IMDb ID in `tt` format, e.g. `"tt0073195"`. Null if not in My Movies or unmatched. |
-| `tmdb_id` | integer | Only present on matched entries when a TMDb ID is already held in the catalog. Omitted otherwise. |
-| `format` | string | Always `"DVD"`. |
-| `location` | string \| null | Shelf position formatted as `"#192"`. Null for unmatched entries or when no shelf number is recorded. |
-| `edition` | string \| null | Edition text from My Movies, e.g. `"Two-Disc Edition"`. Null for a standard release or unmatched entries. |
-| `discs` | array of integer | Shelf numbers for all physical discs belonging to this title. Empty for unmatched entries or when no shelf number is recorded. |
+| `id` | integer | Stable identifier. The My Movies numeric title ID when available, otherwise the lowest internal disc ID in the group. |
+| `title` | string | Movie title as stored in My Movies. |
+| `year` | integer \| null | Production year from My Movies. |
+| `type` | string | Always `"movie"` for DVD titles. |
+| `imdb_id` | string \| null | IMDb ID in `tt` format, e.g. `"tt0073195"`. Null if not in My Movies. |
+| `tmdb_id` | integer | Only present when a TMDb ID is already held in the catalog. Omitted otherwise. |
+| `format` | string | Always `"DVD"` for the current implementation. |
+| `location` | string \| null | Shelf position formatted as `"#192"`. Null if no shelf number is recorded. |
+| `edition` | string \| null | Edition text from My Movies, e.g. `"Two-Disc Edition"`. Null for a standard release. |
+| `discs` | array of integer | Shelf numbers for all physical discs belonging to this title. Typically one element; empty when no shelf number is recorded. |
 
 #### Error responses
 
