@@ -439,11 +439,13 @@ Run the install script once as the `ripper` user (uses sudo internally for
 ```
 
 The script is idempotent: it skips the build if the target version is already
-installed, copies `~/.MakeMKV/settings.conf` from rimmer if reachable (SSH),
-otherwise writes a minimal one (auto-update disabled) and prints the copy
-command for later.  `settings.conf` lives outside the repo and is never
-committed.  To change the version, edit `MAKEMKV_VERSION` at the top of the
-script.
+installed, installs only missing build deps (checks each with `rpm -q` first),
+copies `~/.MakeMKV/settings.conf` from rimmer if reachable (SSH), otherwise
+writes a minimal one (auto-update disabled) and prints the copy command for
+later.  On build failure the temp dir is left in place for inspection.
+`settings.conf` lives outside the repo and is never committed.  To change the
+version, edit `MAKEMKV_VERSION` at the top of the script (versions on the
+app/encoder and ripper machines need not match).
 
 **/etc/freetds.conf** (My Movies sync):
 

@@ -10,9 +10,10 @@
 #
 # Optional argument: an ISO path to verify against after install.
 #
-# Version to install — must match what is built on rimmer.
+# Version to install. Versions on rimmer and app/encoder machines need not
+# match — each machine tracks whatever version works best for its role.
 # Check rimmer with: makemkvcon -r info disc:9999 2>&1 | grep 'MakeMKV v'
-MAKEMKV_VERSION="2.0.0"
+MAKEMKV_VERSION="2.1.0"
 
 # Host/user to copy settings.conf from (the ripper machine).
 RIMMER_HOST="rimmer"
@@ -23,6 +24,7 @@ set -euo pipefail
 _done() { echo "  [done] $*"; }
 _skip() { echo "  [skip] $*"; }
 _info() { echo "  [info] $*"; }
+_warn() { echo "  [warn] $*"; }
 _step() { echo ""; echo "=== $* ==="; }
 
 # ---------------------------------------------------------------------------
@@ -56,37 +58,80 @@ if command -v makemkvcon &>/dev/null; then
 fi
 
 if [[ "${SKIP_BUILD}" == false ]]; then
-    _info "installing build dependencies"
-    sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config \
-        expat-devel ffmpeg-free-devel openssl-devel zlib-ng-compat-devel
+    # --- build dependencies: install only what is missing ---
+    _info "checking build dependencies"
+    DEPS=(gcc gcc-c++ make pkgconf-pkg-config
+          expat-devel ffmpeg-free-devel openssl-devel zlib-ng-compat-devel)
+    TO_INSTALL=()
+    for pkg in "${DEPS[@]}"; do
+        if rpm -q --quiet "${pkg}" 2>/dev/null; then
+            _skip "  ${pkg} already installed"
+        else
+            _info "  ${pkg} will be installed"
+            TO_INSTALL+=("${pkg}")
+        fi
+    done
+    if [[ "${#TO_INSTALL[@]}" -gt 0 ]]; then
+        sudo dnf install -y --setopt=install_weak_deps=False "${TO_INSTALL[@]}"
+        _done "installed: ${TO_INSTALL[*]}"
+    else
+        _skip "all build dependencies already present"
+    fi
 
+    # --- download ---
     BUILD_DIR=$(mktemp -d /tmp/makemkv_build_XXXXXX)
-    # shellcheck disable=SC2064
-    trap "rm -rf '${BUILD_DIR}'" EXIT
+    _info "build directory: ${BUILD_DIR}"
 
-    _info "downloading sources to ${BUILD_DIR}"
-    wget -q --show-progress \
+    # Keep dir on failure so it can be inspected; clean up only on success.
+    # Trap is set/cleared around the success path at the end of this block.
+
+    OSS_TARBALL="${BUILD_DIR}/makemkv-oss-${MAKEMKV_VERSION}.tar.gz"
+    BIN_TARBALL="${BUILD_DIR}/makemkv-bin-${MAKEMKV_VERSION}.tar.gz"
+
+    _info "downloading sources"
+    curl -fL --progress-bar \
         "https://www.makemkv.com/download/makemkv-oss-${MAKEMKV_VERSION}.tar.gz" \
-        -O "${BUILD_DIR}/makemkv-oss-${MAKEMKV_VERSION}.tar.gz"
-    wget -q --show-progress \
+        -o "${OSS_TARBALL}"
+    curl -fL --progress-bar \
         "https://www.makemkv.com/download/makemkv-bin-${MAKEMKV_VERSION}.tar.gz" \
-        -O "${BUILD_DIR}/makemkv-bin-${MAKEMKV_VERSION}.tar.gz"
+        -o "${BIN_TARBALL}"
 
+    # --- verify archives ---
+    _info "verifying archives"
+    for TARBALL in "${OSS_TARBALL}" "${BIN_TARBALL}"; do
+        FILE_TYPE=$(file -b "${TARBALL}")
+        if ! tar -tzf "${TARBALL}" >/dev/null 2>&1; then
+            _warn "file reports: ${FILE_TYPE}"
+            echo "" >&2
+            echo "ERROR: ${TARBALL} is not a valid gzip archive." >&2
+            echo "  Build directory left for inspection: ${BUILD_DIR}" >&2
+            echo "  Try: file ${TARBALL}" >&2
+            echo "       curl -fLI https://www.makemkv.com/download/$(basename "${TARBALL}")" >&2
+            exit 1
+        fi
+        _done "  $(basename "${TARBALL}"): ${FILE_TYPE}"
+    done
+
+    # --- extract, using directory name from the archive itself ---
     _info "building OSS portion"
-    tar -xf "${BUILD_DIR}/makemkv-oss-${MAKEMKV_VERSION}.tar.gz" -C "${BUILD_DIR}"
-    pushd "${BUILD_DIR}/makemkv-oss-${MAKEMKV_VERSION}" >/dev/null
+    tar -xzf "${OSS_TARBALL}" -C "${BUILD_DIR}"
+    OSS_DIR=$(tar -tzf "${OSS_TARBALL}" | head -1 | cut -d/ -f1)
+    pushd "${BUILD_DIR}/${OSS_DIR}" >/dev/null
     ./configure --disable-gui
     make -j"$(nproc)"
     sudo make install
     popd >/dev/null
 
     _info "building binary blob"
-    tar -xf "${BUILD_DIR}/makemkv-bin-${MAKEMKV_VERSION}.tar.gz" -C "${BUILD_DIR}"
-    pushd "${BUILD_DIR}/makemkv-bin-${MAKEMKV_VERSION}" >/dev/null
+    tar -xzf "${BIN_TARBALL}" -C "${BUILD_DIR}"
+    BIN_DIR=$(tar -tzf "${BIN_TARBALL}" | head -1 | cut -d/ -f1)
+    pushd "${BUILD_DIR}/${BIN_DIR}" >/dev/null
     make -j"$(nproc)"
     sudo make install
     popd >/dev/null
 
+    # Success: clean up build dir.
+    rm -rf "${BUILD_DIR}"
     _done "makemkvcon ${MAKEMKV_VERSION} installed"
 fi
 
