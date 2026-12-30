@@ -5,7 +5,12 @@ plus aggregate stats for the encoder UI header.
 
 from flask import Blueprint, jsonify, request, current_app
 from sqlalchemy import select, func, case, or_
+from sqlalchemy.orm import selectinload
 from common.models import Catalog, EncodeJob, EncodeProfile, JobStatus, Disc, CDTrack, naive_utcnow
+
+# When no status or search filter is active, show all running/queued/error jobs
+# plus this many of the most-recently-completed or superseded ones.
+_COMPLETED_DEFAULT_LIMIT = 200
 
 encode_bp = Blueprint("encode", __name__)
 
@@ -49,7 +54,17 @@ def get_jobs():
     search_term = request.args.get("search", "").strip()
     sort_param = request.args.get("sort", "default")  # "default", "name", "status"
 
-    stmt = select(EncodeJob).join(EncodeProfile, EncodeJob.profile_id == EncodeProfile.id)
+    stmt = (
+        select(EncodeJob)
+        .join(EncodeProfile, EncodeJob.profile_id == EncodeProfile.id)
+        # Eagerly load all three relationships in a single IN batch query each,
+        # eliminating the N+1 lazy SELECT per job.
+        .options(
+            selectinload(EncodeJob.disc),
+            selectinload(EncodeJob.profile),
+            selectinload(EncodeJob.track),
+        )
+    )
 
     if status_filter:
         try:
@@ -91,6 +106,29 @@ def get_jobs():
                     Catalog.title.ilike(q),
                 )
             )
+
+    # Default view (no status filter, no search, no explicit limit): show all
+    # active/error jobs plus the most-recent completed/superseded to bound
+    # response size on large queues without hiding anything searchable.
+    _active = [JobStatus.running, JobStatus.queued, JobStatus.error]
+    _finished = [JobStatus.done, JobStatus.superseded]
+    if not status_filter and not search_term and not limit_str:
+        # Subquery: IDs of the N most-recently-finished jobs (same media filter).
+        cap_sub = select(EncodeJob.id).where(EncodeJob.status.in_(_finished))
+        if media_filter:
+            cap_sub = cap_sub.join(
+                EncodeProfile, EncodeJob.profile_id == EncodeProfile.id
+            ).where(EncodeProfile.media_type == media_filter)
+        cap_sub = cap_sub.order_by(
+            EncodeJob.completed_at.desc().nullslast()
+        ).limit(_COMPLETED_DEFAULT_LIMIT).scalar_subquery()
+
+        stmt = stmt.where(
+            or_(
+                EncodeJob.status.in_(_active),
+                EncodeJob.id.in_(cap_sub),
+            )
+        )
 
     # Apply sort; ORDER BY before LIMIT.
     if sort_param == "name":
