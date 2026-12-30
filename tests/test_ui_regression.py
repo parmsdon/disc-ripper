@@ -2543,7 +2543,7 @@ def test_dvd_encoder_delete_plex_shows_confirm_no_also_deletes(ui_page, ui_serve
     but without an 'Also deletes' line, and uses 'Delete' (not 'Delete all')."""
     import json
 
-    extract_job = _dvd_encode_job_ext(30, "Predator", "done",  1, "DVD Extract")
+    extract_job = _dvd_encode_job_ext(30, "Predator", "running", 1, "DVD Extract")
     plex_job    = _dvd_encode_job_ext(31, "Predator", "error", 2, "DVD Plex")
     iphone_job  = _dvd_encode_job_ext(32, "Predator", "queued", 3, "DVD iPhone")
     all_jobs = [extract_job, plex_job, iphone_job]
@@ -2714,3 +2714,96 @@ def test_cd_encoder_rows_keyed_by_job_id_on_reorder(ui_page, ui_server):
     assert "80" in dark_row.inner_text(), (
         "Dark Side must still show 80% after reorder"
     )
+
+
+# ---------------------------------------------------------------------------
+# UI tests: Delete button for done and superseded jobs
+# ---------------------------------------------------------------------------
+
+def test_dvd_encoder_delete_button_shown_for_done_job(ui_page, ui_server):
+    """Delete button must appear for done jobs (no Retry); running/queued rows
+    must have no action buttons."""
+    import json
+
+    done_job    = _dvd_encode_job(1, "Alien",        status="done")
+    running_job = _dvd_encode_job(2, "Blade Runner", status="running")
+    queued_job  = _dvd_encode_job(3, "Predator",     status="queued")
+
+    ui_page.route("**/api/encode/jobs**", lambda r: _mock_encoder_jobs(r, [done_job, running_job, queued_job]))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    alien_row = ui_page.locator("tr.encoder-job-row", has_text="Alien").first
+    assert alien_row.locator("button", has_text="Delete").count() > 0, (
+        "Delete button must be shown for done job"
+    )
+    assert alien_row.locator("button", has_text="Retry").count() == 0, (
+        "Retry button must not be shown for done job"
+    )
+
+    for name in ("Blade Runner", "Predator"):
+        row = ui_page.locator("tr.encoder-job-row", has_text=name).first
+        assert row.locator("button").count() == 0, (
+            f"No action buttons must appear for {name} (running/queued)"
+        )
+
+
+def test_dvd_encoder_delete_button_shown_for_superseded_job(ui_page, ui_server):
+    """Delete button must appear for superseded jobs (no Retry)."""
+    import json
+
+    superseded_job = _dvd_encode_job(1, "Jaws", status="superseded")
+
+    ui_page.route("**/api/encode/jobs**", lambda r: _mock_encoder_jobs(r, [superseded_job]))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    jaws_row = ui_page.locator("tr.encoder-job-row", has_text="Jaws").first
+    assert jaws_row.locator("button", has_text="Delete").count() > 0, (
+        "Delete button must be shown for superseded job"
+    )
+    assert jaws_row.locator("button", has_text="Retry").count() == 0, (
+        "Retry button must not be shown for superseded job"
+    )
+
+
+def test_dvd_encoder_delete_done_job_shows_confirm_dialog(ui_page, ui_server):
+    """Delete on a done job must show the same confirm dialog (and running-
+    dependent check) as error jobs."""
+    import json
+
+    done_job = _dvd_encode_job_ext(50, "Total Recall", "done", 1, "DVD Extract")
+
+    def _handle_dependents(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps([]))
+
+    delete_called = []
+
+    def _handle_delete(route):
+        delete_called.append(True)
+        route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"deleted": 50, "also_deleted": []}),
+        )
+
+    ui_page.route("**/api/encode/jobs**", lambda r: _mock_encoder_jobs(r, [done_job]))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    ui_page.route("**/api/encode/jobs/50/dependents", _handle_dependents)
+    ui_page.route("**/api/encode/jobs/50", _handle_delete)
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    delete_btn = ui_page.locator("button", has_text="Delete").first
+    delete_btn.wait_for(state="visible", timeout=5000)
+    delete_btn.click()
+
+    # Confirm dialog must appear (same flow as error jobs)
+    ui_page.wait_for_selector(".encoder-delete-confirm", timeout=5000)
+    confirm_btn = ui_page.locator(".encoder-delete-confirm button", has_text="Delete")
+    assert confirm_btn.count() > 0, "Confirm button must appear for done job delete"
+
+    confirm_btn.click()
+    ui_page.wait_for_timeout(500)
+    assert len(delete_called) > 0, "DELETE must be called after confirming"

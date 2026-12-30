@@ -176,7 +176,7 @@ function ActionCell({ job, onRetry, onDelete }) {
   const [errorMsg, setErrorMsg] = useState("");
   const [retryBusy, setRetryBusy] = useState(false);
 
-  if (job.status !== "error" && job.status !== "cancelled") return null;
+  if (job.status === "running" || job.status === "queued") return null;
 
   async function handleRetry() {
     setRetryBusy(true);
@@ -254,11 +254,14 @@ function ActionCell({ job, onRetry, onDelete }) {
   }
 
   const busy = deleteState === "busy";
+  const canRetry = job.status === "error" || job.status === "cancelled";
   return (
     <div className="encoder-action-cell">
-      <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={retryBusy || busy} title="Requeue this job">
-        Retry
-      </button>
+      {canRetry && (
+        <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={retryBusy || busy} title="Requeue this job">
+          Retry
+        </button>
+      )}
       <button className="encode-action-btn delete-btn" onClick={handleDeleteClick} disabled={retryBusy || busy} title="Delete this job">
         Delete
       </button>
@@ -270,7 +273,7 @@ function JobsTable({ jobs, onRetry, onDelete }) {
   if (jobs.length === 0) {
     return <div className="empty-state">No DVD encode jobs yet</div>;
   }
-  const hasActions = jobs.some((j) => j.status === "error" || j.status === "cancelled");
+  const hasActions = jobs.some((j) => j.status !== "running" && j.status !== "queued");
   return (
     <table className="catalogue-table encoder-jobs-table">
       <colgroup>
