@@ -194,12 +194,7 @@ function ActionCell({ job, onRetry, onDelete }) {
         return;
       }
       setDependents(deps);
-      if (deps.length === 0) {
-        setDeleteState("busy");
-        await onDelete(job.id);
-      } else {
-        setDeleteState("confirm");
-      }
+      setDeleteState("confirm");
     } catch (e) {
       setErrorMsg("Failed to load dependents");
       setDeleteState("error");
@@ -245,10 +240,14 @@ function ActionCell({ job, onRetry, onDelete }) {
       .join(", ");
     return (
       <div className="encoder-action-cell encoder-delete-confirm">
-        <span className="encoder-delete-also">Also deletes: {depList}</span>
+        {dependents.length > 0 && (
+          <span className="encoder-delete-also">Also deletes: {depList}</span>
+        )}
         <div className="encoder-delete-buttons">
           <button className="encode-action-btn" onClick={handleCancel}>Cancel</button>
-          <button className="encode-action-btn delete-btn" onClick={handleConfirm}>Delete all</button>
+          <button className="encode-action-btn delete-btn" onClick={handleConfirm}>
+            {dependents.length > 0 ? "Delete all" : "Delete"}
+          </button>
         </div>
       </div>
     );

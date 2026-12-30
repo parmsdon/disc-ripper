@@ -2538,9 +2538,9 @@ def test_dvd_encoder_delete_running_dependent_blocked(ui_page, ui_server):
     )
 
 
-def test_dvd_encoder_delete_plex_no_dialog(ui_page, ui_server):
-    """Delete on a Plex error job (no dependents) skips the confirm dialog
-    and fires DELETE immediately."""
+def test_dvd_encoder_delete_plex_shows_confirm_no_also_deletes(ui_page, ui_server):
+    """Delete on a Plex error job (no dependents) shows the confirm dialog
+    but without an 'Also deletes' line, and uses 'Delete' (not 'Delete all')."""
     import json
 
     extract_job = _dvd_encode_job_ext(30, "Predator", "done",  1, "DVD Extract")
@@ -2577,9 +2577,22 @@ def test_dvd_encoder_delete_plex_no_dialog(ui_page, ui_server):
     delete_btn.wait_for(state="visible", timeout=5000)
     delete_btn.click()
 
-    # No confirm dialog should appear; DELETE fires immediately.
-    ui_page.wait_for_timeout(1000)
-    assert ui_page.locator(".encoder-delete-confirm").count() == 0, (
-        "No confirm dialog when job has no dependents"
+    # Confirm dialog must appear even with no dependents.
+    ui_page.wait_for_selector(".encoder-delete-confirm", timeout=5000)
+
+    # Must NOT show 'Also deletes' when there are no dependents.
+    assert ui_page.locator(".encoder-delete-also").count() == 0, (
+        "'Also deletes' must be absent when there are no dependents"
     )
-    assert len(delete_called) > 0, "DELETE must be called immediately when there are no dependents"
+
+    # Confirm button must say 'Delete', not 'Delete all'.
+    confirm_btn = ui_page.locator(".encoder-delete-confirm button", has_text="Delete")
+    assert confirm_btn.count() > 0, "Confirm button must be visible"
+    assert ui_page.locator(".encoder-delete-confirm button", has_text="Delete all").count() == 0, (
+        "Button must say 'Delete', not 'Delete all', when there are no dependents"
+    )
+
+    # Confirm → DELETE fired.
+    confirm_btn.click()
+    ui_page.wait_for_timeout(500)
+    assert len(delete_called) > 0, "DELETE must be called after confirming"
