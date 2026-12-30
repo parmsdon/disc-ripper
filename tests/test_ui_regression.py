@@ -2044,3 +2044,254 @@ def test_audit_all_discs_rescue_drives_dash_when_none(ui_page, ui_server):
     )
 
 
+# ---------------------------------------------------------------------------
+# Encoder tabs — search and sort controls
+# ---------------------------------------------------------------------------
+
+def _dvd_encode_job(id, disc_name, status="queued"):
+    return {
+        "id": id, "disc_id": id * 10, "disc_temp_name": disc_name,
+        "disc_type": "dvd", "profile_id": 1, "profile_name": "DVD/H.264",
+        "profile_media_type": "dvd", "track_id": None, "track_number": None,
+        "status": status, "progress_percent": None, "progress_stage": None,
+        "eta_seconds": None, "input_path": None, "output_path": None,
+        "created_at": "2026-01-01T00:00:00", "started_at": None,
+        "completed_at": None, "error_message": None,
+    }
+
+
+def _cd_encode_job(id, disc_name, status="queued", track_number=None):
+    return {
+        "id": id, "disc_id": id * 10, "disc_temp_name": disc_name,
+        "disc_type": "cd", "profile_id": 2, "profile_name": "CD/FLAC",
+        "profile_media_type": "cd", "track_id": None, "track_number": track_number,
+        "status": status, "progress_percent": None, "progress_stage": None,
+        "eta_seconds": None, "input_path": None, "output_path": None,
+        "created_at": "2026-01-01T00:00:00", "started_at": None,
+        "completed_at": None, "error_message": None,
+    }
+
+
+def _mock_encoder_jobs(route, all_jobs):
+    """Fulfill an encode/jobs route, filtering server-side by ?search= and ?status=."""
+    import json
+    from urllib.parse import urlparse, parse_qs
+    params = parse_qs(urlparse(route.request.url).query)
+    s = params.get("search", [""])[0].lower()
+    st = params.get("status", [""])[0]
+    jobs = all_jobs
+    if s:
+        jobs = [j for j in jobs if s in (j["disc_temp_name"] or "").lower()]
+    if st:
+        jobs = [j for j in jobs if j["status"] == st]
+    route.fulfill(status=200, content_type="application/json", body=json.dumps(jobs))
+
+
+def _mock_encode_stats(route):
+    import json
+    route.fulfill(status=200, content_type="application/json", body=json.dumps({
+        "dvd": {"queued": 2, "running": 0, "done": 0, "error": 0, "superseded": 0},
+        "cd":  {"queued": 2, "running": 0, "done": 0, "error": 0, "superseded": 0},
+    }))
+
+
+def test_dvd_encoder_search(ui_page, ui_server):
+    """Search box sends search= param and filters results by disc name."""
+    import json
+    all_jobs = [_dvd_encode_job(1, "Jaws"), _dvd_encode_job(2, "Citizen Kane")]
+    captured = []
+
+    def _handle(route):
+        captured.append(route.request.url)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    body = ui_page.locator("body").inner_text()
+    assert "Jaws" in body, "Both jobs visible before search"
+    assert "Citizen Kane" in body
+
+    # Type search term — wait for 300ms debounce to fire.
+    ui_page.locator("input.catalog-search-input").first.fill("Jaws")
+    ui_page.wait_for_timeout(450)
+
+    body = ui_page.locator("body").inner_text()
+    assert "Jaws" in body, "Matching job still visible after search"
+    assert "Citizen Kane" not in body, "Non-matching job filtered out after search"
+
+    # At least one request must have carried the search param.
+    search_reqs = [u for u in captured if "search=" in u]
+    assert search_reqs, "No request with search= param was sent"
+    assert any("search=Jaws" in u or "search=jaws" in u for u in search_reqs), (
+        f"Expected search=Jaws in a request URL; got: {search_reqs}"
+    )
+
+
+def test_dvd_encoder_sort_buttons(ui_page, ui_server):
+    """Sort buttons send sort= param and 'Sort: Default' is active on load."""
+    import json
+    all_jobs = [_dvd_encode_job(1, "Zulu"), _dvd_encode_job(2, "Alien")]
+    captured = []
+
+    def _handle(route):
+        captured.append(route.request.url)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    # Default sort button is active on load.
+    default_btn = ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Default')")
+    assert "active" in (default_btn.first.get_attribute("class") or ""), (
+        "Sort: Default button must be active on load"
+    )
+
+    # Click Sort: Name — verify sort=name in next request.
+    ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Name')").first.click()
+    ui_page.wait_for_timeout(450)
+
+    name_reqs = [u for u in captured if "sort=name" in u]
+    assert name_reqs, f"No request with sort=name; captured: {captured}"
+
+    # Click Sort: Status.
+    ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Status')").first.click()
+    ui_page.wait_for_timeout(450)
+
+    status_reqs = [u for u in captured if "sort=status" in u]
+    assert status_reqs, f"No request with sort=status; captured: {captured}"
+
+
+def test_dvd_encoder_combined_search_and_status(ui_page, ui_server):
+    """Search and status filter both appear in the request when combined."""
+    import json
+    all_jobs = [
+        _dvd_encode_job(1, "Jaws", status="queued"),
+        _dvd_encode_job(2, "Jaws II", status="done"),
+        _dvd_encode_job(3, "Alien", status="queued"),
+    ]
+    captured = []
+
+    def _handle(route):
+        captured.append(route.request.url)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    # Apply status filter.
+    _click_filter(ui_page, "Queued")
+
+    # Then type search.
+    ui_page.locator("input.catalog-search-input").first.fill("Jaws")
+    ui_page.wait_for_timeout(450)
+
+    combined = [u for u in captured if "search=" in u and "status=" in u]
+    assert combined, (
+        f"Expected a request with both search= and status=; got: {captured}"
+    )
+    last = combined[-1]
+    assert "search=Jaws" in last or "search=jaws" in last, last
+    assert "status=queued" in last, last
+
+
+def test_dvd_encoder_entry_count(ui_page, ui_server):
+    """'Showing N entries' count reflects the number of jobs returned."""
+    import json
+    all_jobs = [_dvd_encode_job(1, "Film A"), _dvd_encode_job(2, "Film B"), _dvd_encode_job(3, "Film C")]
+
+    ui_page.route("**/api/encode/jobs**", lambda r: _mock_encoder_jobs(r, all_jobs))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    body = ui_page.locator("body").inner_text()
+    assert "Showing 3 entries" in body, (
+        f"Expected 'Showing 3 entries'; body excerpt: {body[:400]!r}"
+    )
+
+
+def test_cd_encoder_search(ui_page, ui_server):
+    """CD Encoders search box sends search= param and filters results."""
+    import json
+    all_jobs = [_cd_encode_job(1, "Kind of Blue"), _cd_encode_job(2, "Dark Side of the Moon")]
+    captured = []
+
+    def _handle(route):
+        captured.append(route.request.url)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/cd-encoders")
+
+    body = ui_page.locator("body").inner_text()
+    assert "Kind of Blue" in body
+    assert "Dark Side" in body
+
+    ui_page.locator("input.catalog-search-input").first.fill("Kind")
+    ui_page.wait_for_timeout(450)
+
+    body = ui_page.locator("body").inner_text()
+    assert "Kind of Blue" in body
+    assert "Dark Side" not in body
+
+    search_reqs = [u for u in captured if "search=" in u]
+    assert search_reqs, "No request with search= param"
+    assert any("search=Kind" in u or "search=kind" in u for u in search_reqs), search_reqs
+
+
+def test_cd_encoder_sort_buttons(ui_page, ui_server):
+    """CD Encoders sort buttons send sort= param."""
+    import json
+    all_jobs = [_cd_encode_job(1, "Zappa"), _cd_encode_job(2, "ABBA")]
+    captured = []
+
+    def _handle(route):
+        captured.append(route.request.url)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/cd-encoders")
+
+    ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Name')").first.click()
+    ui_page.wait_for_timeout(450)
+    assert any("sort=name" in u for u in captured), f"No sort=name in requests: {captured}"
+
+    ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Status')").first.click()
+    ui_page.wait_for_timeout(450)
+    assert any("sort=status" in u for u in captured), f"No sort=status in requests: {captured}"
+
+
+def test_cd_encoder_combined_search_and_status(ui_page, ui_server):
+    """CD Encoders: search and status filter combine in the request."""
+    import json
+    all_jobs = [
+        _cd_encode_job(1, "Miles Davis", status="queued"),
+        _cd_encode_job(2, "Miles Davis Live", status="done"),
+        _cd_encode_job(3, "John Coltrane", status="queued"),
+    ]
+    captured = []
+
+    def _handle(route):
+        captured.append(route.request.url)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/cd-encoders")
+
+    _click_filter(ui_page, "Queued")
+    ui_page.locator("input.catalog-search-input").first.fill("Miles")
+    ui_page.wait_for_timeout(450)
+
+    combined = [u for u in captured if "search=" in u and "status=" in u]
+    assert combined, f"Expected request with both search= and status=; got: {captured}"
+    last = combined[-1]
+    assert "search=Miles" in last or "search=miles" in last, last
+    assert "status=queued" in last, last
+
+

@@ -4,8 +4,8 @@ plus aggregate stats for the encoder UI header.
 """
 
 from flask import Blueprint, jsonify, request, current_app
-from sqlalchemy import select, func, case
-from common.models import EncodeJob, EncodeProfile, JobStatus, Disc, CDTrack, naive_utcnow
+from sqlalchemy import select, func, case, or_
+from common.models import Catalog, EncodeJob, EncodeProfile, JobStatus, Disc, CDTrack, naive_utcnow
 
 encode_bp = Blueprint("encode", __name__)
 
@@ -46,6 +46,8 @@ def get_jobs():
     media_filter = request.args.get("media_type")
     disc_id_str = request.args.get("disc_id")
     limit_str = request.args.get("limit")
+    search_term = request.args.get("search", "").strip()
+    sort_param = request.args.get("sort", "default")  # "default", "name", "status"
 
     stmt = select(EncodeJob).join(EncodeProfile, EncodeJob.profile_id == EncodeProfile.id)
 
@@ -64,19 +66,59 @@ def get_jobs():
         except ValueError:
             return jsonify({"error": "disc_id must be an integer"}), 400
 
-    # running (started_at ASC) → queued (created_at ASC) → done/error (completed_at DESC)
-    stmt = stmt.order_by(
-        case(
-            (EncodeJob.status == JobStatus.running, 1),
-            (EncodeJob.status == JobStatus.queued, 2),
-            else_=3,
-        ),
-        case((EncodeJob.status == JobStatus.running, EncodeJob.started_at)).asc(),
-        case((EncodeJob.status == JobStatus.queued, EncodeJob.created_at)).asc(),
-        case(
-            (EncodeJob.status.notin_([JobStatus.running, JobStatus.queued]), EncodeJob.completed_at)
-        ).desc().nullslast(),
-    )
+    # Join Disc when needed for search or name sort.
+    if search_term or sort_param == "name":
+        stmt = stmt.outerjoin(Disc, EncodeJob.disc_id == Disc.id)
+
+    if search_term:
+        q = f"%{search_term}%"
+        if media_filter == "cd":
+            stmt = stmt.outerjoin(CDTrack, EncodeJob.track_id == CDTrack.id)
+            stmt = stmt.where(
+                or_(
+                    Disc.temp_name.ilike(q),
+                    Disc.album_title.ilike(q),
+                    Disc.album_artist.ilike(q),
+                    CDTrack.title.ilike(q),
+                )
+            )
+        else:
+            # DVD or unfiltered: search disc name + My Movies title.
+            stmt = stmt.outerjoin(Catalog, Disc.catalog_id == Catalog.id)
+            stmt = stmt.where(
+                or_(
+                    Disc.temp_name.ilike(q),
+                    Catalog.title.ilike(q),
+                )
+            )
+
+    # Apply sort; ORDER BY before LIMIT.
+    if sort_param == "name":
+        stmt = stmt.order_by(Disc.temp_name.asc().nullslast())
+    elif sort_param == "status":
+        stmt = stmt.order_by(
+            case(
+                (EncodeJob.status == JobStatus.running, 1),
+                (EncodeJob.status == JobStatus.queued, 2),
+                (EncodeJob.status == JobStatus.error, 3),
+                else_=4,
+            ),
+            EncodeJob.created_at.desc(),
+        )
+    else:
+        # running (started_at ASC) → queued (created_at ASC) → done/error (completed_at DESC)
+        stmt = stmt.order_by(
+            case(
+                (EncodeJob.status == JobStatus.running, 1),
+                (EncodeJob.status == JobStatus.queued, 2),
+                else_=3,
+            ),
+            case((EncodeJob.status == JobStatus.running, EncodeJob.started_at)).asc(),
+            case((EncodeJob.status == JobStatus.queued, EncodeJob.created_at)).asc(),
+            case(
+                (EncodeJob.status.notin_([JobStatus.running, JobStatus.queued]), EncodeJob.completed_at)
+            ).desc().nullslast(),
+        )
 
     if limit_str:
         try:

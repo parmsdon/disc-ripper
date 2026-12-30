@@ -1,5 +1,8 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import { api } from "../api/client";
+
+const SEARCH_DEBOUNCE_MS = 300;
+const SORT_OPTIONS = [["default", "Sort: Default"], ["name", "Sort: Name"], ["status", "Sort: Status"]];
 
 const STATUS_FILTERS = ["all", "running", "queued", "done", "error"];
 const STATUS_LABEL = { all: "All", running: "Running", queued: "Queued", done: "Complete", error: "Error" };
@@ -188,13 +191,28 @@ export default function CdEncoders() {
   const [savingMax, setSavingMax] = useState(false);
   const [maxCooldown, setMaxCooldown] = useState(false);
   const [statusFilter, setStatusFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState("default");
+
+  // Refs let fetchJobs read the latest search/sort without restarting the poll interval.
+  const statusFilterRef = useRef(statusFilter);
+  const searchRef = useRef(search);
+  const sortRef = useRef(sort);
+  useEffect(() => { statusFilterRef.current = statusFilter; }, [statusFilter]);
+  useEffect(() => { searchRef.current = search; }, [search]);
+  useEffect(() => { sortRef.current = sort; }, [sort]);
 
   const fetchJobs = useCallback(() => {
+    const filter = statusFilter;
+    const s = searchRef.current;
+    const so = sortRef.current;
     const params = { media_type: "cd" };
-    if (statusFilter !== "all") params.status = statusFilter;
+    if (filter !== "all") params.status = filter;
+    if (s) params.search = s;
+    if (so !== "default") params.sort = so;
     api.getEncodeJobs(params)
-      .then(setJobs)
-      .catch(() => setJobs([]));
+      .then((data) => { if (statusFilterRef.current === filter) setJobs(data); })
+      .catch(() => { if (statusFilterRef.current === filter) setJobs([]); });
   }, [statusFilter]);
 
   const fetchStats = useCallback(() => {
@@ -209,6 +227,11 @@ export default function CdEncoders() {
       .then((d) => setMaxEncoders(d.max_cd_encoders))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const handle = setTimeout(fetchJobs, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(handle);
+  }, [search, sort, fetchJobs]);
 
   useEffect(() => {
     fetchJobs();
@@ -252,23 +275,56 @@ export default function CdEncoders() {
 
       <div className="panel">
         <h2>CD Encoders</h2>
-        <div className="encoder-filter-row">
-          {STATUS_FILTERS.map((f) => (
-            <button
-              key={f}
-              className={`catalogue-filter-btn${statusFilter === f ? " active" : ""}`}
-              onClick={() => setStatusFilter(f)}
-            >
-              {STATUS_LABEL[f] ?? f}
-            </button>
-          ))}
+        <div className="catalogue-toolbar">
+          <div className="catalogue-filter-groups">
+            <div className="catalogue-filters">
+              {STATUS_FILTERS.map((f) => (
+                <button
+                  key={f}
+                  className={`catalogue-filter-btn${statusFilter === f ? " active" : ""}`}
+                  onClick={() => setStatusFilter(f)}
+                >
+                  {STATUS_LABEL[f] ?? f}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="catalogue-filters">
+            {SORT_OPTIONS.map(([key, label]) => (
+              <button
+                key={key}
+                className={`catalogue-filter-btn${sort === key ? " active" : ""}`}
+                onClick={() => setSort(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="catalogue-search-wrapper">
+            <input
+              type="text"
+              className="catalog-search-input"
+              placeholder="Search disc, artist or track…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && (
+              <button
+                className="catalogue-search-clear"
+                onClick={() => setSearch("")}
+                title="Clear search"
+              >×</button>
+            )}
+          </div>
         </div>
 
-        {jobs === null ? (
-          <div className="empty-state">Loading…</div>
-        ) : (
-          <JobsTable jobs={jobs} />
-        )}
+        <div className="catalogue-count">
+          {jobs === null
+            ? "Loading…"
+            : `Showing ${jobs.length} ${jobs.length === 1 ? "entry" : "entries"}`}
+        </div>
+
+        {jobs !== null && <JobsTable jobs={jobs} />}
       </div>
     </div>
   );
