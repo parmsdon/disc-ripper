@@ -229,9 +229,62 @@ def retry_job(job_id):
     return jsonify(_job_to_dict(job))
 
 
+def _collect_dependent_jobs(session, disc_id: int, root_profile_id: int) -> list:
+    """
+    Return all EncodeJob rows on disc_id that transitively depend on root_profile_id.
+    Traverses the encode_profiles dependency graph (small table) in Python.
+    """
+    profiles = session.scalars(select(EncodeProfile)).all()
+    # Build profile_id → [child profile_ids that directly depend on it]
+    children: dict[int, list[int]] = {}
+    for p in profiles:
+        if p.depends_on_profile_id is not None:
+            children.setdefault(p.depends_on_profile_id, []).append(p.id)
+
+    dep_profile_ids: set[int] = set()
+    frontier = [root_profile_id]
+    while frontier:
+        pid = frontier.pop()
+        for child_pid in children.get(pid, []):
+            if child_pid not in dep_profile_ids:
+                dep_profile_ids.add(child_pid)
+                frontier.append(child_pid)
+
+    if not dep_profile_ids:
+        return []
+
+    return list(session.scalars(
+        select(EncodeJob)
+        .options(selectinload(EncodeJob.profile))
+        .where(
+            EncodeJob.disc_id == disc_id,
+            EncodeJob.profile_id.in_(dep_profile_ids),
+        )
+    ).all())
+
+
+@encode_bp.route("/jobs/<int:job_id>/dependents", methods=["GET"])
+def get_job_dependents(job_id):
+    """List encode jobs that would also be deleted if this job is deleted."""
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    job = session.get(EncodeJob, job_id)
+    if job is None:
+        return jsonify({"error": "not found"}), 404
+    deps = _collect_dependent_jobs(session, job.disc_id, job.profile_id)
+    return jsonify([
+        {
+            "id": d.id,
+            "profile_name": d.profile.name if d.profile else None,
+            "status": d.status.value,
+        }
+        for d in deps
+    ])
+
+
 @encode_bp.route("/jobs/<int:job_id>", methods=["DELETE"])
 def delete_job(job_id):
-    """Delete an encode job (error/cancelled/superseded only)."""
+    """Delete an encode job (error/cancelled/superseded only), cascading to dependents."""
     Session = current_app.config["DB_SESSION"]
     session = Session()
     job = session.get(EncodeJob, job_id)
@@ -239,9 +292,22 @@ def delete_job(job_id):
         return jsonify({"error": "not found"}), 404
     if job.status in (JobStatus.running, JobStatus.queued):
         return jsonify({"error": "cannot delete a running or queued job"}), 400
+
+    deps = _collect_dependent_jobs(session, job.disc_id, job.profile_id)
+
+    running_deps = [d for d in deps if d.status == JobStatus.running]
+    if running_deps:
+        names = ", ".join(
+            d.profile.name if d.profile else f"job #{d.id}" for d in running_deps
+        )
+        return jsonify({"error": f"Cannot delete: {names} is running"}), 409
+
+    also_deleted = [d.id for d in deps]
+    for dep in deps:
+        session.delete(dep)
     session.delete(job)
     session.commit()
-    return jsonify({"deleted": job_id})
+    return jsonify({"deleted": job_id, "also_deleted": also_deleted})
 
 
 @encode_bp.route("/profiles", methods=["GET"])

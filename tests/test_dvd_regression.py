@@ -8693,3 +8693,155 @@ def test_v1_collection_field_types(flask_client):
     titles = [e["title"] for e in all_items if e.get("imdb_id") in ("tt0090605", "tt0058777")]
     assert titles == sorted(titles, key=str.casefold), "results must be sorted by title"
 
+
+# ---------------------------------------------------------------------------
+# Encode job cascade-delete tests (Scenarios 151–154)
+# ---------------------------------------------------------------------------
+
+def _encode_app(flask_client):
+    """Flask test app wired to the rolled-back session, for encode-route tests."""
+    _client, session, factory, drive_id, cfg_orig, root = flask_client
+    from api.app import create_app as _mk_app
+    app = _mk_app("dev")
+    app.config["TESTING"] = True
+    app.config["DB_SESSION"] = factory
+    app.config["DISCRIPPER_CFG"] = cfg_orig
+    return app, session
+
+
+def _dvd_profiles(session):
+    """Return (extract, plex, iphone) EncodeProfile rows in display_order."""
+    profiles = session.scalars(
+        select(EncodeProfile)
+        .where(EncodeProfile.media_type == "dvd", EncodeProfile.enabled.is_(True))
+        .order_by(EncodeProfile.display_order)
+    ).all()
+    extract = next((p for p in profiles if p.depends_on_profile_id is None), None)
+    dependents = [p for p in profiles if p.depends_on_profile_id == extract.id]
+    assert extract is not None, "DVD Extract profile not found"
+    assert len(dependents) >= 2, "Expected at least 2 dependent DVD profiles"
+    return extract, dependents[0], dependents[1]
+
+
+def _make_encode_disc(session, drive_id):
+    """Create a name-confirmed ripped DVD disc for encode tests."""
+    disc = Disc(
+        type=DiscType.dvd,
+        status=DiscStatus.ripped,
+        drive_id=drive_id,
+        disc_fingerprint="fp-encode-cascade",
+        temp_name="Cascade Test Film",
+        name_confirmed=True,
+        raw_path="dvd_store/raw/9999",
+    )
+    session.add(disc)
+    session.flush()
+    return disc
+
+
+# Scenario 151: deleting an extract job cascades to all dependents
+def test_delete_encode_job_cascades_to_dependents(flask_client):
+    """DELETE /encode/jobs/<extract_id> removes the extract and all dependent jobs."""
+    app, session = _encode_app(flask_client)
+    extract_prof, plex_prof, iphone_prof = _dvd_profiles(session)
+    disc = _make_encode_disc(session, flask_client[3])
+
+    extract_job = EncodeJob(disc_id=disc.id, profile_id=extract_prof.id, status=JobStatus.error)
+    plex_job    = EncodeJob(disc_id=disc.id, profile_id=plex_prof.id,    status=JobStatus.queued)
+    iphone_job  = EncodeJob(disc_id=disc.id, profile_id=iphone_prof.id,  status=JobStatus.done)
+    session.add_all([extract_job, plex_job, iphone_job])
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.delete(f"/api/encode/jobs/{extract_job.id}")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    data = resp.get_json()
+    assert data["deleted"] == extract_job.id
+    assert set(data["also_deleted"]) == {plex_job.id, iphone_job.id}
+
+    # All three rows must be gone.
+    remaining = session.scalars(
+        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
+    ).all()
+    assert remaining == [], f"Expected no jobs left; got {[j.id for j in remaining]}"
+
+
+# Scenario 152: a running dependent blocks the cascade delete
+def test_delete_encode_job_blocked_by_running_dependent(flask_client):
+    """DELETE /encode/jobs/<extract_id> returns 409 when a dependent is running."""
+    app, session = _encode_app(flask_client)
+    extract_prof, plex_prof, iphone_prof = _dvd_profiles(session)
+    disc = _make_encode_disc(session, flask_client[3])
+
+    extract_job = EncodeJob(disc_id=disc.id, profile_id=extract_prof.id, status=JobStatus.error)
+    plex_job    = EncodeJob(disc_id=disc.id, profile_id=plex_prof.id,    status=JobStatus.running)
+    iphone_job  = EncodeJob(disc_id=disc.id, profile_id=iphone_prof.id,  status=JobStatus.queued)
+    session.add_all([extract_job, plex_job, iphone_job])
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.delete(f"/api/encode/jobs/{extract_job.id}")
+    assert resp.status_code == 409, resp.get_data(as_text=True)
+    assert plex_prof.name in resp.get_json()["error"]
+
+    # Nothing deleted.
+    remaining = session.scalars(
+        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
+    ).all()
+    assert len(remaining) == 3, "No jobs must be deleted when a dependent is running"
+
+
+# Scenario 153: deleting a Plex job leaves Extract and iPhone untouched
+def test_delete_plex_leaves_extract_and_iphone(flask_client):
+    """DELETE on a dependent job (no children) only removes that one job."""
+    app, session = _encode_app(flask_client)
+    extract_prof, plex_prof, iphone_prof = _dvd_profiles(session)
+    disc = _make_encode_disc(session, flask_client[3])
+
+    extract_job = EncodeJob(disc_id=disc.id, profile_id=extract_prof.id, status=JobStatus.done)
+    plex_job    = EncodeJob(disc_id=disc.id, profile_id=plex_prof.id,    status=JobStatus.error)
+    iphone_job  = EncodeJob(disc_id=disc.id, profile_id=iphone_prof.id,  status=JobStatus.queued)
+    session.add_all([extract_job, plex_job, iphone_job])
+    session.flush()
+
+    with app.test_client() as c:
+        resp = c.delete(f"/api/encode/jobs/{plex_job.id}")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    data = resp.get_json()
+    assert data["deleted"] == plex_job.id
+    assert data["also_deleted"] == []
+
+    remaining_ids = {j.id for j in session.scalars(
+        select(EncodeJob).where(EncodeJob.disc_id == disc.id)
+    ).all()}
+    assert remaining_ids == {extract_job.id, iphone_job.id}, (
+        "Only Plex job should be deleted; Extract and iPhone must remain"
+    )
+
+
+# Scenario 154: after cascade delete, Audit lists all three profiles as missing
+def test_delete_encode_cascade_audit_lists_all_missing(flask_client):
+    """After deleting Extract+dependents, GET /audit/ reports all three profiles missing."""
+    app, session = _encode_app(flask_client)
+    extract_prof, plex_prof, iphone_prof = _dvd_profiles(session)
+    disc = _make_encode_disc(session, flask_client[3])
+
+    extract_job = EncodeJob(disc_id=disc.id, profile_id=extract_prof.id, status=JobStatus.error)
+    plex_job    = EncodeJob(disc_id=disc.id, profile_id=plex_prof.id,    status=JobStatus.queued)
+    iphone_job  = EncodeJob(disc_id=disc.id, profile_id=iphone_prof.id,  status=JobStatus.done)
+    session.add_all([extract_job, plex_job, iphone_job])
+    session.flush()
+
+    with app.test_client() as c:
+        c.delete(f"/api/encode/jobs/{extract_job.id}")
+        resp = c.get("/api/audit/")
+    assert resp.status_code == 200
+    missing = resp.get_json().get("dvd", {}).get("missing_encode_jobs", [])
+    disc_entry = next((m for m in missing if m["disc_id"] == disc.id), None)
+    assert disc_entry is not None, f"Disc #{disc.id} not in dvd.missing_encode_jobs"
+    missing_profile_names = {p["name"] for p in disc_entry["missing_profiles"]}
+    expected = {extract_prof.name, plex_prof.name, iphone_prof.name}
+    assert missing_profile_names == expected, (
+        f"Expected all three profiles missing; got {missing_profile_names}"
+    )
+

@@ -151,6 +151,7 @@ export const api = {
   getEncodeProfiles: () => request("/encode/profiles"),
   getEncodeJobLog: (jobId) => request(`/encode/jobs/${jobId}/log`),
   retryEncodeJob: (jobId) => request(`/encode/jobs/${jobId}/retry`, { method: "POST" }),
+  getEncodeJobDependents: (jobId) => request(`/encode/jobs/${jobId}/dependents`),
   deleteEncodeJob: (jobId) => request(`/encode/jobs/${jobId}`, { method: "DELETE" }),
 
   // Encoder settings

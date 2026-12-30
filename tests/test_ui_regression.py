@@ -2416,3 +2416,170 @@ def test_cd_encoder_loads_with_slow_api(ui_page, ui_server):
     assert "Kind of Blue" in body, "CD list must still have content after 3 s with slow API"
 
 
+# ---------------------------------------------------------------------------
+# UI tests: cascade-delete confirm dialog (Scenarios 155–157)
+# ---------------------------------------------------------------------------
+
+def _dvd_encode_job_ext(id, disc_name, status, profile_id, profile_name):
+    """Like _dvd_encode_job but with explicit profile fields."""
+    return {
+        "id": id, "disc_id": 999, "disc_temp_name": disc_name,
+        "disc_type": "dvd", "profile_id": profile_id, "profile_name": profile_name,
+        "profile_media_type": "dvd", "track_id": None, "track_number": None,
+        "status": status, "progress_percent": None, "progress_stage": None,
+        "eta_seconds": None, "input_path": None, "output_path": None,
+        "created_at": "2026-01-01T00:00:00", "started_at": None,
+        "completed_at": None, "error_message": None,
+    }
+
+
+def test_dvd_encoder_delete_shows_dependent_dialog(ui_page, ui_server):
+    """Delete button on an error Extract fetches dependents and shows confirm dialog
+    listing the dependent jobs before proceeding."""
+    import json
+
+    extract_job = _dvd_encode_job_ext(10, "Aliens", "error", 1, "DVD Extract")
+    plex_job    = _dvd_encode_job_ext(11, "Aliens", "done",  2, "DVD Plex")
+    iphone_job  = _dvd_encode_job_ext(12, "Aliens", "queued", 3, "DVD iPhone")
+    all_jobs = [extract_job, plex_job, iphone_job]
+    after_delete = [j for j in all_jobs if j["id"] != 10 and j["id"] not in (11, 12)]
+
+    def _handle_jobs(route):
+        _mock_encoder_jobs(route, all_jobs if route.request.method == "GET" else after_delete)
+
+    dependents_called = []
+
+    def _handle_dependents(route):
+        dependents_called.append(route.request.url)
+        route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps([
+                {"id": 11, "profile_name": "DVD Plex",   "status": "done"},
+                {"id": 12, "profile_name": "DVD iPhone", "status": "queued"},
+            ]),
+        )
+
+    delete_called = []
+
+    def _handle_delete(route):
+        delete_called.append(route.request.url)
+        route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"deleted": 10, "also_deleted": [11, 12]}),
+        )
+
+    # Register broad patterns first; Playwright applies routes LIFO so the last
+    # registered (most specific) wins when multiple patterns match the same URL.
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    ui_page.route("**/api/encode/jobs**", _handle_jobs)
+    ui_page.route("**/api/encode/jobs/10", _handle_delete)
+    ui_page.route("**/api/encode/jobs/10/dependents", _handle_dependents)
+
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    # Click the Delete button for the Extract job row.
+    delete_btn = ui_page.locator("button", has_text="Delete").first
+    delete_btn.wait_for(state="visible", timeout=5000)
+    delete_btn.click()
+
+    # Confirm dialog must appear listing dependents.
+    ui_page.wait_for_selector(".encoder-delete-confirm", timeout=5000)
+    dialog_text = ui_page.locator(".encoder-delete-confirm").inner_text()
+    assert "DVD Plex" in dialog_text, f"Dialog must name dependent 'DVD Plex'; got: {dialog_text!r}"
+    assert "DVD iPhone" in dialog_text, f"Dialog must name dependent 'DVD iPhone'; got: {dialog_text!r}"
+    assert len(dependents_called) > 0, "GET /dependents must have been called"
+
+    # Confirm the cascade delete.
+    ui_page.locator(".encoder-delete-confirm button", has_text="Delete all").click()
+
+    # DELETE endpoint must be called.
+    ui_page.wait_for_timeout(500)
+    assert len(delete_called) > 0, "DELETE /encode/jobs/10 must have been called"
+
+
+def test_dvd_encoder_delete_running_dependent_blocked(ui_page, ui_server):
+    """Delete on an error Extract is blocked when a dependent is running:
+    an error message must appear instead of a confirm dialog."""
+    import json
+
+    extract_job = _dvd_encode_job_ext(20, "The Fly", "error",   1, "DVD Extract")
+    plex_job    = _dvd_encode_job_ext(21, "The Fly", "running", 2, "DVD Plex")
+    all_jobs = [extract_job, plex_job]
+
+    def _handle_jobs(route):
+        _mock_encoder_jobs(route, all_jobs)
+
+    def _handle_dependents(route):
+        route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps([
+                {"id": 21, "profile_name": "DVD Plex", "status": "running"},
+            ]),
+        )
+
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    ui_page.route("**/api/encode/jobs**", _handle_jobs)
+    ui_page.route("**/api/encode/jobs/20/dependents", _handle_dependents)
+
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    delete_btn = ui_page.locator("button", has_text="Delete").first
+    delete_btn.wait_for(state="visible", timeout=5000)
+    delete_btn.click()
+
+    # Error message must appear, not a confirm dialog.
+    ui_page.wait_for_selector(".encoder-delete-error", timeout=5000)
+    error_text = ui_page.locator(".encoder-delete-error").inner_text()
+    assert "DVD Plex" in error_text, f"Error must name the running dependent; got: {error_text!r}"
+    assert ui_page.locator(".encoder-delete-confirm").count() == 0, (
+        "Confirm dialog must NOT appear when a dependent is running"
+    )
+
+
+def test_dvd_encoder_delete_plex_no_dialog(ui_page, ui_server):
+    """Delete on a Plex error job (no dependents) skips the confirm dialog
+    and fires DELETE immediately."""
+    import json
+
+    extract_job = _dvd_encode_job_ext(30, "Predator", "done",  1, "DVD Extract")
+    plex_job    = _dvd_encode_job_ext(31, "Predator", "error", 2, "DVD Plex")
+    iphone_job  = _dvd_encode_job_ext(32, "Predator", "queued", 3, "DVD iPhone")
+    all_jobs = [extract_job, plex_job, iphone_job]
+
+    def _handle_jobs(route):
+        _mock_encoder_jobs(route, all_jobs)
+
+    def _handle_dependents(route):
+        # Plex has no dependents.
+        route.fulfill(status=200, content_type="application/json", body=json.dumps([]))
+
+    delete_called = []
+
+    def _handle_delete(route):
+        delete_called.append(route.request.url)
+        route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"deleted": 31, "also_deleted": []}),
+        )
+
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    ui_page.route("**/api/encode/jobs**", _handle_jobs)
+    ui_page.route("**/api/encode/jobs/31", _handle_delete)
+    ui_page.route("**/api/encode/jobs/31/dependents", _handle_dependents)
+
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    # The only Delete-eligible job is the Plex error.
+    delete_btn = ui_page.locator("button", has_text="Delete").first
+    delete_btn.wait_for(state="visible", timeout=5000)
+    delete_btn.click()
+
+    # No confirm dialog should appear; DELETE fires immediately.
+    ui_page.wait_for_timeout(1000)
+    assert ui_page.locator(".encoder-delete-confirm").count() == 0, (
+        "No confirm dialog when job has no dependents"
+    )
+    assert len(delete_called) > 0, "DELETE must be called immediately when there are no dependents"

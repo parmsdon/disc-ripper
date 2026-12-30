@@ -170,25 +170,97 @@ function EtaCell({ job }) {
 }
 
 function ActionCell({ job, onRetry, onDelete }) {
-  const [busy, setBusy] = useState(false);
+  // "idle" | "loading" | "confirm" | "busy" | "error"
+  const [deleteState, setDeleteState] = useState("idle");
+  const [dependents, setDependents] = useState([]);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [retryBusy, setRetryBusy] = useState(false);
 
   if (job.status !== "error" && job.status !== "cancelled") return null;
 
   async function handleRetry() {
-    setBusy(true);
-    try { await onRetry(job.id); } finally { setBusy(false); }
-  }
-  async function handleDelete() {
-    setBusy(true);
-    try { await onDelete(job.id); } finally { setBusy(false); }
+    setRetryBusy(true);
+    try { await onRetry(job.id); } finally { setRetryBusy(false); }
   }
 
+  async function handleDeleteClick() {
+    setDeleteState("loading");
+    try {
+      const deps = await api.getEncodeJobDependents(job.id);
+      const running = deps.filter((d) => d.status === "running");
+      if (running.length > 0) {
+        setErrorMsg(`Cannot delete: ${running.map((d) => d.profile_name).join(", ")} is running`);
+        setDeleteState("error");
+        return;
+      }
+      setDependents(deps);
+      if (deps.length === 0) {
+        setDeleteState("busy");
+        await onDelete(job.id);
+      } else {
+        setDeleteState("confirm");
+      }
+    } catch (e) {
+      setErrorMsg("Failed to load dependents");
+      setDeleteState("error");
+    }
+  }
+
+  async function handleConfirm() {
+    setDeleteState("busy");
+    try {
+      await onDelete(job.id);
+    } catch (e) {
+      const match = e.message?.match(/API error \d+: (.+)/);
+      let msg = "Delete failed";
+      if (match) {
+        try { msg = JSON.parse(match[1]).error || msg; } catch {}
+      }
+      setErrorMsg(msg);
+      setDeleteState("error");
+    }
+  }
+
+  function handleCancel() {
+    setDeleteState("idle");
+    setDependents([]);
+  }
+
+  if (deleteState === "loading") {
+    return <div className="encoder-action-cell"><span className="text-dim">…</span></div>;
+  }
+
+  if (deleteState === "error") {
+    return (
+      <div className="encoder-action-cell encoder-delete-error">
+        <span className="error-hint encoder-delete-error-msg">{errorMsg}</span>
+        <button className="encode-action-btn" onClick={() => setDeleteState("idle")}>OK</button>
+      </div>
+    );
+  }
+
+  if (deleteState === "confirm") {
+    const depList = dependents
+      .map((d) => `${d.profile_name} (${STATUS_LABEL[d.status] || d.status})`)
+      .join(", ");
+    return (
+      <div className="encoder-action-cell encoder-delete-confirm">
+        <span className="encoder-delete-also">Also deletes: {depList}</span>
+        <div className="encoder-delete-buttons">
+          <button className="encode-action-btn" onClick={handleCancel}>Cancel</button>
+          <button className="encode-action-btn delete-btn" onClick={handleConfirm}>Delete all</button>
+        </div>
+      </div>
+    );
+  }
+
+  const busy = deleteState === "busy";
   return (
     <div className="encoder-action-cell">
-      <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={busy} title="Requeue this job">
+      <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={retryBusy || busy} title="Requeue this job">
         Retry
       </button>
-      <button className="encode-action-btn delete-btn" onClick={handleDelete} disabled={busy} title="Delete this job">
+      <button className="encode-action-btn delete-btn" onClick={handleDeleteClick} disabled={retryBusy || busy} title="Delete this job">
         Delete
       </button>
     </div>
