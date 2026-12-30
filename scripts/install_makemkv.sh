@@ -154,7 +154,7 @@ if [[ "${SKIP_BUILD}" == false ]]; then
     # --- OSS portion ---
     _info "extracting ${OSS_TARBALL##*/}"
     tar -xzf "${OSS_TARBALL}" -C "${_BUILD_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
-    OSS_DIR=$(tar -tzf "${OSS_TARBALL}" 2>/dev/null | head -1 | cut -d/ -f1)
+    OSS_DIR=$(tar -tzf "${OSS_TARBALL}" 2>/dev/null | awk 'NR==1' | cut -d/ -f1)
     _info "configuring (--disable-gui)"
     ( cd "${_BUILD_DIR}/${OSS_DIR}" && ./configure --disable-gui ) 2>&1 | tee -a "${BUILD_LOG}"
     _info "building OSS portion"
@@ -166,7 +166,7 @@ if [[ "${SKIP_BUILD}" == false ]]; then
     # --- binary blob ---
     _info "extracting ${BIN_TARBALL##*/}"
     tar -xzf "${BIN_TARBALL}" -C "${_BUILD_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
-    BIN_DIR=$(tar -tzf "${BIN_TARBALL}" 2>/dev/null | head -1 | cut -d/ -f1)
+    BIN_DIR=$(tar -tzf "${BIN_TARBALL}" 2>/dev/null | awk 'NR==1' | cut -d/ -f1)
 
     if [[ "${ACCEPT_EULA}" == true ]]; then
         mkdir -p "${_BUILD_DIR}/${BIN_DIR}/tmp"
