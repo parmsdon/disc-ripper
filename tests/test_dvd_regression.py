@@ -115,6 +115,8 @@ Scenarios:
 158.  iso_completeness_missing_title_vob   – VTS_01_1.VOB absent → incomplete; triggers MakeMKV fallback
 159.  iso_completeness_size_ratio          – ISO < 50% of disc_size_bytes → incomplete
 160.  rescue_make_iso_incomplete_triggers_makemkv_fallback – rescue: incomplete ISO → mkisofs_failed=True
+161.  encode_extract_uses_makemkv_for_makemkv_disc – rip_method=makemkv → makemkvcon used, HandBrake skipped
+162.  encode_extract_fallback_on_dvdread_error – HandBrake IFO error in log → retries with MakeMKV
 """
 import importlib.util
 import os
@@ -8973,3 +8975,102 @@ def test_rescue_make_iso_incomplete_triggers_makemkv_fallback(db):
         "mkisofs_failed must be True so caller can fall back to MakeMKV"
     )
 
+
+# ---------------------------------------------------------------------------
+# Scenario 161: encode_extract routes rip_method=makemkv to makemkvcon
+# ---------------------------------------------------------------------------
+
+def test_encode_extract_uses_makemkv_for_makemkv_disc(tmp_path):
+    """
+    Scenario 161: encode_extract with rip_method='makemkv' must use
+    encode_extract_makemkv (makemkvcon), never HandBrakeCLI.
+    """
+    from encoder_service.dvd_encoder import encode_extract
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    hb_called = []
+    mkv_called = []
+
+    def fake_run_handbrake(cmd, *args, **kwargs):
+        hb_called.append(True)
+        return {"success": True, "log": ""}
+
+    def fake_encode_extract_makemkv(iso, out, jid, sf):
+        mkv_called.append(True)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"\x00" * 1024)
+        return True
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch(
+             "encoder_service.dvd_encoder.encode_extract_makemkv",
+             fake_encode_extract_makemkv,
+         ), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
+        result = encode_extract(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+            rip_method="makemkv",
+        )
+
+    assert result is True, "encode_extract must succeed for rip_method=makemkv"
+    assert len(hb_called) == 0, "HandBrakeCLI must not be called for rip_method=makemkv"
+    assert len(mkv_called) == 1, "encode_extract_makemkv must be called once"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 162: encode_extract falls back to MakeMKV on libdvdread IFO errors
+# ---------------------------------------------------------------------------
+
+def test_encode_extract_fallback_on_dvdread_error(tmp_path):
+    """
+    Scenario 162: when HandBrake's log contains a libdvdread IFO error
+    (CHECK_VALUE failed), encode_extract must delete the bad output and
+    retry with encode_extract_makemkv, returning that result.
+    """
+    from encoder_service.dvd_encoder import encode_extract
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    mkv_called = []
+
+    def fake_run_handbrake(cmd, *args, **kwargs):
+        # Simulate HandBrake exit 0 with a corrupt output and dvdread error log
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_bytes(b"\x00" * 512)
+        return {
+            "success": True,
+            "log": (
+                "libdvdread: CHECK_VALUE failed in ifo_read.c:2457\n"
+                "libdvdread: Unable to read invalid PGC\n"
+                "Encoding: task 1 of 1, 100.00 %\n"
+                "  + duration: 01:52:25\n"
+            ),
+        }
+
+    def fake_encode_extract_makemkv(iso, out, jid, sf):
+        mkv_called.append(True)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"\x00" * 2048)
+        return True
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch(
+             "encoder_service.dvd_encoder.encode_extract_makemkv",
+             fake_encode_extract_makemkv,
+         ), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
+        result = encode_extract(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is True, "encode_extract must return True after MakeMKV retry"
+    assert len(mkv_called) == 1, "encode_extract_makemkv must be called on IFO error"

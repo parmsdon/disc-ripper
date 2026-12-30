@@ -426,6 +426,47 @@ sudo dnf install -y \
 sudo dnf install -y HandBrake
 ```
 
+**MakeMKV** (required for `rip_method=makemkv` DVD extracts — the encoder uses
+`makemkvcon mkv iso:…` for discs whose IFOs HandBrake cannot parse):
+
+Build dependencies:
+```bash
+sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config \
+  expat-devel ffmpeg-free-devel openssl-devel zlib-ng-compat-devel
+```
+
+Build (replace 2.0.0 with the current version from https://www.makemkv.com/download/):
+```bash
+cd /tmp
+wget https://www.makemkv.com/download/makemkv-oss-2.0.0.tar.gz
+wget https://www.makemkv.com/download/makemkv-bin-2.0.0.tar.gz
+
+tar xf makemkv-oss-2.0.0.tar.gz
+cd makemkv-oss-2.0.0
+./configure --disable-gui
+make -j$(nproc)
+sudo make install
+
+cd /tmp
+tar xf makemkv-bin-2.0.0.tar.gz
+cd makemkv-bin-2.0.0
+make -j$(nproc)
+sudo make install
+
+# Verify
+makemkvcon -r info disc:9999
+```
+
+Disable the automatic online update check (same as ripper machine):
+```bash
+sudo -u ripper mkdir -p /home/ripper/.MakeMKV
+sudo -u ripper grep -q '^app_UpdateEnable' /home/ripper/.MakeMKV/settings.conf 2>/dev/null \
+  && sudo -u ripper sed -i 's/^app_UpdateEnable.*/app_UpdateEnable = "0"/' \
+       /home/ripper/.MakeMKV/settings.conf \
+  || echo 'app_UpdateEnable = "0"' \
+       | sudo -u ripper tee -a /home/ripper/.MakeMKV/settings.conf > /dev/null
+```
+
 **/etc/freetds.conf** (My Movies sync):
 
 Create `/etc/freetds.conf` with a `[mymovies]` section — see section 1

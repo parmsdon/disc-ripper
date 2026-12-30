@@ -3,6 +3,8 @@ DVD encoding: ISO → MKV stream copy (extract), then MKV → H.264 MKV/MP4 (tra
 
 Profiles:
   DVD Extract: ISO  → MKV via HandBrakeCLI stream copy (no re-encode)
+              For rip_method=makemkv ISOs: via makemkvcon mkv (HandBrake
+              cannot parse their protected IFOs).
   DVD Plex:    MKV  → H.264 MKV via HandBrakeCLI preset
   DVD iPhone:  MKV  → H.264 MP4 via HandBrakeCLI preset
 
@@ -15,7 +17,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,6 +40,23 @@ _DVD_PROGRESS_THROTTLE_SECONDS = 5.0
 # HandBrake stdout: "Encoding: task 1 of 1, 12.50 % (195.23 fps, avg 192.10 fps, ETA 00h12m30s)"
 _HB_PROGRESS_RE = re.compile(r"Encoding: task \d+ of \d+,\s+([\d.]+)\s*%", re.IGNORECASE)
 _HB_ETA_RE = re.compile(r"ETA\s+(\d+)h(\d+)m(\d+)s", re.IGNORECASE)
+# HandBrake scan output: "  + duration: HH:MM:SS"
+_HB_DURATION_RE = re.compile(r"\+\s+duration:\s+(\d+):(\d+):(\d+)", re.IGNORECASE)
+
+# libdvdread IFO read errors that indicate a corrupt/protected IFO structure
+_DVDREAD_ERROR_PATTERNS = (
+    "CHECK_VALUE failed",
+    "Unable to read invalid PGC",
+    "ifo_read.c",
+    "ifo_types.h",
+)
+
+# MakeMKV ISO extraction
+_MKV_TINFO_DURATION_RE = re.compile(r'^TINFO:(\d+),9,0,"(\d+):(\d+):(\d+)"')
+_MKV_PRGV_RE = re.compile(r"^PRGV:(\d+),(\d+),(\d+)")
+_MKV_PRGC_RE = re.compile(r'^PRGC:\d+,\d+,"([^"]*)"')
+_MKV_EXTRACT_THROTTLE_SECONDS = 3.0
+_MKV_EXTRACT_TIMEOUT = 7200
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +117,213 @@ def find_iso_path(datastore_root: str, disc_id: int, disc_fingerprint: str) -> s
 
     logger.warning("No ISO found in %s (disc_id=%s, fingerprint=%s)", raw_dir, disc_id, disc_fingerprint)
     return None
+
+
+# ---------------------------------------------------------------------------
+# MakeMKV ISO extraction helpers
+# ---------------------------------------------------------------------------
+
+def _makemkv_pick_main_title(iso_path: str) -> int | None:
+    """
+    Run 'makemkvcon -r info iso:<path>' and return the title index with the
+    longest duration.  Returns None if makemkvcon is unavailable or no titles
+    are found.  Never raises.
+    """
+    try:
+        result = subprocess.run(
+            ["makemkvcon", "-r", "info", f"iso:{iso_path}"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except FileNotFoundError:
+        logger.error(
+            "makemkvcon not found — MakeMKV is not installed on this machine; "
+            "see DEPLOYMENT.md section 4.1 for install steps"
+        )
+        return None
+    except Exception as exc:
+        logger.warning("makemkvcon info failed: %s", exc)
+        return None
+
+    best_title: int | None = None
+    best_seconds = -1
+    for line in result.stdout.splitlines():
+        m = _MKV_TINFO_DURATION_RE.match(line)
+        if m:
+            title_id = int(m.group(1))
+            secs = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + int(m.group(4))
+            if secs > best_seconds:
+                best_seconds = secs
+                best_title = title_id
+
+    if best_title is None:
+        logger.warning("makemkvcon info: no titles found in %s", iso_path)
+    return best_title
+
+
+def _run_makemkv_extract(
+    iso_path: str,
+    output_dir: str,
+    title_id: int,
+    job_id: int,
+    session_factory,
+) -> dict:
+    """
+    Run 'makemkvcon -r mkv iso:<path> <title_id> <output_dir>'.
+    Returns {"success": bool, "log": str}.  Never raises.
+    """
+    command = [
+        "makemkvcon", "-r", "--progress=-same",
+        "mkv", f"iso:{iso_path}", str(title_id), output_dir,
+    ]
+    log_lines: list[str] = []
+    last_update = 0.0
+    current_stage = "Extracting"
+
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        process_registry.register(job_id, proc)
+        try:
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                log_lines.append(line)
+                now = time.time()
+                m = _MKV_PRGC_RE.match(line)
+                if m:
+                    current_stage = m.group(1) or current_stage
+                    continue
+                m = _MKV_PRGV_RE.match(line)
+                if m and now - last_update >= _MKV_EXTRACT_THROTTLE_SECONDS:
+                    overall = int(m.group(2))
+                    max_val = int(m.group(3))
+                    pct = int(overall / max_val * 100) if max_val > 0 else 0
+                    _update_job_progress(
+                        job_id, min(99, pct),
+                        f"MakeMKV: {current_stage}" if current_stage else "MakeMKV extract",
+                        session_factory,
+                    )
+                    last_update = now
+            proc.wait()
+        finally:
+            process_registry.deregister(job_id)
+
+        full_log = "\n".join(log_lines)
+        session = session_factory()
+        try:
+            job = session.get(EncodeJob, job_id)
+            if job is not None:
+                job.log = full_log
+                session.commit()
+        finally:
+            session.close()
+
+        return {"success": proc.returncode == 0, "log": full_log}
+
+    except Exception as exc:
+        full_log = "\n".join(log_lines) + f"\n\nException: {exc}"
+        logger.exception("_run_makemkv_extract crashed for job %s", job_id)
+        return {"success": False, "log": full_log}
+
+
+def encode_extract_makemkv(
+    iso_path: str,
+    output_path: str,
+    job_id: int,
+    session_factory,
+) -> bool:
+    """
+    Extract the main title from a MakeMKV-ripped ISO using makemkvcon mkv.
+    Finds the longest title via 'makemkvcon info', extracts it to a temp dir,
+    then moves the resulting MKV to output_path.
+    Returns True on success, False on any failure.  Never raises.
+    """
+    if not is_valid_iso(iso_path):
+        _set_job_error(job_id, "Invalid/small ISO file", session_factory)
+        return False
+
+    try:
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    except Exception as exc:
+        _set_job_error(job_id, f"Failed to create output directory: {exc}", session_factory)
+        return False
+
+    _update_job_progress(job_id, 0, "Scanning ISO with MakeMKV", session_factory)
+    title_id = _makemkv_pick_main_title(iso_path)
+    if title_id is None:
+        _set_job_error(
+            job_id, "makemkvcon info failed: could not identify main title",
+            session_factory,
+        )
+        return False
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="discripper_mkv_") as tmp_dir:
+            result = _run_makemkv_extract(iso_path, tmp_dir, title_id, job_id, session_factory)
+            if not result["success"]:
+                _set_job_error(job_id, "makemkvcon mkv exited non-zero", session_factory)
+                return False
+
+            mkv_files = sorted(Path(tmp_dir).glob("*.mkv"))
+            if not mkv_files:
+                _set_job_error(job_id, "makemkvcon produced no MKV file", session_factory)
+                return False
+
+            # shutil.move handles cross-filesystem moves (temp dir → datastore NFS)
+            shutil.move(str(mkv_files[0]), output_path)
+    except Exception as exc:
+        _set_job_error(job_id, f"MakeMKV extract failed: {exc}", session_factory)
+        return False
+
+    if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        _set_job_error(job_id, "Output file missing or empty after MakeMKV extract", session_factory)
+        return False
+
+    logger.info(
+        "MakeMKV extract complete: %s -> %s (%d bytes)",
+        iso_path, output_path, os.path.getsize(output_path),
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# HandBrake post-encode quality checks (used by encode_extract)
+# ---------------------------------------------------------------------------
+
+def _hb_scan_duration_seconds(log: str) -> int | None:
+    """Parse expected title duration from HandBrake scan/encode log output."""
+    m = _HB_DURATION_RE.search(log)
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    return None
+
+
+def _get_output_duration_seconds(path: str) -> float | None:
+    """Get actual media duration via ffprobe.  Returns None on failure."""
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode == 0:
+            return float(result.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def _has_dvdread_errors(log: str) -> bool:
+    """Return True if the HandBrake log contains libdvdread IFO read errors."""
+    return any(pat in log for pat in _DVDREAD_ERROR_PATTERNS)
 
 
 # ---------------------------------------------------------------------------
@@ -218,11 +446,24 @@ def encode_extract(
     tool_params: dict,
     job_id: int,
     session_factory,
+    rip_method: str | None = None,
 ) -> bool:
     """
-    Extracts the main DVD feature to MKV using stream copy (no re-encode).
-    Returns True on success, False on any failure. Never raises.
+    Extracts the main DVD feature to MKV.
+
+    For rip_method='makemkv' ISOs: uses makemkvcon mkv directly (HandBrake's
+    libdvdread cannot parse MakeMKV's protected IFO structures).
+
+    For other discs: uses HandBrakeCLI stream copy, then checks the log for
+    libdvdread IFO errors and checks output duration via ffprobe.  If either
+    signals corruption (errors present, or output < 50% of scan duration),
+    retries once with the MakeMKV method.
+
+    Returns True on success, False on any failure.  Never raises.
     """
+    if rip_method == "makemkv":
+        return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
+
     if not is_valid_iso(iso_path):
         _set_job_error(job_id, "Invalid/small ISO file", session_factory)
         return False
@@ -258,6 +499,40 @@ def encode_extract(
     if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
         _set_job_error(job_id, "Output file missing or empty after extract", session_factory)
         return False
+
+    # Check 1: libdvdread IFO errors in log (may produce blank/corrupt output
+    # despite exit 0, e.g. Hostel producing 57 blank frames).
+    if _has_dvdread_errors(result["log"]):
+        logger.warning(
+            "Encode job %s: HandBrake reported libdvdread IFO errors — "
+            "retrying with MakeMKV",
+            job_id,
+        )
+        _update_job_progress(job_id, 0, "Retrying with MakeMKV (IFO error)", session_factory)
+        try:
+            os.remove(output_path)
+        except FileNotFoundError:
+            pass
+        return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
+
+    # Check 2: output duration < 50% of scan duration (catches blank-frame encodes).
+    expected_secs = _hb_scan_duration_seconds(result["log"])
+    if expected_secs and expected_secs > 0:
+        actual_secs = _get_output_duration_seconds(output_path)
+        if actual_secs is not None and actual_secs < expected_secs * 0.5:
+            logger.warning(
+                "Encode job %s: output duration %.0fs < 50%% of expected %ds "
+                "— retrying with MakeMKV",
+                job_id, actual_secs, expected_secs,
+            )
+            _update_job_progress(
+                job_id, 0, "Retrying with MakeMKV (short output)", session_factory,
+            )
+            try:
+                os.remove(output_path)
+            except FileNotFoundError:
+                pass
+            return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
 
     logger.info(
         "DVD extract complete: %s -> %s (%d bytes)",
@@ -363,6 +638,7 @@ def encode_dvd_title(job_id: int, session_factory) -> None:
         disc_id               = job.disc_id
         disc_fingerprint      = disc.disc_fingerprint
         disc_temp_name        = disc.temp_name
+        disc_rip_method       = disc.rip_method
 
         dir_name = encode_dir_name(disc_temp_name, disc_id)
 
@@ -432,7 +708,10 @@ def encode_dvd_title(job_id: int, session_factory) -> None:
     )
 
     if is_extract:
-        success = encode_extract(input_path, output_path, tool_params, job_id, session_factory)
+        success = encode_extract(
+            input_path, output_path, tool_params, job_id, session_factory,
+            rip_method=disc_rip_method,
+        )
     else:
         success = encode_transcode(input_path, output_path, tool_params, job_id, session_factory)
 
