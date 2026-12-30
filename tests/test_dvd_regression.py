@@ -8998,7 +8998,7 @@ def test_encode_extract_uses_makemkv_for_makemkv_disc(tmp_path):
         hb_called.append(True)
         return {"success": True, "log": ""}
 
-    def fake_encode_extract_makemkv(iso, out, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 1024)
@@ -9054,7 +9054,7 @@ def test_encode_extract_fallback_on_dvdread_error(tmp_path):
             ),
         }
 
-    def fake_encode_extract_makemkv(iso, out, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 2048)
@@ -9078,7 +9078,7 @@ def test_encode_extract_fallback_on_dvdread_error(tmp_path):
 
 # ---------------------------------------------------------------------------
 # Scenario 163: encode_extract retries with MakeMKV when HandBrake exits
-# non-zero but the log contains libdvdread IFO errors (e.g. disc 614,
+# non-zero — covers libdvdread IFO errors (e.g. disc 614,
 # THE_SIMPSONS_MOVIE_2007, rip_method=NULL).
 # ---------------------------------------------------------------------------
 
@@ -9106,7 +9106,7 @@ def test_encode_extract_fallback_on_dvdread_error_nonzero(tmp_path):
             ),
         }
 
-    def fake_encode_extract_makemkv(iso, out, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 2048)
@@ -9129,4 +9129,188 @@ def test_encode_extract_fallback_on_dvdread_error_nonzero(tmp_path):
     assert len(mkv_called) == 1, (
         "encode_extract_makemkv must be called when HandBrake exits non-zero "
         "with libdvdread IFO errors"
+    )
+
+# ---------------------------------------------------------------------------
+# Scenario 164: encode_extract_makemkv runs HandBrake after MakeMKV stage
+# ---------------------------------------------------------------------------
+
+def test_encode_extract_makemkv_runs_handbrake_after_makemkv(tmp_path):
+    """
+    Scenario 164: encode_extract_makemkv must run HandBrakeCLI on the MKV
+    produced by makemkvcon, using the same extract profile settings (encoder,
+    quality, audio copy, all-subtitles) as the normal ISO path. The temp MKV
+    must not be present after the function returns.
+    """
+    from encoder_service.dvd_encoder import encode_extract_makemkv
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+    tool_params = {"encoder": "x264", "quality": 20, "extra_args": []}
+
+    hb_commands = []
+
+    def fake_pick_title(iso):
+        return 0
+
+    def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
+        # Write a fake MKV into the temp dir (simulating makemkvcon output)
+        Path(out_dir).joinpath("title00.mkv").write_bytes(b"\x00" * 1024)
+        return {"success": True, "log": "makemkv extraction log"}
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        hb_commands.append(list(cmd))
+        # Write output file to wherever -o points
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\x00" * 2048)
+        return {"success": True, "log": "handbrake encode log"}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._makemkv_pick_main_title", fake_pick_title), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_makemkv_extract", fake_run_mkv_extract), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
+        result = encode_extract_makemkv(
+            iso_path, output_path, tool_params, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is True, "encode_extract_makemkv must return True on success"
+    assert len(hb_commands) == 1, "HandBrakeCLI must be called exactly once"
+
+    hb_cmd = hb_commands[0]
+    # Input must be the extracted MKV (not the ISO)
+    i_idx = hb_cmd.index("-i")
+    hb_input = hb_cmd[i_idx + 1]
+    assert hb_input.endswith(".mkv"), "HandBrake input must be the extracted MKV, not the ISO"
+    assert not hb_input.endswith(".iso"), "HandBrake must not receive the ISO directly"
+
+    # Output must be the requested output path
+    o_idx = hb_cmd.index("-o")
+    assert hb_cmd[o_idx + 1] == output_path, (
+        "HandBrake must write to the requested output_path"
+    )
+
+    # Profile settings must match the tool_params
+    assert "-e" in hb_cmd and hb_cmd[hb_cmd.index("-e") + 1] == "x264"
+    assert "-q" in hb_cmd and hb_cmd[hb_cmd.index("-q") + 1] == "20"
+    assert "--all-audio" in hb_cmd
+    assert "--all-subtitles" in hb_cmd
+
+    # Temp MKV must have been cleaned up (the extracted MKV's parent temp dir is gone)
+    assert not Path(hb_input).exists(), "Extracted temp MKV must be deleted after encode"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 165: encode_extract_makemkv HandBrake failure combines both logs
+# ---------------------------------------------------------------------------
+
+def test_encode_extract_makemkv_hb_failure_stores_both_logs(tmp_path):
+    """
+    Scenario 165: if HandBrake fails during the MakeMKV+HandBrake path, the
+    job error must include both the MakeMKV log and the HandBrake log so both
+    stages are visible for diagnosis.
+    """
+    from encoder_service.dvd_encoder import encode_extract_makemkv
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    errors_set = []
+
+    def fake_pick_title(iso):
+        return 0
+
+    def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
+        Path(out_dir).joinpath("title00.mkv").write_bytes(b"\x00" * 1024)
+        return {"success": True, "log": "makemkv extraction log here"}
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        return {"success": False, "log": "handbrake encode log here"}
+
+    def fake_set_error(job_id, message, sf, log=None):
+        errors_set.append({"message": message, "log": log})
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._makemkv_pick_main_title", fake_pick_title), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_makemkv_extract", fake_run_mkv_extract), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder._set_job_error", fake_set_error), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
+        result = encode_extract_makemkv(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is False, "encode_extract_makemkv must return False on HandBrake failure"
+    assert len(errors_set) == 1, "_set_job_error must be called exactly once"
+    combined_log = errors_set[0]["log"]
+    assert combined_log is not None, "Combined log must be passed to _set_job_error"
+    assert "makemkv extraction log here" in combined_log, (
+        "Combined log must include the MakeMKV stage log"
+    )
+    assert "handbrake encode log here" in combined_log, (
+        "Combined log must include the HandBrake stage log"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 166: encode_extract retries on ANY HandBrake failure (not just IFO)
+# ---------------------------------------------------------------------------
+
+def test_encode_extract_fallback_on_any_handbrake_failure(tmp_path):
+    """
+    Scenario 166: encode_extract must retry with the MakeMKV+HandBrake path
+    after ANY non-zero HandBrake exit, not only libdvdread IFO errors.
+
+    Example: prod disc 614 (THE_SIMPSONS_MOVIE_2007) failed at 7.85% with
+    error 4 after 'non monotonically increasing dts' on a subtitle stream —
+    no IFO errors in that log.
+    """
+    from encoder_service.dvd_encoder import encode_extract
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    mkv_called = []
+
+    def fake_run_handbrake(cmd, *args, **kwargs):
+        # Non-zero exit with no libdvdread IFO errors — different failure mode
+        return {
+            "success": False,
+            "log": (
+                "non monotonically increasing dts to muxer in stream 02\n"
+                "HandBrakeCLI: error 4 at 7.85%\n"
+            ),
+        }
+
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
+        mkv_called.append(True)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"\x00" * 2048)
+        return True
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch(
+             "encoder_service.dvd_encoder.encode_extract_makemkv",
+             fake_encode_extract_makemkv,
+         ), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
+        result = encode_extract(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is True, (
+        "encode_extract must succeed via MakeMKV path after any HandBrake failure"
+    )
+    assert len(mkv_called) == 1, (
+        "encode_extract_makemkv must be called after any non-zero HandBrake exit, "
+        "not only on libdvdread IFO errors"
     )

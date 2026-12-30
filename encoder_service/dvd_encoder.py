@@ -2,9 +2,10 @@
 DVD encoding: ISO → MKV stream copy (extract), then MKV → H.264 MKV/MP4 (transcode).
 
 Profiles:
-  DVD Extract: ISO  → MKV via HandBrakeCLI stream copy (no re-encode)
-              For rip_method=makemkv ISOs: via makemkvcon mkv (HandBrake
-              cannot parse their protected IFOs).
+  DVD Extract: ISO  → MKV via HandBrakeCLI x264.
+              MakeMKV path (rip_method=makemkv, or fallback on any HB failure):
+              makemkvcon extracts main title to temp MKV on datastore, then
+              HandBrakeCLI re-encodes it with the same profile settings.
   DVD Plex:    MKV  → H.264 MKV via HandBrakeCLI preset
   DVD iPhone:  MKV  → H.264 MP4 via HandBrakeCLI preset
 
@@ -233,21 +234,32 @@ def _run_makemkv_extract(
 def encode_extract_makemkv(
     iso_path: str,
     output_path: str,
+    tool_params: dict,
     job_id: int,
     session_factory,
 ) -> bool:
     """
-    Extract the main title from a MakeMKV-ripped ISO using makemkvcon mkv.
-    Finds the longest title via 'makemkvcon info', extracts it to a temp dir,
-    then moves the resulting MKV to output_path.
+    Two-stage extraction for discs that HandBrake cannot read directly:
+
+    Stage 1: makemkvcon mkv extracts the main title to a temp MKV on the
+    datastore (same filesystem as output; avoids large cross-fs copies to /tmp).
+
+    Stage 2: HandBrakeCLI re-encodes that MKV using the same extract profile
+    settings as the normal ISO path, writing to output_path.
+
+    The temp MKV is deleted whether the encode succeeds or fails.  If
+    HandBrake fails, the job is marked error with both the MakeMKV log and the
+    HandBrake log combined.
+
     Returns True on success, False on any failure.  Never raises.
     """
     if not is_valid_iso(iso_path):
         _set_job_error(job_id, "Invalid/small ISO file", session_factory)
         return False
 
+    output_dir = os.path.dirname(output_path)
     try:
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        os.makedirs(output_dir, exist_ok=True)
     except Exception as exc:
         _set_job_error(job_id, f"Failed to create output directory: {exc}", session_factory)
         return False
@@ -262,9 +274,12 @@ def encode_extract_makemkv(
         return False
 
     try:
-        with tempfile.TemporaryDirectory(prefix="discripper_mkv_") as tmp_dir:
-            result = _run_makemkv_extract(iso_path, tmp_dir, title_id, job_id, session_factory)
-            if not result["success"]:
+        # Temp dir lives on the datastore so the extracted MKV (~4-8 GB) never
+        # crosses filesystem boundaries before HandBrake reads it.
+        with tempfile.TemporaryDirectory(dir=output_dir, prefix="discripper_mkv_") as tmp_dir:
+            _update_job_progress(job_id, 0, "MakeMKV extract (stage 1/2)", session_factory)
+            mkv_result = _run_makemkv_extract(iso_path, tmp_dir, title_id, job_id, session_factory)
+            if not mkv_result["success"]:
                 _set_job_error(job_id, "makemkvcon mkv exited non-zero", session_factory)
                 return False
 
@@ -273,18 +288,52 @@ def encode_extract_makemkv(
                 _set_job_error(job_id, "makemkvcon produced no MKV file", session_factory)
                 return False
 
-            # shutil.move handles cross-filesystem moves (temp dir → datastore NFS)
-            shutil.move(str(mkv_files[0]), output_path)
+            extracted_mkv = str(mkv_files[0])
+
+            # Stage 2: encode the extracted MKV with HandBrakeCLI using the same
+            # extract profile settings as the normal ISO path.
+            _update_job_progress(job_id, 0, "Encoding (stage 2/2)", session_factory)
+            hb_command = [
+                "HandBrakeCLI",
+                "-i", extracted_mkv,
+                "-o", output_path,
+                "-f", "av_mkv",
+                "-e", tool_params.get("encoder", "x264"),
+                "-q", str(tool_params.get("quality", 18)),
+                "--all-audio",
+                "--aencoder", "copy",
+                "--audio-copy-mask", "aac,ac3,eac3,truehd,dts,dtshd,mp3,flac",
+                "--audio-fallback", "ac3",
+                "--all-subtitles",
+            ] + tool_params.get("extra_args", [])
+
+            hb_result = _run_handbrake(
+                hb_command, job_id, "Encoding (stage 2/2)", session_factory,
+            )
+            if not hb_result["success"]:
+                combined_log = (
+                    "=== MakeMKV extraction ===\n" + mkv_result["log"]
+                    + "\n\n=== HandBrake encode ===\n" + hb_result["log"]
+                )
+                _set_job_error(
+                    job_id,
+                    "HandBrake encode failed on MakeMKV-extracted MKV",
+                    session_factory,
+                    log=combined_log,
+                )
+                return False
+        # temp dir and extracted MKV auto-deleted here
+
     except Exception as exc:
-        _set_job_error(job_id, f"MakeMKV extract failed: {exc}", session_factory)
+        _set_job_error(job_id, f"MakeMKV extract pipeline failed: {exc}", session_factory)
         return False
 
     if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
-        _set_job_error(job_id, "Output file missing or empty after MakeMKV extract", session_factory)
+        _set_job_error(job_id, "Output file missing or empty after MakeMKV+HandBrake extract", session_factory)
         return False
 
     logger.info(
-        "MakeMKV extract complete: %s -> %s (%d bytes)",
+        "MakeMKV+HandBrake extract complete: %s -> %s (%d bytes)",
         iso_path, output_path, os.path.getsize(output_path),
     )
     return True
@@ -330,7 +379,7 @@ def _has_dvdread_errors(log: str) -> bool:
 # Shared DB helpers
 # ---------------------------------------------------------------------------
 
-def _set_job_error(job_id: int, message: str, session_factory) -> None:
+def _set_job_error(job_id: int, message: str, session_factory, log: str | None = None) -> None:
     session = session_factory()
     try:
         job = session.get(EncodeJob, job_id)
@@ -340,6 +389,8 @@ def _set_job_error(job_id: int, message: str, session_factory) -> None:
         job.status = JobStatus.error
         job.error_message = message[:1000]
         job.completed_at = naive_utcnow()
+        if log is not None:
+            job.log = log
         session.commit()
     except Exception:
         logger.exception("Failed to set error state on EncodeJob %s", job_id)
@@ -454,15 +505,14 @@ def encode_extract(
     For rip_method='makemkv' ISOs: uses makemkvcon mkv directly (HandBrake's
     libdvdread cannot parse MakeMKV's protected IFO structures).
 
-    For other discs: uses HandBrakeCLI stream copy.  After the run (whether
-    exit 0 or non-zero) checks the log for libdvdread IFO errors; on exit 0
-    also checks output duration via ffprobe.  Any of those signals retries
-    once with the MakeMKV method.
+    For other discs: uses HandBrakeCLI stream copy.  Any non-zero exit retries
+    once with the MakeMKV+HandBrake path.  On exit 0, also retries on
+    libdvdread IFO errors in the log or if output duration < 50% of expected.
 
     Returns True on success, False on any failure.  Never raises.
     """
     if rip_method == "makemkv":
-        return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
+        return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
 
     if not is_valid_iso(iso_path):
         _set_job_error(job_id, "Invalid/small ISO file", session_factory)
@@ -493,24 +543,21 @@ def encode_extract(
     result = _run_handbrake(command, job_id, "Extracting main feature", session_factory)
 
     if not result["success"]:
-        # Even on non-zero exit, IFO errors mean MakeMKV may succeed where
-        # HandBrake cannot (e.g. prod disc 614 THE_SIMPSONS_MOVIE_2007).
-        if _has_dvdread_errors(result["log"]):
-            logger.warning(
-                "Encode job %s: HandBrake exited non-zero with libdvdread IFO errors "
-                "— retrying with MakeMKV",
-                job_id,
-            )
-            _update_job_progress(
-                job_id, 0, "Retrying with MakeMKV (IFO error)", session_factory,
-            )
-            try:
-                os.remove(output_path)
-            except FileNotFoundError:
-                pass
-            return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
-        _set_job_error(job_id, "HandBrakeCLI exited non-zero during extract", session_factory)
-        return False
+        # Retry with the MakeMKV+HandBrake path after ANY HandBrake failure:
+        # IFO errors, non-monotonic DTS, error 4, or any other non-zero exit.
+        logger.warning(
+            "Encode job %s: HandBrake extract failed (non-zero exit) "
+            "— retrying with MakeMKV path",
+            job_id,
+        )
+        _update_job_progress(
+            job_id, 0, "Retrying with MakeMKV path", session_factory,
+        )
+        try:
+            os.remove(output_path)
+        except FileNotFoundError:
+            pass
+        return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
 
     if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
         _set_job_error(job_id, "Output file missing or empty after extract", session_factory)
@@ -521,15 +568,15 @@ def encode_extract(
     if _has_dvdread_errors(result["log"]):
         logger.warning(
             "Encode job %s: HandBrake reported libdvdread IFO errors — "
-            "retrying with MakeMKV",
+            "retrying with MakeMKV path",
             job_id,
         )
-        _update_job_progress(job_id, 0, "Retrying with MakeMKV (IFO error)", session_factory)
+        _update_job_progress(job_id, 0, "Retrying with MakeMKV path (IFO error)", session_factory)
         try:
             os.remove(output_path)
         except FileNotFoundError:
             pass
-        return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
+        return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
 
     # Check 2: output duration < 50% of scan duration (catches blank-frame encodes).
     expected_secs = _hb_scan_duration_seconds(result["log"])
@@ -538,17 +585,17 @@ def encode_extract(
         if actual_secs is not None and actual_secs < expected_secs * 0.5:
             logger.warning(
                 "Encode job %s: output duration %.0fs < 50%% of expected %ds "
-                "— retrying with MakeMKV",
+                "— retrying with MakeMKV path",
                 job_id, actual_secs, expected_secs,
             )
             _update_job_progress(
-                job_id, 0, "Retrying with MakeMKV (short output)", session_factory,
+                job_id, 0, "Retrying with MakeMKV path (short output)", session_factory,
             )
             try:
                 os.remove(output_path)
             except FileNotFoundError:
                 pass
-            return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
+            return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
 
     logger.info(
         "DVD extract complete: %s -> %s (%d bytes)",
