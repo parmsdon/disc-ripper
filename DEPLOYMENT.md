@@ -429,43 +429,21 @@ sudo dnf install -y HandBrake
 **MakeMKV** (required for `rip_method=makemkv` DVD extracts — the encoder uses
 `makemkvcon mkv iso:…` for discs whose IFOs HandBrake cannot parse):
 
-Build dependencies:
+Run the install script once as the `ripper` user (uses sudo internally for
+`dnf install` and `make install`):
+
 ```bash
-sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config \
-  expat-devel ffmpeg-free-devel openssl-devel zlib-ng-compat-devel
+./scripts/install_makemkv.sh
+# Optional: pass an ISO to verify after install
+./scripts/install_makemkv.sh /mnt/datastore/dvd_store/raw/822/PURSUIT_OF_HAPPYNESS.iso
 ```
 
-Build (replace 2.0.0 with the current version from https://www.makemkv.com/download/):
-```bash
-cd /tmp
-wget https://www.makemkv.com/download/makemkv-oss-2.0.0.tar.gz
-wget https://www.makemkv.com/download/makemkv-bin-2.0.0.tar.gz
-
-tar xf makemkv-oss-2.0.0.tar.gz
-cd makemkv-oss-2.0.0
-./configure --disable-gui
-make -j$(nproc)
-sudo make install
-
-cd /tmp
-tar xf makemkv-bin-2.0.0.tar.gz
-cd makemkv-bin-2.0.0
-make -j$(nproc)
-sudo make install
-
-# Verify
-makemkvcon -r info disc:9999
-```
-
-Disable the automatic online update check (same as ripper machine):
-```bash
-sudo -u ripper mkdir -p /home/ripper/.MakeMKV
-sudo -u ripper grep -q '^app_UpdateEnable' /home/ripper/.MakeMKV/settings.conf 2>/dev/null \
-  && sudo -u ripper sed -i 's/^app_UpdateEnable.*/app_UpdateEnable = "0"/' \
-       /home/ripper/.MakeMKV/settings.conf \
-  || echo 'app_UpdateEnable = "0"' \
-       | sudo -u ripper tee -a /home/ripper/.MakeMKV/settings.conf > /dev/null
-```
+The script is idempotent: it skips the build if the target version is already
+installed, copies `~/.MakeMKV/settings.conf` from rimmer if reachable (SSH),
+otherwise writes a minimal one (auto-update disabled) and prints the copy
+command for later.  `settings.conf` lives outside the repo and is never
+committed.  To change the version, edit `MAKEMKV_VERSION` at the top of the
+script.
 
 **/etc/freetds.conf** (My Movies sync):
 
