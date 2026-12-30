@@ -2596,3 +2596,121 @@ def test_dvd_encoder_delete_plex_shows_confirm_no_also_deletes(ui_page, ui_serve
     confirm_btn.click()
     ui_page.wait_for_timeout(500)
     assert len(delete_called) > 0, "DELETE must be called after confirming"
+
+
+# ---------------------------------------------------------------------------
+# UI tests: row keying by job id (reorder regression)
+# ---------------------------------------------------------------------------
+
+def test_dvd_encoder_error_state_follows_job_on_reorder(ui_page, ui_server):
+    """An expanded error-log must follow its job id when the list reorders.
+
+    Regression: if rows were keyed by array index, expanding job A's log and
+    then getting a reversed list from the next poll would leave the expanded
+    state at list position 0 (now job B's row) instead of staying with job A.
+    The ErrorCell local state (expanded / fullLog) is what actually leaks —
+    stateless cells like progress bars are always correct.
+    """
+    import json
+
+    job_a = {**_dvd_encode_job_ext(1, "Hostel", "error", 1, "Plex"),
+             "error_message": "Hostel encode failed"}
+    job_b = {**_dvd_encode_job_ext(2, "The Simpsons Movie", "error", 1, "Plex"),
+             "error_message": "Simpsons encode failed"}
+
+    call_count = {"n": 0}
+
+    def handle_jobs(route):
+        call_count["n"] += 1
+        # First two calls: [A, B]; after that: reversed [B, A].
+        jobs = [job_a, job_b] if call_count["n"] <= 2 else [job_b, job_a]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(jobs))
+
+    def handle_log(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps({"log": "Full error log here"}))
+
+    ui_page.route("**/api/encode/jobs/*/log", handle_log)
+    ui_page.route("**/api/encode/jobs**", handle_jobs)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+    _wait_ready(ui_page)
+
+    # Expand the error log on Hostel (job A, initially row 0).
+    hostel_row = ui_page.locator("tr.encoder-job-row", has_text="Hostel").first
+    hostel_row.locator("button.encoder-error-toggle").click()
+    ui_page.wait_for_selector(".encoder-error-log", timeout=3000)
+
+    # Hostel expanded, Simpsons collapsed.
+    hostel_row = ui_page.locator("tr.encoder-job-row", has_text="Hostel").first
+    simpsons_row = ui_page.locator("tr.encoder-job-row", has_text="Simpsons").first
+    assert hostel_row.locator(".encoder-error-log").count() > 0, (
+        "Hostel log must be expanded after clicking toggle"
+    )
+    assert simpsons_row.locator(".encoder-error-log").count() == 0, (
+        "Simpsons log must be collapsed before reorder"
+    )
+
+    # Let poll cycles run so the reversed list is served (poll interval = 1 s).
+    ui_page.wait_for_timeout(2500)
+
+    # After reorder (Simpsons is now first in the list): expansion must stay
+    # with Hostel's job id, not at list position 0.
+    hostel_row = ui_page.locator("tr.encoder-job-row", has_text="Hostel").first
+    simpsons_row = ui_page.locator("tr.encoder-job-row", has_text="Simpsons").first
+    assert hostel_row.locator(".encoder-error-log").count() > 0, (
+        "Hostel expanded log must follow the job id after list reorder — "
+        "if rows were keyed by index, expansion would stay at position 0 (now Simpsons)"
+    )
+    assert simpsons_row.locator(".encoder-error-log").count() == 0, (
+        "Simpsons row must remain collapsed after reorder"
+    )
+
+
+def test_cd_encoder_rows_keyed_by_job_id_on_reorder(ui_page, ui_server):
+    """CD encoder: each row's name and progress must stay matched to its job
+    id when the list reorders between polls."""
+    import json
+
+    job_a = {
+        **_cd_encode_job(1, "Kind of Blue", status="running"),
+        "progress_percent": 20,
+        "started_at": "2026-01-01T12:00:00",
+    }
+    job_b = {
+        **_cd_encode_job(2, "Dark Side of the Moon", status="running"),
+        "progress_percent": 80,
+        "started_at": "2026-01-01T12:00:00",
+    }
+
+    call_count = {"n": 0}
+
+    def handle_jobs(route):
+        call_count["n"] += 1
+        # First call: [A, B]; subsequent: reversed [B, A].
+        jobs = [job_a, job_b] if call_count["n"] == 1 else [job_b, job_a]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(jobs))
+
+    ui_page.route("**/api/encode/jobs**", handle_jobs)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/cd-encoders")
+    _wait_ready(ui_page)
+
+    # Initial render: Kind of Blue first (20%), Dark Side second (80%).
+    rows = ui_page.locator("tr.encoder-job-row")
+    assert rows.count() == 2, "Both CD jobs must be visible"
+
+    # Wait for a poll to deliver the reversed list (poll interval = 1 s).
+    ui_page.wait_for_timeout(1800)
+
+    # After reorder each row's name and progress must still match.
+    blue_row = ui_page.locator("tr.encoder-job-row", has_text="Kind of Blue").first
+    dark_row  = ui_page.locator("tr.encoder-job-row", has_text="Dark Side").first
+    assert blue_row.count() == 1, "Kind of Blue row must still be present after reorder"
+    assert dark_row.count() == 1, "Dark Side row must still be present after reorder"
+    assert "20" in blue_row.inner_text(), (
+        "Kind of Blue must still show 20% after reorder"
+    )
+    assert "80" in dark_row.inner_text(), (
+        "Dark Side must still show 80% after reorder"
+    )
