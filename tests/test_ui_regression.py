@@ -2295,3 +2295,65 @@ def test_cd_encoder_combined_search_and_status(ui_page, ui_server):
     assert "status=queued" in last, last
 
 
+def test_dvd_encoder_no_flicker_across_polls(ui_page, ui_server):
+    """Filtered results must stay filtered for >3 s (several poll cycles).
+
+    Regression: a pre-search response arriving late, or a poll sending without
+    the search term, would overwrite the filtered list with the full list.
+    """
+    import json
+    all_jobs = [_dvd_encode_job(1, "Jaws"), _dvd_encode_job(2, "Citizen Kane")]
+
+    ui_page.route("**/api/encode/jobs**", lambda r: _mock_encoder_jobs(r, all_jobs))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    # Both jobs visible before search.
+    body = ui_page.locator("body").inner_text()
+    assert "Jaws" in body and "Citizen Kane" in body
+
+    # Type search and wait for initial debounce.
+    ui_page.locator("input.catalog-search-input").first.fill("Jaws")
+    ui_page.wait_for_timeout(450)
+
+    body = ui_page.locator("body").inner_text()
+    assert "Citizen Kane" not in body, "List must be filtered after search"
+
+    # Wait >3 s to let several poll cycles run; list must stay filtered.
+    ui_page.wait_for_timeout(3200)
+
+    body = ui_page.locator("body").inner_text()
+    assert "Jaws" in body, "Matching job must still be visible after 3 s"
+    assert "Citizen Kane" not in body, (
+        "List must stay filtered after 3 poll cycles — "
+        "poll must send search= param and stale responses must be discarded"
+    )
+
+
+def test_cd_encoder_no_flicker_across_polls(ui_page, ui_server):
+    """CD Encoders: filtered results must stay filtered for >3 s."""
+    import json
+    all_jobs = [_cd_encode_job(1, "Kind of Blue"), _cd_encode_job(2, "Dark Side of the Moon")]
+
+    ui_page.route("**/api/encode/jobs**", lambda r: _mock_encoder_jobs(r, all_jobs))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/cd-encoders")
+
+    body = ui_page.locator("body").inner_text()
+    assert "Kind of Blue" in body and "Dark Side" in body
+
+    ui_page.locator("input.catalog-search-input").first.fill("Kind")
+    ui_page.wait_for_timeout(450)
+
+    body = ui_page.locator("body").inner_text()
+    assert "Dark Side" not in body, "List must be filtered after search"
+
+    ui_page.wait_for_timeout(3200)
+
+    body = ui_page.locator("body").inner_text()
+    assert "Kind of Blue" in body, "Matching job must still be visible after 3 s"
+    assert "Dark Side" not in body, (
+        "CD Encoders list must stay filtered after 3 poll cycles"
+    )
+
+

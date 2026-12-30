@@ -194,25 +194,28 @@ export default function CdEncoders() {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("default");
 
-  // Refs let fetchJobs read the latest search/sort without restarting the poll interval.
-  const statusFilterRef = useRef(statusFilter);
+  // Refs updated synchronously on every render so the interval and debounce always
+  // read the current search/sort; no useEffect needed (avoids a timing gap).
   const searchRef = useRef(search);
   const sortRef = useRef(sort);
-  useEffect(() => { statusFilterRef.current = statusFilter; }, [statusFilter]);
-  useEffect(() => { searchRef.current = search; }, [search]);
-  useEffect(() => { sortRef.current = sort; }, [sort]);
+  searchRef.current = search;
+  sortRef.current = sort;
+
+  // Monotonic request ID: only the response to the latest request updates state.
+  const reqIdRef = useRef(0);
 
   const fetchJobs = useCallback(() => {
     const filter = statusFilter;
     const s = searchRef.current;
     const so = sortRef.current;
+    const reqId = ++reqIdRef.current;
     const params = { media_type: "cd" };
     if (filter !== "all") params.status = filter;
     if (s) params.search = s;
     if (so !== "default") params.sort = so;
     api.getEncodeJobs(params)
-      .then((data) => { if (statusFilterRef.current === filter) setJobs(data); })
-      .catch(() => { if (statusFilterRef.current === filter) setJobs([]); });
+      .then((data) => { if (reqIdRef.current === reqId) setJobs(data); })
+      .catch(() => { if (reqIdRef.current === reqId) setJobs([]); });
   }, [statusFilter]);
 
   const fetchStats = useCallback(() => {
