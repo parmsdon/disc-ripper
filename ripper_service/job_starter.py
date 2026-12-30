@@ -33,7 +33,14 @@ from ripper_service.log_writer import write_log_event
 from ripper_service.region_patcher import patch_region_if_needed
 from ripper_service.disc_id import compute_dvd_id
 from ripper_service.makemkv_worker import run_makemkv
-from ripper_service.rip_worker import run_cdparanoia, run_dvdbackup, run_mkisofs, scan_for_copy_protection
+from ripper_service.rip_worker import (
+    check_iso_completeness,
+    read_disc_size_bytes,
+    run_cdparanoia,
+    run_dvdbackup,
+    run_mkisofs,
+    scan_for_copy_protection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -818,6 +825,12 @@ def _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mo
         active_jobs.unregister(rip_job_id)
         return
 
+    disc_size_bytes: "int | None" = None
+    if not fake_rip_mode:
+        disc_size_bytes = read_disc_size_bytes(device_path)
+        if disc_size_bytes:
+            logger.debug("Rip job %s: disc size %d bytes", rip_job_id, disc_size_bytes)
+
     try:
         result = run_dvdbackup(
             device_path, scratch_dir, disc_label, fake_rip_mode, rip_job_id, session_factory,
@@ -950,6 +963,14 @@ def _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mo
                 _cleanup_scratch_dir(scratch_dir)
                 active_jobs.unregister(rip_job_id)
                 return
+            if mkiso_result["success"] and not fake_rip_mode:
+                complete, reason = check_iso_completeness(iso_path, video_ts_parent, disc_size_bytes)
+                if not complete:
+                    logger.warning("Rip job %s: dirty-fallback ISO incomplete: %s", rip_job_id, reason)
+                    _append_to_log(rip_job_id, f"[ISO completeness] FAILED: {reason}", session_factory)
+                    write_log_event(session_factory, "dvdbackup_incomplete_iso", drive_label=label,
+                        disc_id=disc_id, outcome="error", detail=reason[:300])
+                    mkiso_result = {"success": False, "log": f"ISO completeness failed: {reason}", "return_code": None}
             if mkiso_result["success"]:
                 _finish_success(rip_job_id, label, disc_id, iso_dir, cfg, scratch_dir, session_factory, dirty=True,
                     dvdbackup_outcome="dirty", makemkv_outcome="failed", makemkv_start=makemkv_start)
@@ -978,6 +999,15 @@ def _run_job_inner(rip_job_id, device_path, scratch_dir, disc_label, fake_rip_mo
         logger.info("Rip job %s rolled back during mkisofs — skipping normal completion handling", rip_job_id)
         active_jobs.unregister(rip_job_id)
         return
+
+    if mkiso_result["success"] and not fake_rip_mode:
+        complete, reason = check_iso_completeness(iso_path, video_ts_parent, disc_size_bytes)
+        if not complete:
+            logger.warning("Rip job %s: ISO completeness check failed: %s", rip_job_id, reason)
+            _append_to_log(rip_job_id, f"[ISO completeness] FAILED: {reason}", session_factory)
+            write_log_event(session_factory, "dvdbackup_incomplete_iso", drive_label=label,
+                disc_id=disc_id, outcome="error", detail=reason[:300])
+            mkiso_result = {"success": False, "log": f"ISO completeness failed: {reason}", "return_code": None}
 
     if mkiso_result["success"]:
         _finish_success(rip_job_id, label, disc_id, iso_dir, cfg, scratch_dir, session_factory, dirty,

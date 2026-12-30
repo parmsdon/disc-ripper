@@ -14,9 +14,11 @@ import pty
 import re
 import select
 import string
+import struct
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from common.models import RipJob, naive_utcnow
 from ripper_service import active_jobs
@@ -295,6 +297,87 @@ def sanitize_volume_label(label: str) -> str:
     """
     sanitized = "".join(c if c in _ISO9660_SAFE else "_" for c in label.upper())[:32]
     return sanitized or "DVD"
+
+
+def read_disc_size_bytes(device_path: str) -> "int | None":
+    """Return the optical disc's total byte count via blockdev, or None on failure."""
+    try:
+        result = subprocess.run(
+            ["blockdev", "--getsize64", device_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0:
+            return int(result.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def _vts_count_from_ifo(video_ts_dir: Path) -> "int | None":
+    """Read vmg_nr_of_title_sets from VIDEO_TS.IFO (big-endian uint16 at offset 0x3E)."""
+    ifo = video_ts_dir / "VIDEO_TS.IFO"
+    try:
+        data = ifo.read_bytes()
+        if len(data) >= 0x3E + 2:
+            return struct.unpack_from(">H", data, 0x3E)[0]
+    except OSError:
+        pass
+    return None
+
+
+def check_iso_completeness(
+    iso_path: str,
+    video_ts_parent: str,
+    disc_size_bytes: "int | None" = None,
+) -> "tuple[bool, str]":
+    """
+    Check whether the ISO built from video_ts_parent looks complete.
+
+    Two independent checks (either failure triggers the MakeMKV fallback):
+    1. Size ratio: iso_size < 50% of disc_size_bytes (when disc_size_bytes is known).
+    2. VTS structure: each VTS in VIDEO_TS.IFO (by vmg_nr_of_title_sets) must have
+       its first title VOB (VTS_XX_1.VOB). A missing title VOB means dvdbackup
+       silently omitted that title's content.
+
+    Returns (complete: bool, reason: str). reason is non-empty when not complete.
+    Never raises.
+    """
+    # --- Check 1: size ratio ---
+    if disc_size_bytes and disc_size_bytes > 0:
+        try:
+            iso_size = os.path.getsize(iso_path)
+            if iso_size < disc_size_bytes * 0.5:
+                pct = iso_size / disc_size_bytes * 100
+                return False, (
+                    f"ISO ({iso_size:,} B) is only {pct:.0f}% of disc size "
+                    f"({disc_size_bytes:,} B) — dvdbackup may have silently omitted content"
+                )
+        except OSError:
+            pass
+
+    # --- Check 2: VTS title VOBs ---
+    video_ts = Path(video_ts_parent) / "VIDEO_TS"
+    if not video_ts.is_dir():
+        return True, ""
+
+    vts_count = _vts_count_from_ifo(video_ts)
+    if not vts_count:
+        return True, ""  # can't determine VTS count; skip structural check
+
+    missing = []
+    for vts_num in range(1, vts_count + 1):
+        title_vob = video_ts / f"VTS_{vts_num:02d}_1.VOB"
+        if not title_vob.exists():
+            missing.append(f"VTS_{vts_num:02d}")
+
+    if missing:
+        return False, (
+            f"Title VOBs missing for {', '.join(missing)} "
+            f"(VIDEO_TS.IFO lists {vts_count} title set(s)) — "
+            f"dvdbackup silently omitted title content (incomplete ISO)"
+        )
+
+    return True, ""
 
 
 def run_mkisofs(scratch_subdir, output_iso_path, volume_label, fake_mode, rip_job_id, session_factory) -> dict:

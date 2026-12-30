@@ -38,6 +38,7 @@ from common.models import (
 from ripper_service.disc_id import compute_dvd_id
 from ripper_service.log_writer import write_log_event
 from ripper_service.makemkv_worker import find_disc_index
+from ripper_service.rip_worker import check_iso_completeness
 
 logger = logging.getLogger(__name__)
 
@@ -1281,6 +1282,20 @@ def _action_dvdbackup_from_image(
     if not iso_path.exists() or iso_path.stat().st_size == 0:
         _write_log_line(log_file, "ERROR: mkisofs produced no output file")
         return False, None, False, True  # dvdbackup ok, mkisofs failed
+
+    # Completeness check: even if mkisofs exits 0, the ISO may be missing
+    # title VOBs that dvdbackup silently failed to copy.  source_dir still
+    # exists here (removed below on success), so the structure check is valid.
+    img_size: "int | None" = None
+    try:
+        img_size = img_path.stat().st_size
+    except OSError:
+        pass
+    complete, reason = check_iso_completeness(str(iso_path), str(source_dir), disc_size_bytes=img_size)
+    if not complete:
+        _write_log_line(log_file, f"ERROR: ISO completeness check failed: {reason}")
+        logger.warning("Rescue run %s: incomplete ISO: %s", run_id, reason)
+        return False, None, False, True  # treat as mkisofs failed so caller can try MakeMKV
 
     _update_output_bytes(run_id, iso_path, session_factory)
 

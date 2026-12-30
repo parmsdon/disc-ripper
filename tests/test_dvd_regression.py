@@ -112,13 +112,18 @@ Scenarios:
 151.  v1_collection_imdb_norm    – empty/whitespace/tt0000000/tt0+ IMDb IDs normalised to null
 149.  v1_collection_grouping     – multi-disc rips of same catalog_id → one entry
 150.  v1_collection_field_types  – year int, discs list of int, tmdb_id only when present
+158.  iso_completeness_missing_title_vob   – VTS_01_1.VOB absent → incomplete; triggers MakeMKV fallback
+159.  iso_completeness_size_ratio          – ISO < 50% of disc_size_bytes → incomplete
+160.  rescue_make_iso_incomplete_triggers_makemkv_fallback – rescue: incomplete ISO → mkisofs_failed=True
 """
 import importlib.util
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
+import unittest.mock
 from datetime import datetime
 from pathlib import Path
 
@@ -8843,5 +8848,128 @@ def test_delete_encode_cascade_audit_lists_all_missing(flask_client):
     expected = {extract_prof.name, plex_prof.name, iphone_prof.name}
     assert missing_profile_names == expected, (
         f"Expected all three profiles missing; got {missing_profile_names}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# ISO completeness check (Scenarios 158–160)
+# ---------------------------------------------------------------------------
+
+def _make_video_ts(base: Path, vts_count: int, missing_vts: "set[int] | None" = None) -> Path:
+    """Create a VIDEO_TS directory under base with the given structure.
+
+    vts_count is written into VIDEO_TS.IFO at offset 0x3E.
+    For each VTS 1..vts_count, VTS_XX_0.IFO and VTS_XX_1.VOB are created
+    unless that VTS number is in missing_vts (simulates dvdbackup silent omission).
+    Returns the directory containing VIDEO_TS/ (the video_ts_parent).
+    """
+    missing_vts = missing_vts or set()
+    vts_dir = base / "VIDEO_TS"
+    vts_dir.mkdir(parents=True, exist_ok=True)
+
+    # VIDEO_TS.IFO: enough bytes to hold the vts_count field at 0x3E
+    ifo_data = bytearray(0x100)
+    struct.pack_into(">H", ifo_data, 0x3E, vts_count)
+    (vts_dir / "VIDEO_TS.IFO").write_bytes(bytes(ifo_data))
+
+    for n in range(1, vts_count + 1):
+        # VTS_XX_0.IFO — non-trivial (4 KiB so size threshold won't skip it)
+        (vts_dir / f"VTS_{n:02d}_0.IFO").write_bytes(b"\x00" * 4096)
+        (vts_dir / f"VTS_{n:02d}_0.VOB").write_bytes(b"\x00" * 2048)
+        if n not in missing_vts:
+            # Title VOB — only created when this VTS is NOT simulating a silent omission
+            (vts_dir / f"VTS_{n:02d}_1.VOB").write_bytes(b"\x00" * 1024 * 1024)
+
+    return base
+
+
+# Scenario 158: check_iso_completeness – VTS_01 missing title VOBs → incomplete
+def test_iso_completeness_missing_title_vob():
+    """Foxy-Brown shape: VIDEO_TS.IFO says 3 VTS sets; VTS_01_1.VOB absent → incomplete."""
+    from ripper_service.rip_worker import check_iso_completeness
+
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = _make_video_ts(Path(tmp), vts_count=3, missing_vts={1})
+        iso = Path(tmp) / "disc.iso"
+        iso.write_bytes(b"\x00" * (200 * 1024 * 1024))  # 200 MiB
+
+        complete, reason = check_iso_completeness(str(iso), str(parent))
+
+        assert not complete, "Must be incomplete when VTS_01_1.VOB is absent"
+        assert "VTS_01" in reason
+        assert "title" in reason.lower() or "vob" in reason.lower()
+
+
+# Scenario 159: check_iso_completeness – size ratio < 50% → incomplete
+def test_iso_completeness_size_ratio():
+    """ISO is only 2% of disc_size_bytes (like Foxy Brown 91 MiB / 3.4 GiB) → incomplete."""
+    from ripper_service.rip_worker import check_iso_completeness
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Complete VIDEO_TS structure (all VOBs present) so only size triggers
+        parent = _make_video_ts(Path(tmp), vts_count=2)
+        iso = Path(tmp) / "disc.iso"
+        iso.write_bytes(b"\x00" * (91 * 1024 * 1024))  # 91 MiB, like Foxy Brown
+
+        disc_size = 3_677_239_296  # 3.4 GiB, like Foxy Brown physical disc
+
+        complete, reason = check_iso_completeness(str(iso), str(parent), disc_size_bytes=disc_size)
+
+        assert not complete, "Must be incomplete when ISO is only 2% of disc size"
+        assert "%" in reason or "disc size" in reason.lower()
+
+
+# Scenario 160: rescue make_iso – incomplete ISO triggers MakeMKV fallback
+def test_rescue_make_iso_incomplete_triggers_makemkv_fallback(db):
+    """_action_dvdbackup_from_image returns mkisofs_failed=True when ISO is incomplete.
+
+    Shape: dvdbackup rc=0, mkisofs rc=0, but VIDEO_TS has VTS_01 missing title VOBs.
+    The caller (_action_make_iso_and_replace) should then try MakeMKV.
+    """
+    from ripper_service.rescue_worker import _action_dvdbackup_from_image
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        iso_path = work_folder / "test.iso"
+        log_path = work_folder / "run_160.log"
+
+        # img_path must exist so stat() doesn't fail; size doesn't matter for
+        # the VTS check (and we want VTS path to trigger, not size path).
+        img_path.write_bytes(b"\x00" * 1024)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-160")
+        disc.status = DiscStatus.ripped
+        session.commit()
+
+        disc_label = disc.volume_label or f"disc_{disc.id}"
+        run_id = 160
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
+            cmd_name = cmd[0] if cmd else ""
+            if "dvdbackup" in cmd_name:
+                # Create incomplete VIDEO_TS: VTS_01 missing title VOBs
+                tmp_dir = work_folder / f"dvdbackup_tmp_{run_id}"
+                parent = _make_video_ts(tmp_dir / disc_label, vts_count=1, missing_vts={1})
+            elif "mkisofs" in cmd_name and output_bytes_path is not None:
+                # Tiny ISO — matches the incomplete content
+                output_bytes_path.write_bytes(b"\x00" * (500 * 1024))
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ):
+                ok, iso_result, fp_mismatch, mkisofs_failed = _action_dvdbackup_from_image(
+                    run_id, disc.id, img_path, work_folder, iso_path,
+                    disc, log_file, factory, threading.Event(),
+                )
+
+    assert ok is False, "Must fail when ISO is incomplete"
+    assert mkisofs_failed is True, (
+        "mkisofs_failed must be True so caller can fall back to MakeMKV"
     )
 
