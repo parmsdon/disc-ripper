@@ -2357,3 +2357,62 @@ def test_cd_encoder_no_flicker_across_polls(ui_page, ui_server):
     )
 
 
+def test_dvd_encoder_loads_with_slow_api(ui_page, ui_server):
+    """List must load and keep updating when API responses take >1 s (longer than poll interval).
+
+    Regression: reqId guard superseded every in-flight request before it could land,
+    leaving the page stuck on "Loading…" on prod with a large queue.
+    Fix: poll ticks skip when a request is in-flight; only user actions abort in-flight.
+    """
+    import time
+    all_jobs = [_dvd_encode_job(1, "Alien"), _dvd_encode_job(2, "Blade Runner")]
+
+    def _handle_slow(route):
+        time.sleep(1.2)  # slower than the 1-second poll interval
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle_slow)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    ui_page.goto(f"{BASE_URL}/dvd-encoders")
+
+    # Wait for data to appear (may take >1 s due to slow API).
+    ui_page.wait_for_function(
+        "() => document.body.innerText.includes('Alien')",
+        timeout=10000,
+    )
+    body = ui_page.locator("body").inner_text()
+    assert "Blade Runner" in body, "All jobs must appear with slow API"
+    assert "Loading" not in body, "Page must not be stuck on Loading…"
+
+    # Keeps updating: wait several seconds and verify list still has content.
+    ui_page.wait_for_timeout(3500)
+    body = ui_page.locator("body").inner_text()
+    assert "Alien" in body, "List must still have content after 3 s with slow API"
+
+
+def test_cd_encoder_loads_with_slow_api(ui_page, ui_server):
+    """CD Encoders list must load and keep updating when API responses take >1 s."""
+    import time
+    all_jobs = [_cd_encode_job(1, "Kind of Blue"), _cd_encode_job(2, "Giant Steps")]
+
+    def _handle_slow(route):
+        time.sleep(1.2)
+        _mock_encoder_jobs(route, all_jobs)
+
+    ui_page.route("**/api/encode/jobs**", _handle_slow)
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    ui_page.goto(f"{BASE_URL}/cd-encoders")
+
+    ui_page.wait_for_function(
+        "() => document.body.innerText.includes('Kind of Blue')",
+        timeout=10000,
+    )
+    body = ui_page.locator("body").inner_text()
+    assert "Giant Steps" in body, "All jobs must appear with slow API"
+    assert "Loading" not in body
+
+    ui_page.wait_for_timeout(3500)
+    body = ui_page.locator("body").inner_text()
+    assert "Kind of Blue" in body, "CD list must still have content after 3 s with slow API"
+
+

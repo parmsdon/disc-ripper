@@ -273,21 +273,35 @@ export default function DvdEncoders() {
   searchRef.current = search;
   sortRef.current = sort;
 
-  // Monotonic request ID: only the response to the latest request updates state.
-  const reqIdRef = useRef(0);
+  // Tracks the in-flight AbortController. Poll ticks skip if one exists; user-triggered
+  // fetches (search/sort/status change) abort the in-flight request and send fresh.
+  const abortRef = useRef(null);
 
-  const fetchJobs = useCallback(() => {
+  const fetchJobs = useCallback((opts = {}) => {
+    const { skipIfBusy = false } = opts;
+    if (skipIfBusy && abortRef.current) return;
+    if (abortRef.current) abortRef.current.abort();
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     const filter = statusFilter;
     const s = searchRef.current;
     const so = sortRef.current;
-    const reqId = ++reqIdRef.current;
     const params = { media_type: "dvd" };
     if (filter !== "all") params.status = filter;
     if (s) params.search = s;
     if (so !== "default") params.sort = so;
-    api.getEncodeJobs(params)
-      .then((data) => { if (reqIdRef.current === reqId) setJobs(data); })
-      .catch(() => { if (reqIdRef.current === reqId) setJobs([]); });
+    api.getEncodeJobs(params, controller.signal)
+      .then((data) => {
+        if (abortRef.current === controller) abortRef.current = null;
+        setJobs(data);
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        if (abortRef.current === controller) abortRef.current = null;
+        setJobs([]);
+      });
   }, [statusFilter]);
 
   const fetchStats = useCallback(() => {
@@ -313,8 +327,11 @@ export default function DvdEncoders() {
   useEffect(() => {
     fetchJobs();
     fetchStats();
-    const iv = setInterval(() => { fetchJobs(); fetchStats(); }, 1000);
-    return () => clearInterval(iv);
+    const iv = setInterval(() => { fetchJobs({ skipIfBusy: true }); fetchStats(); }, 1000);
+    return () => {
+      clearInterval(iv);
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, [fetchJobs, fetchStats]);
 
   async function toggleEnabled() {

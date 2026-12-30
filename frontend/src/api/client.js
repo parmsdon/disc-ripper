@@ -143,9 +143,9 @@ export const api = {
     request(`/discs/check-temp-name?name=${encodeURIComponent(name)}&disc_id=${discId}&type=${type}`),
 
   // Encode jobs
-  getEncodeJobs: (params = {}) => {
+  getEncodeJobs: (params = {}, signal) => {
     const qs = new URLSearchParams(params).toString();
-    return request(`/encode/jobs${qs ? `?${qs}` : ""}`);
+    return request(`/encode/jobs${qs ? `?${qs}` : ""}`, signal ? { signal } : {});
   },
   getEncodeStats: () => request("/encode/stats"),
   getEncodeProfiles: () => request("/encode/profiles"),
