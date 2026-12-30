@@ -116,7 +116,8 @@ Scenarios:
 159.  iso_completeness_size_ratio          – ISO < 50% of disc_size_bytes → incomplete
 160.  rescue_make_iso_incomplete_triggers_makemkv_fallback – rescue: incomplete ISO → mkisofs_failed=True
 161.  encode_extract_uses_makemkv_for_makemkv_disc – rip_method=makemkv → makemkvcon used, HandBrake skipped
-162.  encode_extract_fallback_on_dvdread_error – HandBrake IFO error in log → retries with MakeMKV
+162.  encode_extract_fallback_on_dvdread_error – HandBrake IFO error in log (exit 0) → retries with MakeMKV
+163.  encode_extract_fallback_on_dvdread_error_nonzero – HandBrake IFO error (exit non-zero) → retries with MakeMKV
 """
 import importlib.util
 import os
@@ -9074,3 +9075,58 @@ def test_encode_extract_fallback_on_dvdread_error(tmp_path):
 
     assert result is True, "encode_extract must return True after MakeMKV retry"
     assert len(mkv_called) == 1, "encode_extract_makemkv must be called on IFO error"
+
+# ---------------------------------------------------------------------------
+# Scenario 163: encode_extract retries with MakeMKV when HandBrake exits
+# non-zero but the log contains libdvdread IFO errors (e.g. disc 614,
+# THE_SIMPSONS_MOVIE_2007, rip_method=NULL).
+# ---------------------------------------------------------------------------
+
+def test_encode_extract_fallback_on_dvdread_error_nonzero(tmp_path):
+    """
+    Scenario 163: HandBrake exits non-zero AND log contains libdvdread IFO
+    errors → encode_extract must retry with encode_extract_makemkv, not set
+    an error directly.
+    """
+    from encoder_service.dvd_encoder import encode_extract
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    mkv_called = []
+
+    def fake_run_handbrake(cmd, *args, **kwargs):
+        # Non-zero exit with IFO errors in the log — no output file created
+        return {
+            "success": False,
+            "log": (
+                "libdvdread: CHECK_VALUE failed in ifo_read.c:2457\n"
+                "libdvdread: Unable to read invalid PGC\n"
+                "HandBrakeCLI: error reading title\n"
+            ),
+        }
+
+    def fake_encode_extract_makemkv(iso, out, jid, sf):
+        mkv_called.append(True)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"\x00" * 2048)
+        return True
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch(
+             "encoder_service.dvd_encoder.encode_extract_makemkv",
+             fake_encode_extract_makemkv,
+         ), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
+        result = encode_extract(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is True, "encode_extract must return True after MakeMKV retry"
+    assert len(mkv_called) == 1, (
+        "encode_extract_makemkv must be called when HandBrake exits non-zero "
+        "with libdvdread IFO errors"
+    )

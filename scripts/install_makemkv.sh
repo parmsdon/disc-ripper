@@ -6,9 +6,14 @@
 # See DEPLOYMENT.md § 4.1 for context.
 #
 # Usage:
-#   ./scripts/install_makemkv.sh [/path/to/test.iso]
+#   ./scripts/install_makemkv.sh [--accept-eula] [/path/to/test.iso]
 #
-# Optional argument: an ISO path to verify against after install.
+#   --accept-eula  Pre-accept the MakeMKV EULA non-interactively by creating
+#                  tmp/eula_accepted in the bin build dir before make install.
+#                  Without this flag the EULA prompt is left interactive.
+#
+# Optional positional argument: an ISO path to run a verification scan after
+# install.
 #
 # Version to install. Versions on rimmer and app/encoder machines need not
 # match — each machine tracks whatever version works best for its role.
@@ -19,6 +24,19 @@ MAKEMKV_VERSION="2.1.0"
 RIMMER_HOST="rimmer"
 RIMMER_USER="ripper"
 
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+ACCEPT_EULA=false
+TEST_ISO=""
+for arg in "$@"; do
+    case "${arg}" in
+        --accept-eula) ACCEPT_EULA=true ;;
+        -*)            echo "Unknown option: ${arg}" >&2; exit 1 ;;
+        *)             TEST_ISO="${arg}" ;;
+    esac
+done
+
 set -euo pipefail
 
 _done() { echo "  [done] $*"; }
@@ -26,6 +44,27 @@ _skip() { echo "  [skip] $*"; }
 _info() { echo "  [info] $*"; }
 _warn() { echo "  [warn] $*"; }
 _step() { echo ""; echo "=== $* ==="; }
+
+# ---------------------------------------------------------------------------
+# ERR trap: when a build is in progress (_BUILD_DIR is set), print the last
+# 30 lines of the build log and remind the user where the dir is.
+# ---------------------------------------------------------------------------
+_BUILD_DIR=""
+
+trap '
+  status=$?
+  if [[ -n "${_BUILD_DIR}" && -d "${_BUILD_DIR}" ]]; then
+    echo "" >&2
+    echo "Build failed (exit ${status}) — build directory preserved: ${_BUILD_DIR}" >&2
+    LOG="${_BUILD_DIR}/build.log"
+    if [[ -f "${LOG}" ]]; then
+      echo "" >&2
+      echo "=== Last 30 lines of build.log ===" >&2
+      tail -30 "${LOG}" >&2
+      echo "=== (full log: ${LOG}) ===" >&2
+    fi
+  fi
+' ERR
 
 # ---------------------------------------------------------------------------
 # Preflight
@@ -79,19 +118,19 @@ if [[ "${SKIP_BUILD}" == false ]]; then
     fi
 
     # --- download ---
-    BUILD_DIR=$(mktemp -d /tmp/makemkv_build_XXXXXX)
-    _info "build directory: ${BUILD_DIR}"
+    _BUILD_DIR=$(mktemp -d /tmp/makemkv_build_XXXXXX)
+    BUILD_LOG="${_BUILD_DIR}/build.log"
+    _info "build directory: ${_BUILD_DIR}"
 
-    # Keep dir on failure so it can be inspected; clean up only on success.
-    # Trap is set/cleared around the success path at the end of this block.
+    OSS_TARBALL="${_BUILD_DIR}/makemkv-oss-${MAKEMKV_VERSION}.tar.gz"
+    BIN_TARBALL="${_BUILD_DIR}/makemkv-bin-${MAKEMKV_VERSION}.tar.gz"
 
-    OSS_TARBALL="${BUILD_DIR}/makemkv-oss-${MAKEMKV_VERSION}.tar.gz"
-    BIN_TARBALL="${BUILD_DIR}/makemkv-bin-${MAKEMKV_VERSION}.tar.gz"
-
-    _info "downloading sources"
+    _info "downloading makemkv-oss-${MAKEMKV_VERSION}.tar.gz"
     curl -fL --progress-bar \
         "https://www.makemkv.com/download/makemkv-oss-${MAKEMKV_VERSION}.tar.gz" \
         -o "${OSS_TARBALL}"
+
+    _info "downloading makemkv-bin-${MAKEMKV_VERSION}.tar.gz"
     curl -fL --progress-bar \
         "https://www.makemkv.com/download/makemkv-bin-${MAKEMKV_VERSION}.tar.gz" \
         -o "${BIN_TARBALL}"
@@ -104,7 +143,7 @@ if [[ "${SKIP_BUILD}" == false ]]; then
             _warn "file reports: ${FILE_TYPE}"
             echo "" >&2
             echo "ERROR: ${TARBALL} is not a valid gzip archive." >&2
-            echo "  Build directory left for inspection: ${BUILD_DIR}" >&2
+            echo "  Build directory preserved: ${_BUILD_DIR}" >&2
             echo "  Try: file ${TARBALL}" >&2
             echo "       curl -fLI https://www.makemkv.com/download/$(basename "${TARBALL}")" >&2
             exit 1
@@ -112,26 +151,40 @@ if [[ "${SKIP_BUILD}" == false ]]; then
         _done "  $(basename "${TARBALL}"): ${FILE_TYPE}"
     done
 
-    # --- extract, using directory name from the archive itself ---
+    # --- OSS portion ---
+    _info "extracting ${OSS_TARBALL##*/}"
+    tar -xzf "${OSS_TARBALL}" -C "${_BUILD_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
+    OSS_DIR=$(tar -tzf "${OSS_TARBALL}" 2>/dev/null | head -1 | cut -d/ -f1)
+    _info "configuring (--disable-gui)"
+    ( cd "${_BUILD_DIR}/${OSS_DIR}" && ./configure --disable-gui ) 2>&1 | tee -a "${BUILD_LOG}"
     _info "building OSS portion"
-    tar -xzf "${OSS_TARBALL}" -C "${BUILD_DIR}"
-    OSS_DIR=$(tar -tzf "${OSS_TARBALL}" | head -1 | cut -d/ -f1)
-    pushd "${BUILD_DIR}/${OSS_DIR}" >/dev/null
-    ./configure --disable-gui
-    make -j"$(nproc)"
-    sudo make install
-    popd >/dev/null
+    make -j"$(nproc)" -C "${_BUILD_DIR}/${OSS_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
+    _info "installing OSS portion"
+    sudo make install -C "${_BUILD_DIR}/${OSS_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
+    _done "OSS portion installed"
 
+    # --- binary blob ---
+    _info "extracting ${BIN_TARBALL##*/}"
+    tar -xzf "${BIN_TARBALL}" -C "${_BUILD_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
+    BIN_DIR=$(tar -tzf "${BIN_TARBALL}" 2>/dev/null | head -1 | cut -d/ -f1)
+
+    if [[ "${ACCEPT_EULA}" == true ]]; then
+        mkdir -p "${_BUILD_DIR}/${BIN_DIR}/tmp"
+        touch "${_BUILD_DIR}/${BIN_DIR}/tmp/eula_accepted"
+        _info "EULA pre-accepted (--accept-eula)"
+    else
+        _info "building binary blob — EULA prompt will appear during make install"
+        _info "(re-run with --accept-eula to skip the prompt non-interactively)"
+    fi
     _info "building binary blob"
-    tar -xzf "${BIN_TARBALL}" -C "${BUILD_DIR}"
-    BIN_DIR=$(tar -tzf "${BIN_TARBALL}" | head -1 | cut -d/ -f1)
-    pushd "${BUILD_DIR}/${BIN_DIR}" >/dev/null
-    make -j"$(nproc)"
-    sudo make install
-    popd >/dev/null
+    make -j"$(nproc)" -C "${_BUILD_DIR}/${BIN_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
+    _info "installing binary blob"
+    sudo make install -C "${_BUILD_DIR}/${BIN_DIR}" 2>&1 | tee -a "${BUILD_LOG}"
+    _done "binary blob installed"
 
     # Success: clean up build dir.
-    rm -rf "${BUILD_DIR}"
+    rm -rf "${_BUILD_DIR}"
+    _BUILD_DIR=""
     _done "makemkvcon ${MAKEMKV_VERSION} installed"
 fi
 
@@ -185,7 +238,6 @@ else
     _info "(no version line seen — makemkvcon may need a drive to report its version)"
 fi
 
-TEST_ISO="${1:-}"
 if [[ -n "${TEST_ISO}" ]]; then
     _step "Test ISO: ${TEST_ISO}"
     makemkvcon -r info "iso:${TEST_ISO}" 2>&1 | grep -E 'TINFO:|MSG:|DRV:' | head -20 || true

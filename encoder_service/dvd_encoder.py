@@ -454,10 +454,10 @@ def encode_extract(
     For rip_method='makemkv' ISOs: uses makemkvcon mkv directly (HandBrake's
     libdvdread cannot parse MakeMKV's protected IFO structures).
 
-    For other discs: uses HandBrakeCLI stream copy, then checks the log for
-    libdvdread IFO errors and checks output duration via ffprobe.  If either
-    signals corruption (errors present, or output < 50% of scan duration),
-    retries once with the MakeMKV method.
+    For other discs: uses HandBrakeCLI stream copy.  After the run (whether
+    exit 0 or non-zero) checks the log for libdvdread IFO errors; on exit 0
+    also checks output duration via ffprobe.  Any of those signals retries
+    once with the MakeMKV method.
 
     Returns True on success, False on any failure.  Never raises.
     """
@@ -493,6 +493,22 @@ def encode_extract(
     result = _run_handbrake(command, job_id, "Extracting main feature", session_factory)
 
     if not result["success"]:
+        # Even on non-zero exit, IFO errors mean MakeMKV may succeed where
+        # HandBrake cannot (e.g. prod disc 614 THE_SIMPSONS_MOVIE_2007).
+        if _has_dvdread_errors(result["log"]):
+            logger.warning(
+                "Encode job %s: HandBrake exited non-zero with libdvdread IFO errors "
+                "— retrying with MakeMKV",
+                job_id,
+            )
+            _update_job_progress(
+                job_id, 0, "Retrying with MakeMKV (IFO error)", session_factory,
+            )
+            try:
+                os.remove(output_path)
+            except FileNotFoundError:
+                pass
+            return encode_extract_makemkv(iso_path, output_path, job_id, session_factory)
         _set_job_error(job_id, "HandBrakeCLI exited non-zero during extract", session_factory)
         return False
 
