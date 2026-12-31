@@ -9425,3 +9425,95 @@ def test_makemkv_pick_main_title_passes_runtime_to_selection(tmp_path):
     assert chosen in (0, 1, 2), (
         f"With 87-min runtime, should pick from the real-film group (0–2); got {chosen}"
     )
+
+# ---------------------------------------------------------------------------
+# Scenario 172: sync_catalog populates runtime_minutes from intRuntime
+# Scenario 173: sync_catalog non-fatal when intRuntime column is absent
+# ---------------------------------------------------------------------------
+
+def test_sync_catalog_populates_runtime_minutes(db):
+    """
+    Scenario 172: when My Movies returns intRuntime, sync_catalog must store
+    it in Catalog.runtime_minutes as an integer.
+    """
+    import unittest.mock
+    from mymovies_sync.sync import sync_catalog
+
+    session, _factory, drive_id, cfg, _root = db
+
+    fake_row = {
+        "intId": 375, "intCollectionNumber": 42, "nvcLocalTitle": "The Simpsons Movie",
+        "nvcOriginalTitle": None, "intProductionYear": 2007, "intRuntime": 83,
+        "nvcIMDB": None, "nvcUPC": None, "datUpdateAt": None,
+        "nvcEdition": None, "nvcVideoStandard": "PAL", "region_codes": "2",
+    }
+    mock_cursor = unittest.mock.MagicMock()
+    mock_cursor.description = [(k,) for k in fake_row]
+    mock_cursor.fetchall.return_value = [tuple(fake_row.values())]
+    mock_conn = unittest.mock.MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    with unittest.mock.patch("mymovies_sync.sync.get_connection", return_value=mock_conn):
+        result = sync_catalog(cfg, session)
+
+    assert result["errors"] == 0, f"expected 0 errors; got {result}"
+    from common.models import Catalog
+    cat = session.scalars(
+        __import__("sqlalchemy", fromlist=["select"]).select(Catalog)
+        .where(Catalog.collection_number == 42)
+    ).first()
+    assert cat is not None
+    assert cat.runtime_minutes == 83, (
+        f"runtime_minutes must be 83 (from intRuntime=83); got {cat.runtime_minutes!r}"
+    )
+
+
+def test_sync_catalog_runtime_nonfatal_missing_column(db):
+    """
+    Scenario 173: when the My Movies server lacks intRuntime (raises
+    pyodbc.Error 42S22), sync_catalog must log a warning, fall back to the
+    base query, complete the sync successfully, and leave runtime_minutes
+    as None for all rows.
+    """
+    import unittest.mock
+    import pyodbc
+    from mymovies_sync.sync import sync_catalog
+
+    session, _factory, drive_id, cfg, _root = db
+
+    # Base row (no intRuntime key)
+    fake_row = {
+        "intId": 1, "intCollectionNumber": 99, "nvcLocalTitle": "Aliens",
+        "nvcOriginalTitle": None, "intProductionYear": 1986, "nvcIMDB": None,
+        "nvcUPC": None, "datUpdateAt": None, "nvcEdition": None,
+        "nvcVideoStandard": None, "region_codes": None,
+    }
+
+    runtime_cursor = unittest.mock.MagicMock()
+    # First cursor.execute raises "Invalid column name 'intRuntime'"
+    err = pyodbc.Error("42S22", "[42S22] Invalid column name 'intRuntime'")
+    runtime_cursor.execute.side_effect = err
+
+    base_cursor = unittest.mock.MagicMock()
+    base_cursor.description = [(k,) for k in fake_row]
+    base_cursor.fetchall.return_value = [tuple(fake_row.values())]
+
+    mock_conn = unittest.mock.MagicMock()
+    # First cursor() call used by _fetch_rows (runtime attempt), second for base query
+    mock_conn.cursor.side_effect = [runtime_cursor, base_cursor]
+
+    with unittest.mock.patch("mymovies_sync.sync.get_connection", return_value=mock_conn):
+        result = sync_catalog(cfg, session)
+
+    assert result["synced"] == 1, f"sync must succeed even without intRuntime; got {result}"
+    assert result["errors"] == 0, f"expected 0 errors; got {result}"
+
+    from common.models import Catalog
+    cat = session.scalars(
+        __import__("sqlalchemy", fromlist=["select"]).select(Catalog)
+        .where(Catalog.collection_number == 99)
+    ).first()
+    assert cat is not None
+    assert cat.runtime_minutes is None, (
+        f"runtime_minutes must be None when column is absent; got {cat.runtime_minutes!r}"
+    )

@@ -7,6 +7,7 @@ sync is one-way (My Movies -> our DB), never the reverse.
 import logging
 import time
 
+import pyodbc
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
@@ -16,13 +17,15 @@ from mymovies_sync.connector import get_connection
 
 logger = logging.getLogger(__name__)
 
-_QUERY = """
+# Base query without the runtime column; _QUERY_WITH_RUNTIME adds intRuntime.
+# We try the runtime variant first and fall back silently if the column is
+# absent (guards against schema differences between My Movies versions).
+_QUERY_BASE = """
     SELECT
         t.intId,
         t.nvcLocalTitle,
         t.nvcOriginalTitle,
         t.intProductionYear,
-        t.intRunningTime,
         t.nvcIMDB,
         t.nvcUPC,
         t.datUpdateAt,
@@ -46,6 +49,66 @@ _QUERY = """
     ) tp ON tp.intTitle = t.intId
     ORDER BY t.intId
 """
+
+_QUERY_WITH_RUNTIME = """
+    SELECT
+        t.intId,
+        t.nvcLocalTitle,
+        t.nvcOriginalTitle,
+        t.intProductionYear,
+        t.intRuntime,
+        t.nvcIMDB,
+        t.nvcUPC,
+        t.datUpdateAt,
+        t.nvcEdition,
+        t.nvcVideoStandard,
+        tp.intCollectionNumber,
+        (
+            SELECT STUFF((
+                SELECT DISTINCT ',' + rc.nvcName
+                FROM tblTitleRegionCode trc
+                JOIN tblRegionCodes rc ON rc.intId = trc.intRegionCode
+                WHERE trc.intTitle = t.intId
+                FOR XML PATH(''), TYPE
+            ).value('.','NVARCHAR(MAX)'), 1, 1, '')
+        ) AS region_codes
+    FROM tblTitles t
+    LEFT JOIN (
+        SELECT intTitle, MIN(intCollectionNumber) AS intCollectionNumber
+        FROM tblTitlePersonal
+        GROUP BY intTitle
+    ) tp ON tp.intTitle = t.intId
+    ORDER BY t.intId
+"""
+
+
+def _fetch_rows(conn) -> tuple:
+    """
+    Fetch all tblTitles rows, including intRuntime when available.
+
+    Returns (rows, columns, has_runtime).  If intRuntime is not a valid
+    column on this My Movies server, logs a one-time warning, re-runs the
+    query without it, and returns has_runtime=False.
+    """
+    cursor = conn.cursor()
+    try:
+        cursor.execute(_QUERY_WITH_RUNTIME)
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
+        return rows, columns, True
+    except pyodbc.Error as exc:
+        if "Invalid column name" in str(exc):
+            logger.warning(
+                "My Movies schema: intRuntime column not found (%s); "
+                "runtime_minutes will not be populated for this sync",
+                exc,
+            )
+            cursor2 = conn.cursor()
+            cursor2.execute(_QUERY_BASE)
+            columns = [col[0] for col in cursor2.description]
+            rows = cursor2.fetchall()
+            return rows, columns, False
+        raise
 
 
 def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
@@ -74,10 +137,7 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
 
     conn = get_connection(cfg)
     try:
-        cursor = conn.cursor()
-        cursor.execute(_QUERY)
-        columns = [col[0] for col in cursor.description]
-        rows = cursor.fetchall()
+        rows, columns, has_runtime = _fetch_rows(conn)
     finally:
         conn.close()
 
@@ -137,7 +197,12 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
             existing.edition = data.get("nvcEdition") or None   # coerce "" → None
             existing.video_standard = data.get("nvcVideoStandard") or None
             existing.region_codes = data.get("region_codes") or None
-            existing.runtime_minutes = data.get("intRunningTime") or None
+            if has_runtime:
+                try:
+                    raw_rt = data.get("intRuntime")
+                    existing.runtime_minutes = int(raw_rt) if raw_rt is not None else None
+                except (TypeError, ValueError):
+                    existing.runtime_minutes = None
 
             session.commit()
             synced += 1
