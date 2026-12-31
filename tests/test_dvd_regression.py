@@ -118,6 +118,8 @@ Scenarios:
 161.  encode_extract_uses_makemkv_for_makemkv_disc – rip_method=makemkv → makemkvcon used, HandBrake skipped
 162.  encode_extract_fallback_on_dvdread_error – HandBrake IFO error in log (exit 0) → retries with MakeMKV
 163.  encode_extract_fallback_on_dvdread_error_nonzero – HandBrake IFO error (exit non-zero) → retries with MakeMKV
+185.  decrypt_dvd_low_space      – decrypt_dvd_image raises RuntimeError when rescue disk has < image_size free
+186.  primary_path_rescue_disk_then_datastore – libdvdcss writes to rescue disk first, then copies to datastore
 """
 import importlib.util
 import os
@@ -9432,8 +9434,8 @@ def test_makemkv_pick_main_title_passes_runtime_to_selection(tmp_path):
 # Scenario 174: dvdbackup command includes -p (progress) flag
 # Scenario 175: _action_dvdbackup_from_image passes periodic_fn for size progress
 # Scenario 176: _stream_subprocess calls _refresh_db_log even for silent subprocess
-# Scenario 177: MakeMKV fallback uses rescue image (iso:), not physical disc
-# Scenario 178: dvdbackup failure also triggers MakeMKV-from-image fallback
+# Scenario 177: MakeMKV fallback uses rescue image (iso:), not physical disc  [pre-task-9 scenarios, superseded]
+# Scenario 178: dvdbackup failure also triggers MakeMKV-from-image fallback  [pre-task-9 scenarios, superseded]
 # ---------------------------------------------------------------------------
 
 def test_sync_catalog_populates_runtime_minutes(db):
@@ -9675,13 +9677,14 @@ def test_stream_subprocess_refreshes_db_without_output():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 177: libdvdcss primary path — decrypt directly to datastore
+# Scenario 177: libdvdcss primary path — decrypt to rescue disk, then copy to datastore
 # ---------------------------------------------------------------------------
 
 def test_rescue_libdvdcss_primary_path(db):
     """177. _action_make_iso_and_replace must try libdvdcss decrypt first.
 
-    When decrypt_dvd_image succeeds, the ISO is already on the datastore;
+    When decrypt_dvd_image succeeds the ISO lands on the rescue disk; Step 3
+    copies it to the datastore and Step 5 deletes the rescue-disk copy.
     _action_dvdbackup_from_image and _action_makemkv must NOT be called.
     Quality comes from the ddrescue mapfile.  rip_method is always 'ddrescue'.
     """
@@ -9725,6 +9728,7 @@ def test_rescue_libdvdcss_primary_path(db):
             makemkv_called.append(True)
             return False, None, False
 
+        rescue_isos_after = []
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
                 "common.dvd_decrypt.decrypt_dvd_image",
@@ -9748,6 +9752,8 @@ def test_rescue_libdvdcss_primary_path(db):
                     disc, None, log_file, factory,
                     threading.Event(), cfg,
                 )
+        # Check rescue-disk cleanup while tmpdir still exists.
+        rescue_isos_after = list(work_folder.glob("*.iso"))
 
     assert ok is True, "make_iso_and_replace must succeed via libdvdcss primary path"
     assert not dvdbackup_called, "_action_dvdbackup_from_image must NOT be called on primary success"
@@ -9760,6 +9766,19 @@ def test_rescue_libdvdcss_primary_path(db):
     )
     assert disc_after.rip_method == "ddrescue", (
         f"rip_method must be 'ddrescue'; got {disc_after.rip_method!r}"
+    )
+
+    # ISO must have been copied to the datastore.
+    dest_dir = iso_dir_for(disc.id, root)
+    expected_iso = dest_dir / "TEST_MOVIE.iso"
+    assert expected_iso.exists(), (
+        f"ISO must be on the datastore at {expected_iso} after primary decrypt"
+    )
+
+    # Rescue-disk ISO must have been deleted by Step 5 cleanup.
+    assert rescue_isos_after == [], (
+        f"Rescue-disk ISO must be deleted after copy to datastore; "
+        f"still present: {[f.name for f in rescue_isos_after]}"
     )
 
 
@@ -10301,3 +10320,133 @@ def test_182_decrypt_dvd_mocked_decryption(tmp_path):
     all_seek_args = [args for args, _ in mock_lib.dvdcss_seek.call_args_list]
     key_seeks = [a for a in all_seek_args if len(a) >= 3 and a[2] == 1]  # DVDCSS_SEEK_KEY=1
     assert key_seeks, "dvdcss_seek must be called with DVDCSS_SEEK_KEY=1 for each VOB"
+
+    # dvdcss_read must be called in strictly ascending LBA order (sequential pass)
+    read_lbas = [lba for lba, _blocks, _flags in read_calls]
+    assert read_lbas == sorted(read_lbas), (
+        f"dvdcss_read calls must be in ascending LBA order (sequential pass); got {read_lbas}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 185: decrypt_dvd_image raises when rescue disk has insufficient space
+# ---------------------------------------------------------------------------
+
+def test_185_decrypt_dvd_low_space(tmp_path):
+    """Scenario 185: decrypt_dvd_image must fail early with a clear message when
+    the destination filesystem has less free space than the image size."""
+    from common.dvd_decrypt import decrypt_dvd_image, DecryptCancelled
+    import shutil as _shutil
+
+    SECTOR = 2048
+    img_bytes = _build_iso9660({"VTS_01_1.VOB": b"\x00\x00\x01\xBA" + b"\x55" * (SECTOR - 4)})
+    img_path = tmp_path / "big.img"
+    out_path = tmp_path / "out.iso"
+    img_path.write_bytes(img_bytes)
+
+    img_size = len(img_bytes)
+
+    # Mock disk_usage to report 1 byte free — less than img_size
+    fake_usage = _shutil.disk_usage.__class__.__mro__[0]  # just use a namedtuple
+    import collections
+    _DU = collections.namedtuple("DU", ["total", "used", "free"])
+
+    with unittest.mock.patch("common.dvd_decrypt.shutil.disk_usage",
+                             return_value=_DU(total=10**9, used=10**9 - 1, free=1)):
+        with pytest.raises(RuntimeError) as exc_info:
+            decrypt_dvd_image(img_path, out_path, log_fn=lambda m: None)
+
+    msg = str(exc_info.value)
+    assert "free" in msg.lower() or "space" in msg.lower(), (
+        f"Error message must mention free space; got: {msg!r}"
+    )
+    assert not out_path.exists(), "output must NOT be written when space check fails"
+    tmp_p = out_path.with_suffix(out_path.suffix + ".tmp")
+    assert not tmp_p.exists(), ".tmp must NOT be written when space check fails"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 186: primary path writes ISO to rescue disk then copies to datastore
+# ---------------------------------------------------------------------------
+
+def test_186_primary_path_rescue_disk_then_datastore(db):
+    """Scenario 186: when libdvdcss decrypt succeeds, the ISO is first written
+    to the rescue disk (work_folder) and THEN copied to the datastore.
+
+    After Step 3 the datastore ISO must exist.
+    After Step 5 the rescue-disk ISO must have been deleted.
+    """
+    import unittest.mock as _mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_186.log"
+
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-186")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        iso_written_to = []
+
+        def fake_dvd_decrypt(img, out, *, log_fn=None, cancelled=None):
+            # Record where the ISO was written, then write fake content.
+            iso_written_to.append(out)
+            out.write_bytes(b"rescue iso content" * 400)
+
+        with open(log_path, "wb") as log_file:
+            with _mock.patch(
+                "common.dvd_decrypt.decrypt_dvd_image",
+                side_effect=fake_dvd_decrypt,
+            ), _mock.patch(
+                "ripper_service.rescue_worker.write_log_event",
+            ), _mock.patch(
+                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
+                return_value=0,
+            ), _mock.patch(
+                "ripper_service.rescue_worker._write_main_title_unreadable",
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+        # Check rescue disk state while tmpdir still exists.
+        rescue_isos_after = list(work_folder.glob("*.iso"))
+
+    assert ok is True, "must succeed when libdvdcss decrypt succeeds"
+
+    assert len(iso_written_to) == 1, "decrypt_dvd_image must be called exactly once"
+    rescue_iso_path = iso_written_to[0]
+    # The ISO was written inside work_folder (rescue disk), not on the datastore.
+    assert str(rescue_iso_path).startswith(tmpdir), (
+        f"decrypt_dvd_image must write to rescue disk ({tmpdir}), not datastore; "
+        f"got {rescue_iso_path}"
+    )
+
+    # ISO must have been copied to the datastore.
+    dest_dir = iso_dir_for(disc.id, root)
+    expected_iso = dest_dir / "TEST_MOVIE.iso"
+    assert expected_iso.exists(), (
+        f"ISO must have been copied to datastore at {expected_iso}"
+    )
+
+    # Rescue-disk ISO must have been cleaned up.
+    assert rescue_isos_after == [], (
+        f"Rescue-disk ISO must be deleted after successful copy; "
+        f"still present: {[f.name for f in rescue_isos_after]}"
+    )

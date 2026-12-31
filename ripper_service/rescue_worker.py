@@ -1378,22 +1378,27 @@ def _action_make_iso_and_replace(
 ) -> bool:
     """Decrypt ddrescue image → ISO, then replace the existing rip.
 
-    Primary path: libdvdcss decrypt directly to the datastore (no extra copy).
-    Fallback: dvdbackup + mkisofs -dvd-video, then copy to datastore.
+    Both paths write the ISO to the rescue disk first (fast local I/O), then
+    copy to the datastore in one sequential pass.  Decrypting directly to NFS
+    is avoided because the previous two-phase algorithm's random writes over
+    NFS were very slow (~4–5 h for an 8 GB disc vs ~20 min on local disk).
+
+    Primary path: libdvdcss single-pass sequential decrypt on rescue disk.
+    Fallback: dvdbackup + mkisofs -dvd-video on rescue disk.
     MakeMKV backup (iso: source) is not used — it only accepts disc: sources.
 
     Steps:
-      1. Build ISO: libdvdcss (primary) or dvdbackup+mkisofs (fallback).
+      1. Build ISO on rescue disk: libdvdcss (primary) or dvdbackup+mkisofs (fallback).
       2. Write ddrescue_unreadable_bytes from mapfile; determine quality.
-      3. Install ISO on datastore (rename in-place for primary; copy for fallback).
+      3. Copy ISO from rescue disk to datastore (.tmp → rename).
       4. Invalidate existing encode jobs, update Disc fields, queue new encode jobs.
-      5. Write rescue_imported log event; cleanup img+map if quality==clean.
+      5. Write rescue_imported log event; delete rescue-disk ISO; cleanup img+map if clean.
     """
     if not img_path.exists():
         _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
         return False
 
-    # Prepare datastore destination early — primary path writes directly here.
+    # Prepare datastore destination.
     datastore_root = cfg["storage"]["datastore_root"]
     dest_dir = get_store_path(cfg, "dvd_store", "raw", str(disc_id))
     try:
@@ -1440,9 +1445,8 @@ def _action_make_iso_and_replace(
     iso_path_result: "Path | None" = None
     fp_mismatch = False
     decrypt_primary_ok = False
-    iso_on_rescue_disk = False   # True → need to copy from rescue disk in Step 3
 
-    # Primary: libdvdcss decrypt directly to datastore
+    # Primary: libdvdcss decrypt → rescue disk (fast sequential local I/O)
     try:
         from common.dvd_decrypt import decrypt_dvd_image as _dvd_decrypt, DecryptCancelled
 
@@ -1460,7 +1464,7 @@ def _action_make_iso_and_replace(
         _refresh_thread = threading.Thread(target=_do_refresh, daemon=True)
         _refresh_thread.start()
         try:
-            _dvd_decrypt(img_path, dest_iso, log_fn=_log, cancelled=cancelled)
+            _dvd_decrypt(img_path, iso_path, log_fn=_log, cancelled=cancelled)
             decrypt_primary_ok = True
         except DecryptCancelled:
             _write_log_line(log_file, "  Decryption cancelled.")
@@ -1477,8 +1481,7 @@ def _action_make_iso_and_replace(
         return False
 
     if decrypt_primary_ok:
-        iso_path_result = dest_iso
-        iso_on_rescue_disk = False
+        iso_path_result = iso_path
         _write_log_line(log_file, "Step 1/5: Done (libdvdcss).")
     else:
         # Fallback: dvdbackup + mkisofs -dvd-video on the rescue disk
@@ -1493,7 +1496,6 @@ def _action_make_iso_and_replace(
         if not ok:
             _write_log_line(log_file, "Step 1/5: Both decryption methods failed.")
             return False
-        iso_on_rescue_disk = True
         _write_log_line(log_file, "Step 1/5: Done (dvdbackup fallback).")
 
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
@@ -1504,60 +1506,62 @@ def _action_make_iso_and_replace(
     if unreadable is None:
         _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
         rip_quality = "rescued"
-    method_label = "dvdbackup fallback" if iso_on_rescue_disk else "libdvdcss"
+    method_label = "libdvdcss" if decrypt_primary_ok else "dvdbackup fallback"
     _write_log_line(log_file, f"  {method_label}: ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
     _write_log_line(log_file, "Step 2/5: Done.")
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
-    _write_log_line(log_file, "Step 3/5: Installing ISO on datastore…")
+    _write_log_line(log_file, "Step 3/5: Copying ISO from rescue disk to datastore…")
     dest_tmp = dest_dir / f".{final_stem}.iso.tmp"
 
-    if not iso_on_rescue_disk:
-        # Primary path: ISO already at dest_iso — just log and tidy old ISOs.
-        try:
-            iso_size = dest_iso.stat().st_size
-            _write_log_line(log_file, f"  {dest_iso.name}  ({iso_size:,} bytes) already on datastore")
-        except OSError as exc:
-            _write_log_line(log_file, f"ERROR: dest_iso missing after decrypt: {exc}")
-            return False
-    else:
-        # Fallback path: copy from rescue disk to datastore.
-        src_size = iso_path_result.stat().st_size
-        _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}  ({src_size:,} bytes)")
-        _COPY_CHUNK = 32 * 1024 * 1024  # 32 MB
-        copied = 0
-        last_refresh = time.time()
-        try:
-            with open(str(iso_path_result), "rb") as _src, open(str(dest_tmp), "wb") as _dst:
-                while True:
-                    chunk = _src.read(_COPY_CHUNK)
-                    if not chunk:
-                        break
-                    _dst.write(chunk)
-                    copied += len(chunk)
-                    now = time.time()
-                    if src_size > 0 and now - last_refresh >= 2.0:
-                        pct = int(copied * 100 / src_size)
-                        _write_log_line(log_file, f"  Copying: {pct}%  ({copied:,} / {src_size:,})")
+    # Both primary and fallback paths produce iso_path_result on the rescue disk.
+    src_size = iso_path_result.stat().st_size
+    _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}  ({src_size:,} bytes)")
+    _COPY_CHUNK = 32 * 1024 * 1024  # 32 MB
+    copied = 0
+    last_pct5 = -1
+    _copy_t0 = time.monotonic()
+    try:
+        with open(str(iso_path_result), "rb") as _src, open(str(dest_tmp), "wb") as _dst:
+            while True:
+                chunk = _src.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                _dst.write(chunk)
+                copied += len(chunk)
+                if src_size > 0:
+                    pct5 = (copied * 100 // src_size // 5) * 5
+                    if pct5 > last_pct5:
+                        _elapsed = time.monotonic() - _copy_t0
+                        _mbps = (copied / 1_048_576) / _elapsed if _elapsed > 0.1 else 0
+                        _rem = src_size - copied
+                        _eta_s = int(_rem / (_mbps * 1_048_576)) if _mbps > 0 else 0
+                        _eta_m, _eta_s = divmod(_eta_s, 60)
+                        _write_log_line(
+                            log_file,
+                            f"  copy: {pct5}%  "
+                            f"{copied // 1_048_576}/{src_size // 1_048_576} MB  "
+                            f"{_mbps:.1f} MB/s  ETA {_eta_m}:{_eta_s:02d}",
+                        )
                         _refresh_db_log(run_id, Path(log_file.name), session_factory)
-                        last_refresh = now
-        except OSError as exc:
-            dest_tmp.unlink(missing_ok=True)
-            _write_log_line(log_file, f"ERROR: copy failed: {exc}")
-            return False
+                        last_pct5 = pct5
+    except OSError as exc:
+        dest_tmp.unlink(missing_ok=True)
+        _write_log_line(log_file, f"ERROR: copy failed: {exc}")
+        return False
 
-        if copied != src_size:
-            dest_tmp.unlink(missing_ok=True)
-            _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={copied:,})")
-            return False
+    if copied != src_size:
+        dest_tmp.unlink(missing_ok=True)
+        _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={copied:,})")
+        return False
 
-        try:
-            dest_tmp.rename(dest_iso)
-        except OSError as exc:
-            dest_tmp.unlink(missing_ok=True)
-            _write_log_line(log_file, f"ERROR: rename failed: {exc}")
-            return False
-        _write_log_line(log_file, f"  Copy complete: {dest_iso.stat().st_size:,} bytes")
+    try:
+        dest_tmp.rename(dest_iso)
+    except OSError as exc:
+        dest_tmp.unlink(missing_ok=True)
+        _write_log_line(log_file, f"ERROR: rename failed: {exc}")
+        return False
+    _write_log_line(log_file, f"  Copy complete: {dest_iso.stat().st_size:,} bytes")
 
     # Remove old ISOs that existed before this run (never touches dest_iso).
     for old in old_isos:
@@ -1651,9 +1655,9 @@ def _action_make_iso_and_replace(
     except Exception:
         logger.warning("Rescue make_iso: log event failed", exc_info=True)
 
-    # Cleanup: remove rescue-disk ISO (fallback path only); remove img+map if clean.
+    # Cleanup: remove rescue-disk ISO (now used by both paths); remove img+map if clean.
     try:
-        if iso_on_rescue_disk and iso_path_result and iso_path_result.exists():
+        if iso_path_result and iso_path_result.exists():
             iso_path_result.unlink(missing_ok=True)
         if rip_quality == "clean":
             for f in [img_path, map_path]:

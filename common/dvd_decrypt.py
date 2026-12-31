@@ -13,6 +13,20 @@ Raises
 ------
 DecryptCancelled — cancelled event was set during decryption
 RuntimeError     — library not found, dvdcss_open failed, or I/O error
+
+Algorithm
+---------
+Single sequential pass, LBA 0 → N-1:
+  • At each VOB extent's start LBA: dvdcss_seek(KEY) to negotiate CSS title key.
+  • Within VOB extents: dvdcss_read(DECRYPT) in _BATCH_SECTORS-sector chunks.
+  • Between / after VOB extents: direct read from the input file in _PLAIN_CHUNK
+    chunks (fast — no dvdcss overhead for non-scrambled data).
+  • Overlapping extents (same physical sectors, multiple directory entries) are
+    merged into one pass; each unique start LBA triggers one key negotiation.
+
+Output is written to <output_path>.tmp then renamed on success; the input file
+is never modified.  The caller chooses the output location (usually the rescue
+disk, not the datastore, to avoid NFS random-write overhead).
 """
 
 import ctypes
@@ -20,14 +34,14 @@ import ctypes.util
 import re
 import shutil
 import struct
-import threading
 import time
 from pathlib import Path
 
 SECTOR_SIZE = 2048
 DVDCSS_SEEK_KEY = 1
 DVDCSS_READ_DECRYPT = 1
-_BATCH_SECTORS = 128   # read 256 KB per dvdcss_read call
+_BATCH_SECTORS = 128                 # sectors per dvdcss_read call (256 KB)
+_PLAIN_CHUNK   = 32 * 1024 * 1024   # bytes per plain-read chunk (32 MB)
 
 
 class DecryptCancelled(Exception):
@@ -167,7 +181,45 @@ def _vts_sort_key(name: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------
-# Main decrypt function
+# Free-space check
+# ---------------------------------------------------------------------------
+
+def _check_free_space(directory: Path, needed: int) -> tuple:
+    """Return (free_bytes, ok).  ok=True when free >= needed."""
+    try:
+        usage = shutil.disk_usage(directory)
+        return usage.free, usage.free >= needed
+    except OSError:
+        return 0, True   # can't determine → proceed optimistically
+
+
+# ---------------------------------------------------------------------------
+# Progress helper
+# ---------------------------------------------------------------------------
+
+def _progress_line(done: int, total: int, t0: float, label: str) -> str:
+    pct = done * 100 // total if total > 0 else 100
+    pct5 = (pct // 5) * 5
+    elapsed = time.monotonic() - t0
+    mbps = (done / 1_048_576) / elapsed if elapsed > 0.1 else 0.0
+    rem_bytes = total - done
+    if mbps > 0:
+        eta_s = int(rem_bytes / (mbps * 1_048_576))
+        eta_m, eta_s = divmod(eta_s, 60)
+        eta_str = f"{eta_m}:{eta_s:02d}"
+    else:
+        eta_str = "--:--"
+    done_mb = done / 1_048_576
+    total_mb = total / 1_048_576
+    return (
+        f"  {label}: {pct5}%  "
+        f"{done_mb:.0f}/{total_mb:.0f} MB  "
+        f"{mbps:.1f} MB/s  ETA {eta_str}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main decrypt function — single sequential pass
 # ---------------------------------------------------------------------------
 
 def decrypt_dvd_image(
@@ -177,14 +229,20 @@ def decrypt_dvd_image(
     log_fn=None,
     cancelled=None,
 ) -> None:
-    """Decrypt CSS-scrambled sectors in image_path, writing to output_path.
+    """Single-pass sequential CSS decrypt of image_path to output_path.
 
     Writes to <output_path>.tmp then atomically renames on success.
+    The output is on the same filesystem as output_path (choose the rescue
+    disk rather than NFS to avoid random-write overhead).
+
+    Before starting, verifies that output_path's filesystem has at least
+    image_size bytes free; raises RuntimeError if not.
+
     Raises DecryptCancelled if cancelled event is set.
     Raises RuntimeError / OSError on failure (tmp is deleted before raising).
 
     log_fn: callable(str) for progress lines; defaults to print.
-    cancelled: threading.Event; checked every batch and between VOBs.
+    cancelled: threading.Event; checked every batch.
     """
     if log_fn is None:
         log_fn = print
@@ -201,7 +259,16 @@ def decrypt_dvd_image(
     if img_size % SECTOR_SIZE != 0:
         _log(f"  Warning: image size {img_size} not a sector multiple")
 
-    _log(f"  Image: {img_size / 1024**3:.2f} GB  ({total_sectors:,} sectors)")
+    _log(f"  Image: {img_size / 1_073_741_824:.2f} GB  ({total_sectors:,} sectors)")
+
+    # Free-space check on the destination filesystem (rescue disk)
+    free, ok = _check_free_space(output_path.parent, img_size)
+    if not ok:
+        raise RuntimeError(
+            f"Not enough free space in {output_path.parent}: "
+            f"need {img_size // 1_048_576:,} MB, "
+            f"have {free // 1_048_576:,} MB free"
+        )
 
     _log("  Parsing ISO 9660 filesystem…")
     vobs = find_vob_extents(image_path)
@@ -219,89 +286,125 @@ def decrypt_dvd_image(
 
     _check()
 
+    # Build merged non-overlapping VOB coverage (sorted by start LBA)
+    merged = []   # list of [start, end]
+    for _, lba, count in sorted(vobs, key=lambda x: x[1]):
+        end = lba + count
+        if merged and merged[-1][1] >= lba:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([lba, end])
+
+    # Set of LBAs where DVDCSS_SEEK_KEY must be called (each VOB's start)
+    vob_key_set = {lba for _, lba, _ in vobs}
+    vob_key_list = sorted(vob_key_set)
+
     _log("  Loading libdvdcss…")
     lib = load_libdvdcss()
 
     handle = lib.dvdcss_open(str(image_path).encode())
     if not handle:
-        raise RuntimeError(
-            "dvdcss_open failed — image may not be CSS-encrypted"
-        )
+        raise RuntimeError("dvdcss_open failed — image may not be CSS-encrypted")
 
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     tmp_path.unlink(missing_ok=True)
 
     try:
-        # Phase 1: copy entire image to tmp, preserving zero-filled unreadable sectors
-        _log(f"  Phase 1/2: copying image → {tmp_path.name}…")
-        _copy_image(image_path, tmp_path, img_size, _log, _check)
-
-        # Phase 2: decrypt VOB sectors in-place in tmp
-        # dvdcss reads from the original encrypted image; we write to tmp.
-        _log("  Phase 2/2: decrypting VOB sectors…")
-        decrypted: set = set()
         buf = ctypes.create_string_buffer(SECTOR_SIZE * _BATCH_SECTORS)
-        ordered_vobs = sorted(vobs, key=lambda x: _vts_sort_key(x[0]))
-        last_progress = time.monotonic()
+        t0 = time.monotonic()
+        bytes_written = 0
+        last_pct5 = -1
 
-        with open(tmp_path, "r+b") as out_f:
-            for name, lba, count in ordered_vobs:
+        def _maybe_progress() -> None:
+            nonlocal last_pct5
+            if img_size <= 0:
+                return
+            pct = bytes_written * 100 // img_size
+            pct5 = (pct // 5) * 5
+            if pct5 > last_pct5:
+                _log(_progress_line(bytes_written, img_size, t0, "decrypt"))
+                last_pct5 = pct5
+
+        with open(image_path, "rb") as f_in, open(tmp_path, "wb") as f_out:
+            pos = 0           # current LBA position in the sequential walk
+            m_idx = 0         # pointer into merged[] list
+            k_idx = 0         # pointer into vob_key_list
+
+            while pos < total_sectors:
                 _check()
-                new_count = sum(1 for s in range(lba, lba + count)
-                                if s not in decrypted)
-                if new_count == 0:
-                    _log(f"    {name}: all {count} sectors already decrypted — skip")
-                    continue
 
-                _log(f"    {name}: {new_count:,} new sector(s)  LBA {lba}–{lba + count - 1}")
+                # Advance merged pointer past fully-written intervals
+                while m_idx < len(merged) and merged[m_idx][1] <= pos:
+                    m_idx += 1
 
-                rc = lib.dvdcss_seek(handle, lba, DVDCSS_SEEK_KEY)
-                if rc < 0:
-                    _log(f"    Warning: dvdcss_seek failed for {name} — skipping")
-                    continue
-                dvd_pos = rc
+                if m_idx < len(merged) and merged[m_idx][0] <= pos:
+                    # ---- VOB region ----------------------------------------
+                    int_end = merged[m_idx][1]
 
-                pos = lba
-                while pos < lba + count:
-                    _check()
-                    if dvd_pos != pos:
-                        rc2 = lib.dvdcss_seek(handle, pos, 0)
-                        if rc2 >= 0:
-                            dvd_pos = rc2
-
-                    batch = min(_BATCH_SECTORS, lba + count - pos)
-                    n = lib.dvdcss_read(handle, buf, batch, DVDCSS_READ_DECRYPT)
-                    if n <= 0:
-                        _log(f"    Warning: read failed at sector {pos} (n={n})")
-                        pos += max(1, batch)
-                        dvd_pos = pos
-                        continue
-
-                    for i in range(n):
-                        sector = pos + i
-                        if sector not in decrypted:
-                            out_f.seek(sector * SECTOR_SIZE)
-                            out_f.write(
-                                buf.raw[i * SECTOR_SIZE : (i + 1) * SECTOR_SIZE]
+                    # Key negotiation at VOB start LBAs
+                    if pos in vob_key_set:
+                        rc = lib.dvdcss_seek(handle, pos, DVDCSS_SEEK_KEY)
+                        if rc < 0:
+                            raise RuntimeError(
+                                f"dvdcss_seek KEY failed at LBA {pos}"
                             )
-                            decrypted.add(sector)
 
-                    pos += n
-                    dvd_pos += n
+                    # Advance key pointer to first key > pos
+                    while k_idx < len(vob_key_list) and vob_key_list[k_idx] <= pos:
+                        k_idx += 1
+                    next_key = (vob_key_list[k_idx]
+                                if k_idx < len(vob_key_list) else total_sectors)
+                    # Read up to: next key boundary OR end of this interval
+                    decrypt_end = min(int_end, next_key)
 
-                    now = time.monotonic()
-                    if unique_vob_sectors > 0 and now - last_progress >= 10.0:
-                        done = len(decrypted)
-                        pct  = done * 100 // unique_vob_sectors
-                        _log(f"  Progress: {done:,}/{unique_vob_sectors:,} ({pct}%)")
-                        last_progress = now
+                    # Decrypt in _BATCH_SECTORS chunks
+                    while pos < decrypt_end:
+                        _check()
+                        batch = min(_BATCH_SECTORS, decrypt_end - pos)
+                        n = lib.dvdcss_read(handle, buf, batch, DVDCSS_READ_DECRYPT)
+                        if n <= 0:
+                            raise RuntimeError(
+                                f"dvdcss_read failed at LBA {pos} (rc={n})"
+                            )
+                        f_out.write(buf.raw[: n * SECTOR_SIZE])
+                        pos += n
+                        bytes_written += n * SECTOR_SIZE
+                        _maybe_progress()
 
-        _log(f"  Decrypted {len(decrypted):,} unique VOB sectors.")
+                else:
+                    # ---- Non-VOB region (IFOs, BUPs, padding) --------------
+                    if m_idx < len(merged):
+                        region_end = merged[m_idx][0]
+                    else:
+                        region_end = total_sectors
+
+                    to_copy = (region_end - pos) * SECTOR_SIZE
+                    f_in.seek(pos * SECTOR_SIZE)
+                    while to_copy > 0:
+                        _check()
+                        chunk = min(_PLAIN_CHUNK, to_copy)
+                        data = f_in.read(chunk)
+                        if not data:
+                            break
+                        f_out.write(data)
+                        n_sectors = len(data) // SECTOR_SIZE
+                        pos += n_sectors
+                        bytes_written += len(data)
+                        to_copy -= len(data)
+                        _maybe_progress()
+
+        # Emit 100% if we didn't already
+        if last_pct5 < 100:
+            _log(_progress_line(img_size, img_size, t0, "decrypt"))
+
+        elapsed = time.monotonic() - t0
+        avg_mbps = (img_size / 1_048_576) / elapsed if elapsed > 0 else 0
+        _log(f"  Decrypt done in {elapsed:.0f}s  ({avg_mbps:.1f} MB/s avg)")
 
         if output_path.exists():
             output_path.unlink()
         tmp_path.rename(output_path)
-        _log(f"  Output: {output_path.stat().st_size / 1024**3:.2f} GB")
+        _log(f"  Output: {output_path.stat().st_size / 1_073_741_824:.2f} GB")
 
     except DecryptCancelled:
         tmp_path.unlink(missing_ok=True)
@@ -311,28 +414,3 @@ def decrypt_dvd_image(
         raise
     finally:
         lib.dvdcss_close(handle)
-
-
-def _copy_image(
-    src: Path, dst: Path, total_size: int, log_fn, check_fn
-) -> None:
-    """Copy src → dst in 32 MiB chunks, calling log_fn for progress."""
-    chunk_bytes = 32 * 1024 * 1024
-    copied = 0
-    last_pct = -1
-    with open(src, "rb") as s, open(dst, "wb") as d:
-        while True:
-            check_fn()
-            data = s.read(chunk_bytes)
-            if not data:
-                break
-            d.write(data)
-            copied += len(data)
-            if total_size > 0:
-                pct = copied * 100 // total_size
-                if pct != last_pct and pct % 10 == 0:
-                    log_fn(
-                        f"  Copy: {copied / 1024**3:.1f} / "
-                        f"{total_size / 1024**3:.1f} GB ({pct}%)"
-                    )
-                    last_pct = pct
