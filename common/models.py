@@ -170,6 +170,7 @@ class Catalog(Base):
     edition           = Column(String,  nullable=True)   # tblTitles.nvcEdition; null = standard
     video_standard    = Column(String,  nullable=True)   # "PAL" / "NTSC"
     region_codes      = Column(String,  nullable=True)   # comma-separated region strings, e.g. "2" or "1,2"
+    runtime_minutes   = Column(Integer, nullable=True)   # tblTitles.intRunningTime — film runtime in minutes
 
     # Unique per shelf number; partial (WHERE IS NOT NULL) so manually-created
     # entries without a shelf number don't conflict with each other.

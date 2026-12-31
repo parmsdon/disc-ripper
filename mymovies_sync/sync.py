@@ -22,6 +22,7 @@ _QUERY = """
         t.nvcLocalTitle,
         t.nvcOriginalTitle,
         t.intProductionYear,
+        t.intRunningTime,
         t.nvcIMDB,
         t.nvcUPC,
         t.datUpdateAt,
@@ -136,6 +137,7 @@ def sync_catalog(cfg: dict, session, progress_callback=None) -> dict:
             existing.edition = data.get("nvcEdition") or None   # coerce "" → None
             existing.video_standard = data.get("nvcVideoStandard") or None
             existing.region_codes = data.get("region_codes") or None
+            existing.runtime_minutes = data.get("intRunningTime") or None
 
             session.commit()
             synced += 1

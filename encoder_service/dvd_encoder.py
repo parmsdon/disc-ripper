@@ -59,6 +59,12 @@ _MKV_PRGC_RE = re.compile(r'^PRGC:\d+,\d+,"([^"]*)"')
 _MKV_EXTRACT_THROTTLE_SECONDS = 3.0
 _MKV_EXTRACT_TIMEOUT = 7200
 
+# HandBrake scan: "  + title N:" then "  + duration: HH:MM:SS"
+_HB_TITLE_RE = re.compile(r'^\+\s+title\s+(\d+):', re.IGNORECASE)
+
+# PAL discs run ~4% faster than their stated runtime (25 fps vs 24 fps film rate).
+_PAL_SPEED_FACTOR = 0.96
+
 
 # ---------------------------------------------------------------------------
 # Input validation
@@ -124,11 +130,65 @@ def find_iso_path(datastore_root: str, disc_id: int, disc_fingerprint: str) -> s
 # MakeMKV ISO extraction helpers
 # ---------------------------------------------------------------------------
 
-def _makemkv_pick_main_title(iso_path: str) -> int | None:
+def _pick_main_title_by_runtime(
+    titles: dict,
+    runtime_minutes: int | None,
+) -> int | None:
     """
-    Run 'makemkvcon -r info iso:<path>' and return the title index with the
-    longest duration.  Returns None if makemkvcon is unavailable or no titles
-    are found.  Never raises.
+    Given a dict of {title_id: duration_seconds}, return the best title.
+
+    When runtime_minutes is known:
+      - Ignore titles whose duration is under 50% of runtime.
+      - For each remaining title compute the minimum of:
+          |duration - runtime_secs| and |duration - runtime_secs * PAL_FACTOR|
+      - Return the title with the smallest such distance.
+      - If all titles are under 50%, fall back to longest.
+
+    When runtime_minutes is None, return the longest title (original behaviour).
+    """
+    if not titles:
+        return None
+
+    if runtime_minutes is None:
+        return max(titles, key=lambda tid: titles[tid])
+
+    runtime_secs = runtime_minutes * 60
+    pal_secs = runtime_secs * _PAL_SPEED_FACTOR
+    min_secs = runtime_secs * 0.5
+
+    candidates = {tid: secs for tid, secs in titles.items() if secs >= min_secs}
+    if not candidates:
+        logger.warning(
+            "_pick_main_title_by_runtime: all titles under 50%% of runtime (%d min); "
+            "falling back to longest",
+            runtime_minutes,
+        )
+        candidates = titles
+
+    def _dist(secs: int) -> float:
+        return min(abs(secs - runtime_secs), abs(secs - pal_secs))
+
+    best = min(candidates, key=lambda tid: _dist(candidates[tid]))
+    logger.info(
+        "_pick_main_title_by_runtime: runtime=%dmin, PAL=%.0fs; "
+        "candidates=%s; chose title %s (%.0fs, dist=%.0fs)",
+        runtime_minutes, pal_secs,
+        {tid: f"{secs//3600}:{(secs%3600)//60:02d}:{secs%60:02d}" for tid, secs in sorted(candidates.items())},
+        best, candidates[best], _dist(candidates[best]),
+    )
+    return best
+
+
+def _makemkv_pick_main_title(iso_path: str, runtime_minutes: int | None = None) -> int | None:
+    """
+    Run 'makemkvcon -r info iso:<path>' and return the best title index.
+
+    When runtime_minutes is provided, picks the title whose duration is
+    closest to the runtime (allowing for PAL speed-up), ignoring titles
+    under 50% of the runtime.  When runtime is unknown, picks the longest.
+
+    Returns None if makemkvcon is unavailable or no titles are found.
+    Never raises.
     """
     try:
         result = subprocess.run(
@@ -145,20 +205,58 @@ def _makemkv_pick_main_title(iso_path: str) -> int | None:
         logger.warning("makemkvcon info failed: %s", exc)
         return None
 
-    best_title: int | None = None
-    best_seconds = -1
+    titles: dict[int, int] = {}
     for line in result.stdout.splitlines():
         m = _MKV_TINFO_DURATION_RE.match(line)
         if m:
             title_id = int(m.group(1))
             secs = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + int(m.group(4))
-            if secs > best_seconds:
-                best_seconds = secs
-                best_title = title_id
+            titles[title_id] = secs
 
-    if best_title is None:
+    if not titles:
         logger.warning("makemkvcon info: no titles found in %s", iso_path)
-    return best_title
+        return None
+
+    return _pick_main_title_by_runtime(titles, runtime_minutes)
+
+
+def _hb_scan_title_durations(iso_path: str) -> dict | None:
+    """
+    Run 'HandBrakeCLI -t 0 --scan -i <iso>' and return {title_num: seconds}.
+    Title numbers are 1-based (HandBrake convention).
+    Returns None on failure (HandBrake unavailable, no titles found, etc).
+    Never raises.
+    """
+    try:
+        result = subprocess.run(
+            ["HandBrakeCLI", "-t", "0", "--scan", "-i", iso_path],
+            capture_output=True, text=True, timeout=120,
+        )
+    except FileNotFoundError:
+        logger.error("HandBrakeCLI not found")
+        return None
+    except Exception as exc:
+        logger.warning("HandBrake scan failed: %s", exc)
+        return None
+
+    # Scan output goes to stderr; stdout may be empty.
+    output = result.stderr + result.stdout
+
+    titles: dict[int, int] = {}
+    current_title: int | None = None
+    for line in output.splitlines():
+        m = _HB_TITLE_RE.match(line.lstrip())
+        if m:
+            current_title = int(m.group(1))
+            continue
+        if current_title is not None:
+            m = _HB_DURATION_RE.search(line)
+            if m:
+                secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+                titles[current_title] = secs
+                current_title = None
+
+    return titles if titles else None
 
 
 def _run_makemkv_extract(
@@ -237,6 +335,7 @@ def encode_extract_makemkv(
     tool_params: dict,
     job_id: int,
     session_factory,
+    runtime_minutes: int | None = None,
 ) -> bool:
     """
     Two-stage extraction for discs that HandBrake cannot read directly:
@@ -265,7 +364,7 @@ def encode_extract_makemkv(
         return False
 
     _update_job_progress(job_id, 0, "Scanning ISO with MakeMKV", session_factory)
-    title_id = _makemkv_pick_main_title(iso_path)
+    title_id = _makemkv_pick_main_title(iso_path, runtime_minutes=runtime_minutes)
     if title_id is None:
         _set_job_error(
             job_id, "makemkvcon info failed: could not identify main title",
@@ -498,6 +597,7 @@ def encode_extract(
     job_id: int,
     session_factory,
     rip_method: str | None = None,
+    runtime_minutes: int | None = None,
 ) -> bool:
     """
     Extracts the main DVD feature to MKV.
@@ -505,14 +605,21 @@ def encode_extract(
     For rip_method='makemkv' ISOs: uses makemkvcon mkv directly (HandBrake's
     libdvdread cannot parse MakeMKV's protected IFO structures).
 
-    For other discs: uses HandBrakeCLI stream copy.  Any non-zero exit retries
-    once with the MakeMKV+HandBrake path.  On exit 0, also retries on
-    libdvdread IFO errors in the log or if output duration < 50% of expected.
+    For other discs: uses HandBrakeCLI.  When runtime_minutes is known, pre-
+    scans all titles with HandBrake and picks the one closest to the catalogue
+    runtime (allowing for PAL speed-up), ignoring titles under 50% of runtime;
+    otherwise uses --main-feature (HandBrake's internal longest-title pick).
+    Any non-zero exit retries once with the MakeMKV+HandBrake path.  On exit 0,
+    also retries on libdvdread IFO errors or if output duration < 50% of
+    expected.
 
     Returns True on success, False on any failure.  Never raises.
     """
     if rip_method == "makemkv":
-        return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
+        return encode_extract_makemkv(
+            iso_path, output_path, tool_params, job_id, session_factory,
+            runtime_minutes=runtime_minutes,
+        )
 
     if not is_valid_iso(iso_path):
         _set_job_error(job_id, "Invalid/small ISO file", session_factory)
@@ -524,10 +631,28 @@ def encode_extract(
         _set_job_error(job_id, f"Failed to create output directory: {exc}", session_factory)
         return False
 
+    # Choose title: when we have a catalogue runtime, pre-scan and pick the
+    # title closest to it (PAL-aware).  Fall back to --main-feature when no
+    # runtime is available so the behaviour is unchanged for unmatched discs.
+    title_flag: list[str]
+    if runtime_minutes is not None:
+        hb_titles = _hb_scan_title_durations(iso_path)
+        if hb_titles:
+            chosen = _pick_main_title_by_runtime(hb_titles, runtime_minutes)
+            title_flag = ["-t", str(chosen)] if chosen is not None else ["--main-feature"]
+        else:
+            logger.warning(
+                "Encode job %s: HandBrake scan returned no titles; using --main-feature",
+                job_id,
+            )
+            title_flag = ["--main-feature"]
+    else:
+        title_flag = ["--main-feature"]
+
     command = [
         "HandBrakeCLI",
         "-i", iso_path,
-        "--main-feature",
+        *title_flag,
         "--no-dvdnav",
         "-o", output_path,
         "-f", "av_mkv",
@@ -557,7 +682,10 @@ def encode_extract(
             os.remove(output_path)
         except FileNotFoundError:
             pass
-        return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
+        return encode_extract_makemkv(
+            iso_path, output_path, tool_params, job_id, session_factory,
+            runtime_minutes=runtime_minutes,
+        )
 
     if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
         _set_job_error(job_id, "Output file missing or empty after extract", session_factory)
@@ -576,7 +704,10 @@ def encode_extract(
             os.remove(output_path)
         except FileNotFoundError:
             pass
-        return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
+        return encode_extract_makemkv(
+            iso_path, output_path, tool_params, job_id, session_factory,
+            runtime_minutes=runtime_minutes,
+        )
 
     # Check 2: output duration < 50% of scan duration (catches blank-frame encodes).
     expected_secs = _hb_scan_duration_seconds(result["log"])
@@ -595,7 +726,10 @@ def encode_extract(
                 os.remove(output_path)
             except FileNotFoundError:
                 pass
-            return encode_extract_makemkv(iso_path, output_path, tool_params, job_id, session_factory)
+            return encode_extract_makemkv(
+                iso_path, output_path, tool_params, job_id, session_factory,
+                runtime_minutes=runtime_minutes,
+            )
 
     logger.info(
         "DVD extract complete: %s -> %s (%d bytes)",
@@ -702,6 +836,7 @@ def encode_dvd_title(job_id: int, session_factory) -> None:
         disc_fingerprint      = disc.disc_fingerprint
         disc_temp_name        = disc.temp_name
         disc_rip_method       = disc.rip_method
+        disc_runtime_minutes  = disc.catalog.runtime_minutes if disc.catalog else None
 
         dir_name = encode_dir_name(disc_temp_name, disc_id)
 
@@ -774,6 +909,7 @@ def encode_dvd_title(job_id: int, session_factory) -> None:
         success = encode_extract(
             input_path, output_path, tool_params, job_id, session_factory,
             rip_method=disc_rip_method,
+            runtime_minutes=disc_runtime_minutes,
         )
     else:
         success = encode_transcode(input_path, output_path, tool_params, job_id, session_factory)

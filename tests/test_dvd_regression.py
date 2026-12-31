@@ -8998,7 +8998,7 @@ def test_encode_extract_uses_makemkv_for_makemkv_disc(tmp_path):
         hb_called.append(True)
         return {"success": True, "log": ""}
 
-    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 1024)
@@ -9054,7 +9054,7 @@ def test_encode_extract_fallback_on_dvdread_error(tmp_path):
             ),
         }
 
-    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 2048)
@@ -9106,7 +9106,7 @@ def test_encode_extract_fallback_on_dvdread_error_nonzero(tmp_path):
             ),
         }
 
-    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 2048)
@@ -9150,7 +9150,7 @@ def test_encode_extract_makemkv_runs_handbrake_after_makemkv(tmp_path):
 
     hb_commands = []
 
-    def fake_pick_title(iso):
+    def fake_pick_title(iso, runtime_minutes=None):
         return 0
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
@@ -9221,7 +9221,7 @@ def test_encode_extract_makemkv_hb_failure_stores_both_logs(tmp_path):
 
     errors_set = []
 
-    def fake_pick_title(iso):
+    def fake_pick_title(iso, runtime_minutes=None):
         return 0
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
@@ -9288,7 +9288,7 @@ def test_encode_extract_fallback_on_any_handbrake_failure(tmp_path):
             ),
         }
 
-    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf):
+    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
         mkv_called.append(True)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"\x00" * 2048)
@@ -9313,4 +9313,115 @@ def test_encode_extract_fallback_on_any_handbrake_failure(tmp_path):
     assert len(mkv_called) == 1, (
         "encode_extract_makemkv must be called after any non-zero HandBrake exit, "
         "not only on libdvdread IFO errors"
+    )
+
+# ---------------------------------------------------------------------------
+# Scenario 167–171: runtime-aware main title selection
+# ---------------------------------------------------------------------------
+
+def test_pick_main_title_no_runtime_picks_longest():
+    """
+    Scenario 167: when runtime_minutes is None, _pick_main_title_by_runtime
+    returns the title with the longest duration.
+    """
+    from encoder_service.dvd_encoder import _pick_main_title_by_runtime
+
+    titles = {0: 4978, 1: 4978, 2: 4978, 3: 5860, 4: 5860, 5: 5860}
+    assert _pick_main_title_by_runtime(titles, None) == 3
+
+
+def test_pick_main_title_with_runtime_picks_closest():
+    """
+    Scenario 168: THE_SIMPSONS_MOVIE_2007 exact case.
+
+    Titles 0–2 at 1:22:58 (4978 s) are the real film at PAL speed (87 min
+    × 0.96 = 83.52 min = 5011 s); titles 3–5 at 1:37:40 (5860 s) are decoys.
+    With runtime_minutes=87, pick_main_title_by_runtime must return title 0
+    (or any of 0–2 — all have the same duration, so we just check it is in
+    the right group).
+    """
+    from encoder_service.dvd_encoder import _pick_main_title_by_runtime
+
+    titles = {0: 4978, 1: 4978, 2: 4978, 3: 5860, 4: 5860, 5: 5860}
+    chosen = _pick_main_title_by_runtime(titles, 87)
+    assert chosen in (0, 1, 2), (
+        f"Expected a title from the real-film group (0–2), got {chosen}. "
+        "PAL speed-up: 87 min × 0.96 = 83.52 min ≈ 5011 s, distance to 4978 s is ~33 s; "
+        "decoy distance to 5860 s is ~640 s."
+    )
+
+
+def test_pick_main_title_ignores_titles_under_50_percent():
+    """
+    Scenario 169: titles shorter than 50% of runtime must be excluded.
+    If all remaining titles are above the threshold, the closest-to-runtime
+    one wins.
+    """
+    from encoder_service.dvd_encoder import _pick_main_title_by_runtime
+
+    runtime_minutes = 90
+    half_secs = 90 * 60 * 0.5  # 2700 s
+    titles = {
+        0: 1200,   # 20 min — well under 50%
+        1: 5400,   # 90 min — exact runtime
+        2: 5500,   # 91.7 min — slightly over
+    }
+    chosen = _pick_main_title_by_runtime(titles, runtime_minutes)
+    assert chosen == 1, (
+        f"Title 0 (20 min) must be ignored; title 1 (90 min) is closest to runtime; "
+        f"got {chosen}"
+    )
+
+
+def test_pick_main_title_pal_speedup_beats_distant_title():
+    """
+    Scenario 170: a title at PAL speed wins over one that is further from both
+    the raw runtime and the PAL-adjusted runtime.
+
+    87 min runtime: PAL = 87 × 0.96 × 60 = 5011 s.
+    Title 0 at 5011 s — perfect PAL match (dist=0).
+    Title 1 at 5300 s — 80 s from raw runtime, 289 s from PAL (dist=80).
+    Title 0 must win.
+    """
+    from encoder_service.dvd_encoder import _pick_main_title_by_runtime
+
+    titles = {0: 5011, 1: 5300}
+    chosen = _pick_main_title_by_runtime(titles, 87)
+    assert chosen == 0, (
+        f"Title at exact PAL speed (dist=0) should beat title at 5300 s (dist=80); "
+        f"got {chosen}"
+    )
+
+
+def test_makemkv_pick_main_title_passes_runtime_to_selection(tmp_path):
+    """
+    Scenario 171: _makemkv_pick_main_title must call _pick_main_title_by_runtime
+    with the provided runtime_minutes.  Simulate THE_SIMPSONS_MOVIE_2007 by
+    injecting the makemkvcon output directly and asserting title 0 is chosen.
+    """
+    import unittest.mock
+    from encoder_service.dvd_encoder import _makemkv_pick_main_title
+
+    # Simulated 'makemkvcon -r info iso:...' stdout for THE_SIMPSONS_MOVIE_2007:
+    # titles 0–2 at 1:22:58 (real film at PAL speed), titles 3–5 at 1:37:40 (decoys)
+    fake_stdout = "\n".join([
+        'TINFO:0,9,0,"1:22:58"',
+        'TINFO:1,9,0,"1:22:58"',
+        'TINFO:2,9,0,"1:22:58"',
+        'TINFO:3,9,0,"1:37:40"',
+        'TINFO:4,9,0,"1:37:40"',
+        'TINFO:5,9,0,"1:37:40"',
+    ])
+
+    fake_result = unittest.mock.MagicMock()
+    fake_result.stdout = fake_stdout
+
+    with unittest.mock.patch(
+        "encoder_service.dvd_encoder.subprocess.run",
+        return_value=fake_result,
+    ):
+        chosen = _makemkv_pick_main_title("fake.iso", runtime_minutes=87)
+
+    assert chosen in (0, 1, 2), (
+        f"With 87-min runtime, should pick from the real-film group (0–2); got {chosen}"
     )
