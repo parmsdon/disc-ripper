@@ -99,7 +99,7 @@ not inspect its own config for rescue_dir. Free space is reported via
 | `disc.map` | ddrescue mapfile (always preserved; enables drive-to-drive resumption) |
 | `run_<id>.log` | Per-run stdout+stderr |
 | `<Title> [<Year>] (<safe_fp>).iso` | Final decrypted ISO after Make ISO & replace |
-| `dvdbackup_tmp_<run_id>/` | Temporary VIDEO_TS tree during Make ISO & replace; removed on success |
+| `dvdbackup_tmp_<run_id>/` | Temporary VIDEO_TS tree; only present in Make ISO fallback path; removed on success |
 
 **Stored paths:** `rescue_runs.iso_path` stores the path **relative to `rescue_dir`**.
 Moving rescue storage to a new disk is then a config change plus moving the folder. The
@@ -288,19 +288,22 @@ This action runs as a `make_iso_and_replace` rescue run on the ripper.
 
 ### 8.1 Steps
 
-> **Note:** `makemkvcon backup` only accepts a physical disc source (`disc:N`), not an
-> image file (`iso:…`). Make ISO & Replace therefore uses `dvdbackup` + `mkisofs`
-> to decrypt and pack the ISO from the ddrescue image.
+1. **Decrypt & build ISO (Step 1/5) — primary path (libdvdcss):**  
+   Call `common.dvd_decrypt.decrypt_dvd_image(disc.img, dest_iso)` where `dest_iso`
+   is the final path on the datastore. The function writes to `dest_iso.tmp` then renames
+   atomically on success; no extra copy to the rescue disk is made.  
+   Progress lines are streamed into the console panel via log callback + periodic DB refresh.
 
-1. **Decrypt & build ISO (Step 1/5):**
-   a. `dvdbackup -M -i disc.img -o dvdbackup_tmp_<run_id>/ -n <disc_label>`  
+   **Fallback** (if libdvdcss decrypt fails):
+   a. `dvdbackup -M -p -i disc.img -o dvdbackup_tmp_<run_id>/ -n <disc_label>`  
       Reads the ddrescue image with libdvdcss, writes decrypted `VIDEO_TS/` tree.
-   b. `mkisofs -dvd-video -V <vol_label> -o <Title> [<Year>] (<fp>).iso dvdbackup_tmp_<run_id>/<disc_label>/`  
+   b. `mkisofs -dvd-video -V <vol_label> -o <iso_path> dvdbackup_tmp_<run_id>/<disc_label>/`  
       Packs VIDEO_TS into a DVD-Video ISO. `output_bytes` tracks ISO growth.
-   c. Fingerprint check — run `compute_dvd_id` against the new ISO. Result logged
-      as informational; **never fails the run, never changes `disc.disc_fingerprint`**.
+   c. If dvdbackup or mkisofs fails, the job fails with both error logs — there is no
+      further fallback. `makemkvcon backup` accepts only physical disc sources (`disc:N`)
+      and cannot be used with an image file.
    d. Remove `dvdbackup_tmp_<run_id>/` on success.
-   
+
    At the **start** of step 1 any stale `dvdbackup_tmp_*/` folders, `makemkv_tmp_*.iso`
    files, and partial ISOs from prior failed attempts are removed.
 
@@ -308,9 +311,11 @@ This action runs as a `make_iso_and_replace` rescue run on the ripper.
    Parse mapfile → `ddrescue_unreadable_bytes`. `rip_quality` = `"clean"` if 0,
    else `"rescued"`.
 
-3. **Replace (Step 3/5):**
-   a. Copy the new ISO to `dvd_store/raw/<disc_id>/` on the datastore.
-      Copy first; only after success proceed to step b.
+3. **Install ISO on datastore (Step 3/5):**
+   - **Primary path**: ISO is already at `dest_iso` (decrypt wrote it there); clean up old
+     ISOs in the same directory. No copy needed.
+   - **Fallback path**: Copy the new ISO from the rescue disk to `dvd_store/raw/<disc_id>/`
+     on the datastore. Copy first; only after success proceed to step b.
    b. Invalidate/delete all existing EncodeJob rows for this disc (same as
       `invalidate_encode_jobs_for_rerip`).
    c. Delete the old ISO at `disc.raw_path` (if any).
@@ -334,9 +339,9 @@ This action runs as a `make_iso_and_replace` rescue run on the ripper.
 
 **Progress display during Make ISO & replace:** pills tick only when each step writes
 its `Step N/5: Done.` marker — so a failed run never shows a completed step as ✓:  
-`✓ Decrypt & build ISO · ✓ Quality check · ✓ Copy to datastore · ✓ Encode jobs queued`
+`✓ Decrypt & build ISO · ✓ Quality check · ✓ Install on datastore · ✓ Encode jobs queued`
 
-If copy fails at step 3a: abort — do not touch the existing ISO or encodes.
+If the ISO install fails at step 3: abort — do not touch the existing ISO or encodes.
 
 ### 8.2 `rescue_imported` log event
 

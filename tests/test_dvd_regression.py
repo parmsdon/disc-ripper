@@ -9675,17 +9675,15 @@ def test_stream_subprocess_refreshes_db_without_output():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 177: MakeMKV fallback uses rescue image, not physical disc
+# Scenario 177: libdvdcss primary path — decrypt directly to datastore
 # ---------------------------------------------------------------------------
 
-def test_rescue_makemkv_fallback_uses_image_not_disc(db):
-    """177. When mkisofs fails, _action_make_iso_and_replace must fall back to
-    MakeMKV backed from the rescue image (iso:<img_path>), never from the
-    physical disc (disc:N).
+def test_rescue_libdvdcss_primary_path(db):
+    """177. _action_make_iso_and_replace must try libdvdcss decrypt first.
 
-    Shape: dvdbackup rc=0, mkisofs fails → mkisofs_failed=True → _action_makemkv
-    called with source_type='iso' and source=str(img_path).
-    Quality comes from ddrescue mapfile (rescued when unreadable > 0).
+    When decrypt_dvd_image succeeds, the ISO is already on the datastore;
+    _action_dvdbackup_from_image and _action_makemkv must NOT be called.
+    Quality comes from the ddrescue mapfile.  rip_method is always 'ddrescue'.
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_make_iso_and_replace
@@ -9712,84 +9710,67 @@ def test_rescue_makemkv_fallback_uses_image_not_disc(db):
         session.add(run)
         session.flush()
 
-        makemkv_sources = []
+        dvdbackup_called = []
+        makemkv_called = []
 
-        def fake_action_makemkv(rid, source_type, source, *args, **kwargs):
-            makemkv_sources.append((source_type, source))
-            # MakeMKV writes the ISO to iso_path (3rd positional arg).
-            iso_path_arg = args[0]
-            iso_path_arg.write_bytes(b"mkv iso content" * 500)
-            return True, iso_path_arg, False
+        def fake_dvd_decrypt(img, out, *, log_fn=None, cancelled=None):
+            # Write a fake ISO to the output path (simulates decrypt success).
+            out.write_bytes(b"decrypted iso" * 500)
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
-            cmd_name = cmd[0] if cmd else ""
-            if "dvdbackup" in cmd_name:
-                # dvdbackup succeeds; create minimal VIDEO_TS
-                disc_label = disc.volume_label or f"disc_{disc.id}"
-                tmp_dir = work_folder / f"dvdbackup_tmp_{rid}"
-                _make_video_ts(tmp_dir / disc_label, vts_count=1)
-                return 0, False
-            if "mkisofs" in cmd_name:
-                # mkisofs fails
-                return 1, False
-            return 0, False
+        def fake_dvdbackup(*args, **kwargs):
+            dvdbackup_called.append(True)
+            return False, None, False, False
+
+        def fake_makemkv(*args, **kwargs):
+            makemkv_called.append(True)
+            return False, None, False
 
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
-                "ripper_service.rescue_worker._stream_subprocess",
-                side_effect=fake_stream,
+                "common.dvd_decrypt.decrypt_dvd_image",
+                side_effect=fake_dvd_decrypt,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._action_dvdbackup_from_image",
+                side_effect=fake_dvdbackup,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._action_makemkv",
-                side_effect=fake_action_makemkv,
+                side_effect=fake_makemkv,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker.write_log_event",
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
                 return_value=4096,   # non-zero → quality='rescued'
             ), unittest.mock.patch(
-                "ripper_service.rescue_worker.check_iso_completeness",
-                return_value=(True, "ok"),
+                "ripper_service.rescue_worker._write_main_title_unreadable",
             ):
                 ok = _action_make_iso_and_replace(
                     run.id, disc.id, work_folder, img_path, map_path,
                     disc, None, log_file, factory,
                     threading.Event(), cfg,
-                    device_path="/dev/sr0",   # device is available but must NOT be used
                 )
 
-    assert ok is True, "make_iso_and_replace must succeed via MakeMKV fallback"
+    assert ok is True, "make_iso_and_replace must succeed via libdvdcss primary path"
+    assert not dvdbackup_called, "_action_dvdbackup_from_image must NOT be called on primary success"
+    assert not makemkv_called, "_action_makemkv must NOT be called"
 
-    # Fallback must have used the image, not the disc.
-    assert makemkv_sources, "_action_makemkv must have been called"
-    source_type, source = makemkv_sources[0]
-    assert source_type == "iso", (
-        f"MakeMKV fallback must use source_type='iso', not {source_type!r}"
-    )
-    assert source == str(img_path), (
-        f"MakeMKV fallback must use img_path={img_path!r}; got {source!r}"
-    )
-
-    # Quality must come from mapfile (not forced clean).
     session.expire_all()
     disc_after = session.get(Disc, disc.id)
     assert disc_after.rip_quality == "rescued", (
-        f"rip_quality must be 'rescued' (4096 unreadable bytes from mapfile); "
-        f"got {disc_after.rip_quality!r}"
+        f"rip_quality must be 'rescued' (4096 unreadable bytes); got {disc_after.rip_quality!r}"
     )
     assert disc_after.rip_method == "ddrescue", (
-        f"rip_method must be 'ddrescue' even when MakeMKV built the ISO, "
-        f"because the data source is the ddrescue image; got {disc_after.rip_method!r}"
+        f"rip_method must be 'ddrescue'; got {disc_after.rip_method!r}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Scenario 178: dvdbackup failure triggers MakeMKV-from-image fallback
+# Scenario 178: libdvdcss fails → dvdbackup+mkisofs fallback; no MakeMKV
 # ---------------------------------------------------------------------------
 
-def test_rescue_dvdbackup_failure_falls_back_to_makemkv_image(db):
-    """178. When dvdbackup exits non-zero, _action_make_iso_and_replace must
-    fall back to MakeMKV from the rescue image (iso:<img_path>), just like
-    when mkisofs fails. It must NOT give up immediately.
+def test_rescue_dvdbackup_failure_does_not_fall_back_to_makemkv(db):
+    """178. When dvdbackup exits non-zero (and libdvdcss already failed),
+    _action_make_iso_and_replace must NOT fall back to MakeMKV — it must fail.
+    MakeMKV backup only accepts disc: sources, not iso: sources.
     """
     import unittest.mock
     from ripper_service.rescue_worker import _action_make_iso_and_replace
@@ -9816,32 +9797,31 @@ def test_rescue_dvdbackup_failure_falls_back_to_makemkv_image(db):
         session.add(run)
         session.flush()
 
-        makemkv_sources = []
+        makemkv_called = []
 
-        def fake_action_makemkv(rid, source_type, source, *args, **kwargs):
-            makemkv_sources.append((source_type, source))
-            iso_path_arg = args[0]
-            iso_path_arg.write_bytes(b"mkv iso content" * 500)
-            return True, iso_path_arg, False
+        def fake_dvd_decrypt(img, out, *, log_fn=None, cancelled=None):
+            raise RuntimeError("libdvdcss not found")   # primary fails
 
         def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
             cmd_name = cmd[0] if cmd else ""
             if "dvdbackup" in cmd_name:
-                return 1, False   # dvdbackup fails
+                return 1, False   # dvdbackup fails → dvdbackup path gives up
             return 0, False
+
+        def fake_makemkv(*args, **kwargs):
+            makemkv_called.append(True)
+            return True, None, False
 
         with open(log_path, "wb") as log_file:
             with unittest.mock.patch(
+                "common.dvd_decrypt.decrypt_dvd_image",
+                side_effect=fake_dvd_decrypt,
+            ), unittest.mock.patch(
                 "ripper_service.rescue_worker._stream_subprocess",
                 side_effect=fake_stream,
             ), unittest.mock.patch(
                 "ripper_service.rescue_worker._action_makemkv",
-                side_effect=fake_action_makemkv,
-            ), unittest.mock.patch(
-                "ripper_service.rescue_worker.write_log_event",
-            ), unittest.mock.patch(
-                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
-                return_value=0,
+                side_effect=fake_makemkv,
             ):
                 ok = _action_make_iso_and_replace(
                     run.id, disc.id, work_folder, img_path, map_path,
@@ -9849,16 +9829,172 @@ def test_rescue_dvdbackup_failure_falls_back_to_makemkv_image(db):
                     threading.Event(), cfg,
                 )
 
-    assert ok is True, "must succeed via MakeMKV fallback when dvdbackup fails"
+    assert ok is False, "must fail when both methods fail (no MakeMKV fallback)"
+    assert not makemkv_called, "_action_makemkv must NOT be called after both methods fail"
 
-    assert makemkv_sources, "_action_makemkv must have been called"
-    source_type, source = makemkv_sources[0]
-    assert source_type == "iso", (
-        f"fallback must use source_type='iso'; got {source_type!r}"
+
+# ---------------------------------------------------------------------------
+# Scenario 183: libdvdcss fails → dvdbackup+mkisofs fallback succeeds
+# Scenario 184: both methods fail → job fails
+# ---------------------------------------------------------------------------
+
+def test_rescue_decrypt_fails_falls_back_to_dvdbackup(db):
+    """183. When libdvdcss decrypt raises, _action_make_iso_and_replace must
+    fall back to dvdbackup + mkisofs.  On fallback success the ISO is copied
+    to the datastore, rip_method='ddrescue', quality from mapfile.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_183.log"
+
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-183")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        makemkv_called = []
+
+        def fake_dvd_decrypt(img, out, *, log_fn=None, cancelled=None):
+            raise RuntimeError("dvdcss_open failed")   # primary fails
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
+            cmd_name = cmd[0] if cmd else ""
+            if "dvdbackup" in cmd_name:
+                disc_label = disc.volume_label or f"disc_{disc.id}"
+                tmp_dir = work_folder / f"dvdbackup_tmp_{rid}"
+                _make_video_ts(tmp_dir / disc_label, vts_count=1)
+                return 0, False
+            if "mkisofs" in cmd_name or "genisoimage" in cmd_name:
+                if output_bytes_path is not None:
+                    output_bytes_path.write_bytes(b"iso content" * 500)
+                return 0, False
+            return 0, False
+
+        def fake_makemkv(*args, **kwargs):
+            makemkv_called.append(True)
+            return True, None, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "common.dvd_decrypt.decrypt_dvd_image",
+                side_effect=fake_dvd_decrypt,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._action_makemkv",
+                side_effect=fake_makemkv,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.write_log_event",
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
+                return_value=0,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.check_iso_completeness",
+                return_value=(True, "ok"),
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._write_main_title_unreadable",
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+    assert ok is True, "must succeed via dvdbackup fallback when libdvdcss fails"
+    assert not makemkv_called, "_action_makemkv must NOT be called"
+
+    session.expire_all()
+    disc_after = session.get(Disc, disc.id)
+    assert disc_after.rip_method == "ddrescue", (
+        f"rip_method must be 'ddrescue' on dvdbackup fallback; got {disc_after.rip_method!r}"
     )
-    assert source == str(img_path), (
-        f"fallback must use img_path; got {source!r}"
+    assert disc_after.rip_quality == "clean", (
+        f"rip_quality must be 'clean' (0 unreadable bytes); got {disc_after.rip_quality!r}"
     )
+
+
+def test_rescue_both_methods_fail(db):
+    """184. When both libdvdcss decrypt and dvdbackup+mkisofs fail,
+    _action_make_iso_and_replace must return False.  MakeMKV must NOT be called.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_184.log"
+
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-184")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        makemkv_called = []
+
+        def fake_dvd_decrypt(img, out, *, log_fn=None, cancelled=None):
+            raise RuntimeError("libdvdcss not found")
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
+            cmd_name = cmd[0] if cmd else ""
+            if "dvdbackup" in cmd_name:
+                return 1, False   # dvdbackup fails
+            return 0, False
+
+        def fake_makemkv(*args, **kwargs):
+            makemkv_called.append(True)
+            iso_arg = args[0]
+            iso_arg.write_bytes(b"mkv iso" * 500)
+            return True, iso_arg, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "common.dvd_decrypt.decrypt_dvd_image",
+                side_effect=fake_dvd_decrypt,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._action_makemkv",
+                side_effect=fake_makemkv,
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+    assert ok is False, "must fail when both methods fail"
+    assert not makemkv_called, "_action_makemkv must NOT be called — MakeMKV iso: backup was removed"
 
 
 # ---------------------------------------------------------------------------
@@ -10068,7 +10204,7 @@ def test_181_decrypt_dvd_dry_run(tmp_path):
         load_called.append(True)
         raise AssertionError("load_libdvdcss must NOT be called in dry_run mode")
 
-    with unittest.mock.patch.object(mod, "load_libdvdcss", side_effect=_mock_load):
+    with unittest.mock.patch("common.dvd_decrypt.load_libdvdcss", side_effect=_mock_load):
         mod.decrypt_image(img_path, out_path, dry_run=True)
 
     assert not load_called, "dry_run=True must NOT call load_libdvdcss"
@@ -10138,7 +10274,7 @@ def test_182_decrypt_dvd_mocked_decryption(tmp_path):
     def _fake_load():
         return mock_lib
 
-    with unittest.mock.patch.object(mod, "load_libdvdcss", side_effect=_fake_load), \
+    with unittest.mock.patch("common.dvd_decrypt.load_libdvdcss", side_effect=_fake_load), \
          unittest.mock.patch.object(mod, "_verify_output"):
         mod.decrypt_image(img_path, out_path, dry_run=False)
 
@@ -10163,5 +10299,5 @@ def test_182_decrypt_dvd_mocked_decryption(tmp_path):
 
     # dvdcss_seek must have been called with DVDCSS_SEEK_KEY for the VOB
     all_seek_args = [args for args, _ in mock_lib.dvdcss_seek.call_args_list]
-    key_seeks = [a for a in all_seek_args if len(a) >= 3 and a[2] == mod.DVDCSS_SEEK_KEY]
+    key_seeks = [a for a in all_seek_args if len(a) >= 3 and a[2] == 1]  # DVDCSS_SEEK_KEY=1
     assert key_seeks, "dvdcss_seek must be called with DVDCSS_SEEK_KEY=1 for each VOB"

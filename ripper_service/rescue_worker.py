@@ -1376,21 +1376,37 @@ def _action_make_iso_and_replace(
     cfg: dict,
     device_path: str | None = None,
 ) -> bool:
-    """Decrypt ddrescue image → ISO via dvdbackup+mkisofs, then replace the existing rip.
+    """Decrypt ddrescue image → ISO, then replace the existing rip.
+
+    Primary path: libdvdcss decrypt directly to the datastore (no extra copy).
+    Fallback: dvdbackup + mkisofs -dvd-video, then copy to datastore.
+    MakeMKV backup (iso: source) is not used — it only accepts disc: sources.
 
     Steps:
-      1. Decrypt image (dvdbackup) and pack ISO (mkisofs).
-         If mkisofs fails and device_path is set, falls back to MakeMKV from disc.
+      1. Build ISO: libdvdcss (primary) or dvdbackup+mkisofs (fallback).
       2. Write ddrescue_unreadable_bytes from mapfile; determine quality.
-      3. Copy new ISO to dvd_store/raw/<disc_id>/ on the datastore.
-      4. Invalidate existing encode jobs, delete old ISO, update Disc fields,
-         queue new encode jobs.
+      3. Install ISO on datastore (rename in-place for primary; copy for fallback).
+      4. Invalidate existing encode jobs, update Disc fields, queue new encode jobs.
       5. Write rescue_imported log event; cleanup img+map if quality==clean.
     """
     if not img_path.exists():
         _write_log_line(log_file, "ERROR: ddrescue image not found — run ddrescue first")
         return False
 
+    # Prepare datastore destination early — primary path writes directly here.
+    datastore_root = cfg["storage"]["datastore_root"]
+    dest_dir = get_store_path(cfg, "dvd_store", "raw", str(disc_id))
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _write_log_line(log_file, f"ERROR: cannot create dest dir {dest_dir}: {exc}")
+        return False
+
+    from common.disc_paths import sanitize_iso_name as _sanitize_iso_name
+    final_stem = _sanitize_iso_name(disc.temp_name) if disc.temp_name else f"disc_{disc_id}"
+    dest_iso = dest_dir / f"{final_stem}.iso"
+
+    # Rescue-disk ISO path used by the dvdbackup fallback path.
     iso_name = _build_iso_name(disc, catalog)
     iso_path = work_folder / iso_name
 
@@ -1414,106 +1430,136 @@ def _action_make_iso_and_replace(
         except Exception:
             pass
 
-    _write_log_line(log_file, "Step 1/5: Decrypting and building ISO (dvdbackup + mkisofs)…")
-    ok, iso_path_result, fp_mismatch, mkisofs_failed = _action_dvdbackup_from_image(
-        run_id, disc_id, img_path, work_folder, iso_path,
-        disc, log_file, session_factory, cancelled,
-    )
-    use_makemkv_method = False
-    if not ok:
-        if mkisofs_failed:
-            # dvdbackup succeeded but mkisofs failed (e.g. decoy IFOs, structure-protected disc).
-            # Fall back to MakeMKV backup from the rescue image — not the physical disc — so
-            # only the zero-filled sectors from ddrescue are unreadable, never fresh disc errors.
-            _write_log_line(
-                log_file,
-                "Step 1/5: dvdbackup/mkisofs failed — trying MakeMKV backup from rescue image…",
-            )
+    # Snapshot existing ISOs before any new ISO is written (for cleanup in Step 3).
+    old_isos = list(dest_dir.glob("*.iso"))
+
+    # --- Step 1/5: Build ISO ---
+    _write_log_line(log_file, "Step 1/5: Decrypting rescue image (libdvdcss)…")
+    _refresh_db_log(run_id, Path(log_file.name), session_factory)
+
+    iso_path_result: "Path | None" = None
+    fp_mismatch = False
+    decrypt_primary_ok = False
+    iso_on_rescue_disk = False   # True → need to copy from rescue disk in Step 3
+
+    # Primary: libdvdcss decrypt directly to datastore
+    try:
+        from common.dvd_decrypt import decrypt_dvd_image as _dvd_decrypt, DecryptCancelled
+
+        def _log(msg: str) -> None:
+            _write_log_line(log_file, msg)
+
+        # Run periodic DB refresh in a background thread while decrypt runs
+        # (pure Python function, not a subprocess).
+        _stop_refresh = threading.Event()
+
+        def _do_refresh() -> None:
+            while not _stop_refresh.wait(2.0):
+                _refresh_db_log(run_id, Path(log_file.name), session_factory)
+
+        _refresh_thread = threading.Thread(target=_do_refresh, daemon=True)
+        _refresh_thread.start()
+        try:
+            _dvd_decrypt(img_path, dest_iso, log_fn=_log, cancelled=cancelled)
+            decrypt_primary_ok = True
+        except DecryptCancelled:
+            _write_log_line(log_file, "  Decryption cancelled.")
+        except Exception as exc:
+            _write_log_line(log_file, f"  libdvdcss decryption failed: {exc}")
+        finally:
+            _stop_refresh.set()
+            _refresh_thread.join(timeout=5)
             _refresh_db_log(run_id, Path(log_file.name), session_factory)
-            ok, iso_path_result, fp_mismatch = _action_makemkv(
-                run_id, "iso", str(img_path), iso_path, work_folder,
-                disc, log_file, session_factory, cancelled, cfg,
-            )
-            if not ok:
-                return False
-            use_makemkv_method = True
-            _write_log_line(log_file, "Step 1/5: MakeMKV backup complete.")
-        else:
-            return False
+    except ImportError:
+        _write_log_line(log_file, "  common.dvd_decrypt unavailable — trying fallback")
+
+    if cancelled.is_set():
+        return False
+
+    if decrypt_primary_ok:
+        iso_path_result = dest_iso
+        iso_on_rescue_disk = False
+        _write_log_line(log_file, "Step 1/5: Done (libdvdcss).")
     else:
-        _write_log_line(log_file, "Step 1/5: Done.")
+        # Fallback: dvdbackup + mkisofs -dvd-video on the rescue disk
+        _write_log_line(log_file, "Step 1/5: Trying fallback: dvdbackup + mkisofs -dvd-video…")
+        _refresh_db_log(run_id, Path(log_file.name), session_factory)
+        ok, iso_path_result, fp_mismatch, _ = _action_dvdbackup_from_image(
+            run_id, disc_id, img_path, work_folder, iso_path,
+            disc, log_file, session_factory, cancelled,
+        )
+        if cancelled.is_set():
+            return False
+        if not ok:
+            _write_log_line(log_file, "Step 1/5: Both decryption methods failed.")
+            return False
+        iso_on_rescue_disk = True
+        _write_log_line(log_file, "Step 1/5: Done (dvdbackup fallback).")
+
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
-    # Quality always comes from the ddrescue mapfile: MakeMKV reads from the rescue image,
-    # so unreadable sectors are exactly what ddrescue left as zeros.
-    method_label = "MakeMKV from rescue image" if use_makemkv_method else "ddrescue"
     unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
     rip_quality = "clean" if unreadable == 0 else "rescued"
     if unreadable is None:
         _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
         rip_quality = "rescued"
+    method_label = "dvdbackup fallback" if iso_on_rescue_disk else "libdvdcss"
     _write_log_line(log_file, f"  {method_label}: ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
     _write_log_line(log_file, "Step 2/5: Done.")
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
-    _write_log_line(log_file, "Step 3/5: Copying ISO to datastore…")
-    datastore_root = cfg["storage"]["datastore_root"]
-    dest_dir = get_store_path(cfg, "dvd_store", "raw", str(disc_id))
-    try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        _write_log_line(log_file, f"ERROR: cannot create dest dir {dest_dir}: {exc}")
-        return False
-
-    from common.disc_paths import sanitize_iso_name as _sanitize_iso_name
-    final_stem = _sanitize_iso_name(disc.temp_name) if disc.temp_name else f"disc_{disc_id}"
-    dest_iso = dest_dir / f"{final_stem}.iso"
+    _write_log_line(log_file, "Step 3/5: Installing ISO on datastore…")
     dest_tmp = dest_dir / f".{final_stem}.iso.tmp"
 
-    # Snapshot existing ISOs BEFORE copying so we know what to remove afterwards.
-    old_isos = list(dest_dir.glob("*.iso"))
+    if not iso_on_rescue_disk:
+        # Primary path: ISO already at dest_iso — just log and tidy old ISOs.
+        try:
+            iso_size = dest_iso.stat().st_size
+            _write_log_line(log_file, f"  {dest_iso.name}  ({iso_size:,} bytes) already on datastore")
+        except OSError as exc:
+            _write_log_line(log_file, f"ERROR: dest_iso missing after decrypt: {exc}")
+            return False
+    else:
+        # Fallback path: copy from rescue disk to datastore.
+        src_size = iso_path_result.stat().st_size
+        _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}  ({src_size:,} bytes)")
+        _COPY_CHUNK = 32 * 1024 * 1024  # 32 MB
+        copied = 0
+        last_refresh = time.time()
+        try:
+            with open(str(iso_path_result), "rb") as _src, open(str(dest_tmp), "wb") as _dst:
+                while True:
+                    chunk = _src.read(_COPY_CHUNK)
+                    if not chunk:
+                        break
+                    _dst.write(chunk)
+                    copied += len(chunk)
+                    now = time.time()
+                    if src_size > 0 and now - last_refresh >= 2.0:
+                        pct = int(copied * 100 / src_size)
+                        _write_log_line(log_file, f"  Copying: {pct}%  ({copied:,} / {src_size:,})")
+                        _refresh_db_log(run_id, Path(log_file.name), session_factory)
+                        last_refresh = now
+        except OSError as exc:
+            dest_tmp.unlink(missing_ok=True)
+            _write_log_line(log_file, f"ERROR: copy failed: {exc}")
+            return False
 
-    src_size = iso_path_result.stat().st_size
-    _write_log_line(log_file, f"  {iso_path_result.name} → {dest_iso.name}  ({src_size:,} bytes)")
-    _COPY_CHUNK = 32 * 1024 * 1024  # 32 MB
-    copied = 0
-    last_refresh = time.time()
-    try:
-        with open(str(iso_path_result), "rb") as _src, open(str(dest_tmp), "wb") as _dst:
-            while True:
-                chunk = _src.read(_COPY_CHUNK)
-                if not chunk:
-                    break
-                _dst.write(chunk)
-                copied += len(chunk)
-                now = time.time()
-                if src_size > 0 and now - last_refresh >= 2.0:
-                    pct = int(copied * 100 / src_size)
-                    _write_log_line(log_file, f"  Copying: {pct}%  ({copied:,} / {src_size:,})")
-                    _refresh_db_log(run_id, Path(log_file.name), session_factory)
-                    last_refresh = now
-    except OSError as exc:
-        dest_tmp.unlink(missing_ok=True)
-        _write_log_line(log_file, f"ERROR: copy failed: {exc}")
-        return False
+        if copied != src_size:
+            dest_tmp.unlink(missing_ok=True)
+            _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={copied:,})")
+            return False
 
-    # Verify byte count before committing.
-    if copied != src_size:
-        dest_tmp.unlink(missing_ok=True)
-        _write_log_line(log_file, f"ERROR: size mismatch after copy (src={src_size:,}, dst={copied:,})")
-        return False
+        try:
+            dest_tmp.rename(dest_iso)
+        except OSError as exc:
+            dest_tmp.unlink(missing_ok=True)
+            _write_log_line(log_file, f"ERROR: rename failed: {exc}")
+            return False
+        _write_log_line(log_file, f"  Copy complete: {dest_iso.stat().st_size:,} bytes")
 
-    # Atomic rename into place (overwrites dest_iso if it already has that name).
-    try:
-        dest_tmp.rename(dest_iso)
-    except OSError as exc:
-        dest_tmp.unlink(missing_ok=True)
-        _write_log_line(log_file, f"ERROR: rename failed: {exc}")
-        return False
-    _write_log_line(log_file, f"  Copy complete: {dest_iso.stat().st_size:,} bytes")
-
-    # Remove old ISOs that existed before this copy (never touches dest_iso).
+    # Remove old ISOs that existed before this run (never touches dest_iso).
     for old in old_isos:
         if old != dest_iso:
             try:
@@ -1526,7 +1572,6 @@ def _action_make_iso_and_replace(
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     # Analyze main-title loss using mapfile + installed ISO.
-    # For MakeMKV fallback, map_path may be absent — analysis skips gracefully.
     _write_main_title_unreadable(run_id, map_path, dest_iso, session_factory, log_file)
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
@@ -1606,9 +1651,9 @@ def _action_make_iso_and_replace(
     except Exception:
         logger.warning("Rescue make_iso: log event failed", exc_info=True)
 
-    # Cleanup: remove rescue tmp ISO; remove img+map if fully clean.
+    # Cleanup: remove rescue-disk ISO (fallback path only); remove img+map if clean.
     try:
-        if iso_path_result and iso_path_result.exists():
+        if iso_on_rescue_disk and iso_path_result and iso_path_result.exists():
             iso_path_result.unlink(missing_ok=True)
         if rip_quality == "clean":
             for f in [img_path, map_path]:
