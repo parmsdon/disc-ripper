@@ -1421,16 +1421,17 @@ def _action_make_iso_and_replace(
     )
     use_makemkv_method = False
     if not ok:
-        if mkisofs_failed and device_path:
-            # dvdbackup succeeded but mkisofs failed (e.g. structure-protected disc).
-            # Fall back to MakeMKV backup from the drive.
+        if mkisofs_failed:
+            # dvdbackup succeeded but mkisofs failed (e.g. decoy IFOs, structure-protected disc).
+            # Fall back to MakeMKV backup from the rescue image — not the physical disc — so
+            # only the zero-filled sectors from ddrescue are unreadable, never fresh disc errors.
             _write_log_line(
                 log_file,
-                "Step 1/5: mkisofs failed — trying MakeMKV backup from disc…",
+                "Step 1/5: mkisofs failed — trying MakeMKV backup from rescue image…",
             )
             _refresh_db_log(run_id, Path(log_file.name), session_factory)
             ok, iso_path_result, fp_mismatch = _action_makemkv(
-                run_id, "disc", device_path, iso_path, work_folder,
+                run_id, "iso", str(img_path), iso_path, work_folder,
                 disc, log_file, session_factory, cancelled, cfg,
             )
             if not ok:
@@ -1444,19 +1445,15 @@ def _action_make_iso_and_replace(
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
     _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
-    # MakeMKV fallback: ISO came directly from disc with no unread ddrescue sectors.
-    if use_makemkv_method:
-        rip_quality = "clean"
-        unreadable = 0
-        _write_log_line(log_file, "  MakeMKV direct backup — rip_quality=clean, unreadable=0")
-    else:
-        # Write ddrescue_unreadable_bytes from the most recent ddrescue mapfile.
-        unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
-        rip_quality = "clean" if unreadable == 0 else "rescued"
-        if unreadable is None:
-            _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
-            rip_quality = "rescued"
-        _write_log_line(log_file, f"  ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
+    # Quality always comes from the ddrescue mapfile: MakeMKV reads from the rescue image,
+    # so unreadable sectors are exactly what ddrescue left as zeros.
+    method_label = "MakeMKV (from rescue image)" if use_makemkv_method else "ddrescue"
+    unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
+    rip_quality = "clean" if unreadable == 0 else "rescued"
+    if unreadable is None:
+        _write_log_line(log_file, "Warning: mapfile not found — using quality='rescued'")
+        rip_quality = "rescued"
+    _write_log_line(log_file, f"  {method_label}: ddrescue_unreadable_bytes={unreadable}  rip_quality={rip_quality}")
     _write_log_line(log_file, "Step 2/5: Done.")
     _refresh_db_log(run_id, Path(log_file.name), session_factory)
 
