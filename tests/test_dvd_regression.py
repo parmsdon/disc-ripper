@@ -9859,3 +9859,309 @@ def test_rescue_dvdbackup_failure_falls_back_to_makemkv_image(db):
     assert source == str(img_path), (
         f"fallback must use img_path; got {source!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 179–182: decrypt_dvd_image.py
+# ---------------------------------------------------------------------------
+
+def _build_iso9660(files: dict) -> bytes:
+    """Build a minimal ISO 9660 image with VIDEO_TS/<files>.
+
+    files: {filename: content_bytes}
+    Returns bytes of the complete image.
+    """
+    SECTOR = 2048
+    file_list = sorted(files.items())
+
+    # Allocate file sectors starting at 20
+    file_lbas = {}
+    next_sector = 20
+    for name, content in file_list:
+        padded = max(1, (len(content) + SECTOR - 1) // SECTOR)
+        file_lbas[name] = (next_sector, len(content))
+        next_sector += padded
+
+    total_sectors = next_sector
+    img = bytearray(total_sectors * SECTOR)
+
+    def _dr(name_bytes, lba, size, is_dir):
+        rec_len = 33 + len(name_bytes)
+        if rec_len % 2 == 1:
+            rec_len += 1
+        r = bytearray(rec_len)
+        r[0] = rec_len
+        struct.pack_into("<I", r, 2, lba); struct.pack_into(">I", r, 6, lba)
+        struct.pack_into("<I", r, 10, size); struct.pack_into(">I", r, 14, size)
+        r[25] = 0x02 if is_dir else 0x00
+        r[32] = len(name_bytes); r[33: 33 + len(name_bytes)] = name_bytes
+        return bytes(r)
+
+    def _dot(lba, size):
+        r = bytearray(34); r[0] = 34
+        struct.pack_into("<I", r, 2, lba); struct.pack_into(">I", r, 6, lba)
+        struct.pack_into("<I", r, 10, size); struct.pack_into(">I", r, 14, size)
+        r[25] = 0x02; r[32] = 1; r[33] = 0x00
+        return bytes(r)
+
+    def _dotdot(lba, size):
+        r = bytearray(34); r[0] = 34
+        struct.pack_into("<I", r, 2, lba); struct.pack_into(">I", r, 6, lba)
+        struct.pack_into("<I", r, 10, size); struct.pack_into(">I", r, 14, size)
+        r[25] = 0x02; r[32] = 1; r[33] = 0x01
+        return bytes(r)
+
+    # Sector 19: VIDEO_TS directory
+    vts_dir = bytearray()
+    vts_dir += _dot(19, SECTOR)
+    vts_dir += _dotdot(18, SECTOR)
+    for name, content in file_list:
+        lba, size = file_lbas[name]
+        vts_dir += _dr((name + ";1").encode("ascii"), lba, size, False)
+    vts_dir += b"\x00" * (SECTOR - len(vts_dir) % SECTOR)
+    img[19 * SECTOR: 19 * SECTOR + SECTOR] = vts_dir[:SECTOR]
+
+    # Sector 18: root directory
+    root_dir = bytearray()
+    root_dir += _dot(18, SECTOR)
+    root_dir += _dotdot(18, SECTOR)
+    root_dir += _dr(b"VIDEO_TS", 19, SECTOR, True)
+    root_dir += b"\x00" * (SECTOR - len(root_dir) % SECTOR)
+    img[18 * SECTOR: 18 * SECTOR + SECTOR] = root_dir[:SECTOR]
+
+    # Sector 16: PVD
+    pvd = bytearray(SECTOR)
+    pvd[0] = 0x01; pvd[1:6] = b"CD001"; pvd[6] = 0x01
+    root_dr = bytearray(34); root_dr[0] = 34
+    struct.pack_into("<I", root_dr, 2, 18); struct.pack_into(">I", root_dr, 6, 18)
+    struct.pack_into("<I", root_dr, 10, SECTOR); struct.pack_into(">I", root_dr, 14, SECTOR)
+    root_dr[25] = 0x02; root_dr[32] = 1; root_dr[33] = 0x00
+    pvd[156:190] = root_dr
+    img[16 * SECTOR: 17 * SECTOR] = pvd
+
+    # Sector 17: VDST
+    vdst = bytearray(SECTOR)
+    vdst[0] = 0xFF; vdst[1:6] = b"CD001"; vdst[6] = 0x01
+    img[17 * SECTOR: 18 * SECTOR] = vdst
+
+    # File data
+    for name, content in file_list:
+        lba, size = file_lbas[name]
+        padded_content = content + b"\x00" * ((SECTOR - len(content) % SECTOR) % SECTOR)
+        img[lba * SECTOR: lba * SECTOR + len(padded_content)] = padded_content
+
+    return bytes(img)
+
+
+def test_179_decrypt_dvd_find_vob_extents(tmp_path):
+    """Scenario 179: find_vob_extents parses a synthetic ISO 9660 image correctly."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location(
+        "decrypt_dvd_image",
+        Path(__file__).resolve().parents[1] / "scripts" / "decrypt_dvd_image.py",
+    )
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    SECTOR = 2048
+    vts_01_1 = b"\x00\x00\x01\xBA" + b"\xAB" * (SECTOR - 4)
+    vts_01_2 = b"\x00\x00\x01\xBA" + b"\xCD" * (SECTOR * 3 - 4)
+    img_bytes = _build_iso9660({
+        "VIDEO_TS.VOB": b"\x00" * SECTOR,
+        "VTS_01_1.VOB": vts_01_1,
+        "VTS_01_2.VOB": vts_01_2,
+    })
+    img_path = tmp_path / "test.img"
+    img_path.write_bytes(img_bytes)
+
+    vobs = mod.find_vob_extents(img_path)
+
+    names = [n for n, _, _ in vobs]
+    assert "VIDEO_TS.VOB" in names, "VIDEO_TS.VOB must be found"
+    assert "VTS_01_1.VOB" in names, "VTS_01_1.VOB must be found"
+    assert "VTS_01_2.VOB" in names, "VTS_01_2.VOB must be found"
+    assert len(vobs) == 3, f"Expected 3 VOBs, got {len(vobs)}"
+
+    by_name = {n: (lba, cnt) for n, lba, cnt in vobs}
+    assert by_name["VTS_01_1.VOB"][1] == 1, (
+        f"VTS_01_1.VOB: expected 1 sector, got {by_name['VTS_01_1.VOB'][1]}"
+    )
+    assert by_name["VTS_01_2.VOB"][1] == 3, (
+        f"VTS_01_2.VOB: expected 3 sectors, got {by_name['VTS_01_2.VOB'][1]}"
+    )
+
+    lbas = [lba for _, lba, _ in vobs]
+    assert lbas == sorted(lbas), "VOBs must be sorted by LBA"
+
+
+def test_180_decrypt_dvd_overlap_detection(tmp_path):
+    """Scenario 180: overlapping extents (two VOBs pointing to same LBA) are detected."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location(
+        "decrypt_dvd_image",
+        Path(__file__).resolve().parents[1] / "scripts" / "decrypt_dvd_image.py",
+    )
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    SECTOR = 2048
+    img_bytes = bytearray(_build_iso9660({
+        "VTS_01_1.VOB": b"\x00\x00\x01\xBA" + b"\x01" * (SECTOR - 4),
+        "VTS_02_1.VOB": b"\x00\x00\x01\xBA" + b"\x02" * (SECTOR - 4),
+    }))
+    img_path = tmp_path / "overlap.img"
+    img_path.write_bytes(bytes(img_bytes))
+
+    # Find LBA of VTS_01_1.VOB to patch VTS_02_1.VOB onto the same LBA
+    vobs = mod.find_vob_extents(img_path)
+    by_name = {n: (lba, cnt) for n, lba, cnt in vobs}
+    lba_01 = by_name["VTS_01_1.VOB"][0]
+
+    # Patch VIDEO_TS directory: overwrite VTS_02_1.VOB entry's LBA to match VTS_01_1
+    vts_dir_offset = 19 * SECTOR
+    vts_data = bytearray(img_bytes[vts_dir_offset: vts_dir_offset + SECTOR])
+    cur = 0
+    while cur < len(vts_data):
+        rec_len = vts_data[cur]
+        if rec_len == 0:
+            cur = ((cur // SECTOR) + 1) * SECTOR
+            continue
+        id_len = vts_data[cur + 32]
+        raw = vts_data[cur + 33: cur + 33 + id_len].decode("ascii", errors="replace").split(";")[0]
+        if raw == "VTS_02_1.VOB":
+            struct.pack_into("<I", vts_data, cur + 2, lba_01)
+            struct.pack_into(">I", vts_data, cur + 6, lba_01)
+            break
+        cur += rec_len
+    img_bytes[vts_dir_offset: vts_dir_offset + SECTOR] = vts_data
+    img_path.write_bytes(bytes(img_bytes))
+
+    vobs2 = mod.find_vob_extents(img_path)
+    total_sectors = sum(c for _, _, c in vobs2)
+    unique_sectors = len({s for _, lba, cnt in vobs2 for s in range(lba, lba + cnt)})
+    assert total_sectors > unique_sectors, (
+        f"Overlapping VOBs: total={total_sectors} must exceed unique={unique_sectors}"
+    )
+
+
+def test_181_decrypt_dvd_dry_run(tmp_path):
+    """Scenario 181: dry_run=True parses extents without loading libdvdcss or writing files."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location(
+        "decrypt_dvd_image",
+        Path(__file__).resolve().parents[1] / "scripts" / "decrypt_dvd_image.py",
+    )
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    SECTOR = 2048
+    img_bytes = _build_iso9660({
+        "VTS_01_1.VOB": b"\x00\x00\x01\xBA" + b"\x55" * (SECTOR - 4),
+    })
+    img_path = tmp_path / "dryrun.img"
+    out_path  = tmp_path / "dryrun.iso"
+    img_path.write_bytes(img_bytes)
+
+    load_called = []
+
+    def _mock_load():
+        load_called.append(True)
+        raise AssertionError("load_libdvdcss must NOT be called in dry_run mode")
+
+    with unittest.mock.patch.object(mod, "load_libdvdcss", side_effect=_mock_load):
+        mod.decrypt_image(img_path, out_path, dry_run=True)
+
+    assert not load_called, "dry_run=True must NOT call load_libdvdcss"
+    assert not out_path.exists(), "dry_run=True must NOT write the output file"
+    tmp_p = out_path.with_suffix(out_path.suffix + ".tmp")
+    assert not tmp_p.exists(), "dry_run=True must NOT write a .tmp file"
+
+
+def test_182_decrypt_dvd_mocked_decryption(tmp_path):
+    """Scenario 182: decrypt_image with mocked libdvdcss writes decrypted sectors at correct
+    offsets; non-VOB sectors are copied unchanged; output size equals input size."""
+    import importlib.util as _ilu
+    import ctypes as _ctypes
+    spec = _ilu.spec_from_file_location(
+        "decrypt_dvd_image",
+        Path(__file__).resolve().parents[1] / "scripts" / "decrypt_dvd_image.py",
+    )
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    SECTOR = 2048
+    vob_sector = b"\x00\x00\x01\xBA" + b"\xAA" * (SECTOR - 4)
+    img_bytes = _build_iso9660({"VTS_01_1.VOB": vob_sector})
+    img_path = tmp_path / "enc.img"
+    out_path  = tmp_path / "dec.iso"
+    img_path.write_bytes(img_bytes)
+
+    vobs = mod.find_vob_extents(img_path)
+    assert len(vobs) == 1
+    vob_name, vob_lba, vob_count = vobs[0]
+
+    decrypted_body = b"\x00\x00\x01\xBA" + b"\xBB" * (SECTOR - 4)
+
+    seek_calls = []
+    read_calls = []
+    dvd_pos = [0]
+
+    class _MockLib:
+        pass
+
+    mock_lib = _MockLib()
+
+    def _open(path):
+        return 1
+
+    def _seek(handle, sector, flags):
+        seek_calls.append((sector, flags))
+        dvd_pos[0] = sector
+        return sector
+
+    def _read(handle, buf, blocks, flags):
+        read_calls.append((dvd_pos[0], blocks, flags))
+        _ctypes.memmove(buf, decrypted_body, SECTOR)
+        dvd_pos[0] += 1
+        return 1
+
+    def _close(handle):
+        return 0
+
+    for attr, fn in [("dvdcss_open", _open), ("dvdcss_seek", _seek),
+                     ("dvdcss_read", _read), ("dvdcss_close", _close)]:
+        m = unittest.mock.MagicMock(side_effect=fn)
+        m.restype = None
+        m.argtypes = []
+        setattr(mock_lib, attr, m)
+
+    def _fake_load():
+        return mock_lib
+
+    with unittest.mock.patch.object(mod, "load_libdvdcss", side_effect=_fake_load), \
+         unittest.mock.patch.object(mod, "_verify_output"):
+        mod.decrypt_image(img_path, out_path, dry_run=False)
+
+    assert out_path.exists(), "output file must be created"
+    assert out_path.stat().st_size == len(img_bytes), (
+        f"output size {out_path.stat().st_size} != input size {len(img_bytes)}"
+    )
+
+    out_bytes = out_path.read_bytes()
+
+    # VOB sector must contain decrypted content
+    vob_offset = vob_lba * SECTOR
+    assert out_bytes[vob_offset: vob_offset + SECTOR] == decrypted_body, (
+        "VOB sector must contain the decrypted payload"
+    )
+
+    # PVD (sector 16) must be copied unchanged from input
+    pvd_offset = 16 * SECTOR
+    assert out_bytes[pvd_offset: pvd_offset + 6] == bytes(img_bytes)[pvd_offset: pvd_offset + 6], (
+        "PVD sector must be copied unchanged from input"
+    )
+
+    # dvdcss_seek must have been called with DVDCSS_SEEK_KEY for the VOB
+    all_seek_args = [args for args, _ in mock_lib.dvdcss_seek.call_args_list]
+    key_seeks = [a for a in all_seek_args if len(a) >= 3 and a[2] == mod.DVDCSS_SEEK_KEY]
+    assert key_seeks, "dvdcss_seek must be called with DVDCSS_SEEK_KEY=1 for each VOB"

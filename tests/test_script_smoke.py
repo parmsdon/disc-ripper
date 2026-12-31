@@ -87,3 +87,20 @@ def test_fingerprint_disc_help():
         f"stderr: {result.stderr[-500:]}"
     )
     assert "--device" in result.stdout
+
+
+def test_decrypt_dvd_image_help():
+    """decrypt_dvd_image.py --help must exit 0 (import + argparse smoke test)."""
+    import os
+    result = subprocess.run(
+        [PYTHON, str(SCRIPTS_DIR / "decrypt_dvd_image.py"), "--help"],
+        env={**os.environ, "DISCRIPPER_ENV": "test"},
+        capture_output=True,
+        text=True,
+        cwd=str(PROJECT_ROOT),
+    )
+    assert result.returncode == 0, (
+        f"decrypt_dvd_image.py --help exited {result.returncode}\n"
+        f"stderr: {result.stderr[-500:]}"
+    )
+    assert "--dry-run" in result.stdout
