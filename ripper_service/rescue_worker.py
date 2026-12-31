@@ -1447,7 +1447,7 @@ def _action_make_iso_and_replace(
     _write_log_line(log_file, "Step 2/5: Calculating rescue quality…")
     # Quality always comes from the ddrescue mapfile: MakeMKV reads from the rescue image,
     # so unreadable sectors are exactly what ddrescue left as zeros.
-    method_label = "MakeMKV (from rescue image)" if use_makemkv_method else "ddrescue"
+    method_label = "MakeMKV from rescue image" if use_makemkv_method else "ddrescue"
     unreadable = _write_rescue_unreadable_bytes(run_id, map_path, session_factory)
     rip_quality = "clean" if unreadable == 0 else "rescued"
     if unreadable is None:
@@ -1541,7 +1541,7 @@ def _action_make_iso_and_replace(
         relative_path = str(dest_dir.relative_to(Path(datastore_root)))
         disc_row.raw_path = relative_path
         disc_row.rip_quality = rip_quality
-        disc_row.rip_method = "makemkv" if use_makemkv_method else "ddrescue"
+        disc_row.rip_method = "ddrescue"  # source is always the ddrescue image
         disc_row.status = DiscStatus.ripped
         disc_row.error_message = None
         disc_row.needs_rerip = False

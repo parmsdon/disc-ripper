@@ -9774,7 +9774,7 @@ def test_rescue_makemkv_fallback_uses_image_not_disc(db):
         f"rip_quality must be 'rescued' (4096 unreadable bytes from mapfile); "
         f"got {disc_after.rip_quality!r}"
     )
-    assert disc_after.rip_method == "makemkv", (
-        f"rip_method must be 'makemkv' when MakeMKV fallback ran; "
-        f"got {disc_after.rip_method!r}"
+    assert disc_after.rip_method == "ddrescue", (
+        f"rip_method must be 'ddrescue' even when MakeMKV built the ISO, "
+        f"because the data source is the ddrescue image; got {disc_after.rip_method!r}"
     )
