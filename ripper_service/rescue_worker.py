@@ -1229,9 +1229,9 @@ def _action_dvdbackup_from_image(
       b. mkisofs -dvd-video -V <label> -o <iso_path> <tmp_dir/<label>>
       c. Fingerprint check (informational only).
 
-    Returns (success, iso_path_on_success, fp_mismatch, mkisofs_failed).
-    mkisofs_failed=True means dvdbackup succeeded but mkisofs failed — the
-    caller can then try a MakeMKV fallback instead of a plain failure.
+    Returns (success, iso_path_on_success, fp_mismatch, try_makemkv_fallback).
+    try_makemkv_fallback=True when dvdbackup or mkisofs failed — the
+    caller should then try MakeMKV from the rescue image instead.
     """
     from ripper_service.rip_worker import sanitize_volume_label
 
@@ -1249,10 +1249,10 @@ def _action_dvdbackup_from_image(
         _write_log_line(log_file, f"Removed stale temp folder: {tmp_dir.name}")
 
     # --- dvdbackup decrypt ---
-    _write_log_line(log_file, f"\n=== dvdbackup -M -p 5 -i {img_path.name} -o {tmp_dir.name} ===")
+    _write_log_line(log_file, f"\n=== dvdbackup -p -M -i {img_path.name} -o {tmp_dir.name} ===")
     tmp_dir.mkdir(parents=True, exist_ok=True)
     dvd_cmd = [
-        "dvdbackup", "-M", "-p", "5",
+        "dvdbackup", "-p", "-M",
         "-i", str(img_path),
         "-o", str(tmp_dir),
         "-n", disc_label,
@@ -1284,8 +1284,8 @@ def _action_dvdbackup_from_image(
     if was_cancelled:
         return False, None, False, False
     if rc != 0:
-        _write_log_line(log_file, f"ERROR: dvdbackup failed (rc={rc})")
-        return False, None, False, False
+        _write_log_line(log_file, f"ERROR: dvdbackup failed (rc={rc}) — will try MakeMKV from image")
+        return False, None, False, True
 
     # dvdbackup -n <label> writes to tmp_dir/<label>/; fall back to tmp_dir root.
     source_dir = tmp_dir / disc_label
@@ -1427,7 +1427,7 @@ def _action_make_iso_and_replace(
             # only the zero-filled sectors from ddrescue are unreadable, never fresh disc errors.
             _write_log_line(
                 log_file,
-                "Step 1/5: mkisofs failed — trying MakeMKV backup from rescue image…",
+                "Step 1/5: dvdbackup/mkisofs failed — trying MakeMKV backup from rescue image…",
             )
             _refresh_db_log(run_id, Path(log_file.name), session_factory)
             ok, iso_path_result, fp_mismatch = _action_makemkv(

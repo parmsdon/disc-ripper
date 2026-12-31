@@ -9433,6 +9433,7 @@ def test_makemkv_pick_main_title_passes_runtime_to_selection(tmp_path):
 # Scenario 175: _action_dvdbackup_from_image passes periodic_fn for size progress
 # Scenario 176: _stream_subprocess calls _refresh_db_log even for silent subprocess
 # Scenario 177: MakeMKV fallback uses rescue image (iso:), not physical disc
+# Scenario 178: dvdbackup failure also triggers MakeMKV-from-image fallback
 # ---------------------------------------------------------------------------
 
 def test_sync_catalog_populates_runtime_minutes(db):
@@ -9575,8 +9576,9 @@ def test_dvdbackup_command_includes_progress_flag(db):
     dvd_cmd = dvd_calls[0]
     assert "-p" in dvd_cmd, f"dvdbackup command must include -p; got: {dvd_cmd}"
     p_idx = dvd_cmd.index("-p")
-    assert p_idx + 1 < len(dvd_cmd) and dvd_cmd[p_idx + 1].isdigit(), (
-        f"dvdbackup -p must be followed by a numeric interval; got: {dvd_cmd}"
+    # -p takes no argument; ensure the next token is not a bare number
+    assert p_idx + 1 >= len(dvd_cmd) or not dvd_cmd[p_idx + 1].isdigit(), (
+        f"dvdbackup -p takes no argument but found numeric arg; got: {dvd_cmd}"
     )
 
 
@@ -9777,4 +9779,83 @@ def test_rescue_makemkv_fallback_uses_image_not_disc(db):
     assert disc_after.rip_method == "ddrescue", (
         f"rip_method must be 'ddrescue' even when MakeMKV built the ISO, "
         f"because the data source is the ddrescue image; got {disc_after.rip_method!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 178: dvdbackup failure triggers MakeMKV-from-image fallback
+# ---------------------------------------------------------------------------
+
+def test_rescue_dvdbackup_failure_falls_back_to_makemkv_image(db):
+    """178. When dvdbackup exits non-zero, _action_make_iso_and_replace must
+    fall back to MakeMKV from the rescue image (iso:<img_path>), just like
+    when mkisofs fails. It must NOT give up immediately.
+    """
+    import unittest.mock
+    from ripper_service.rescue_worker import _action_make_iso_and_replace
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        map_path = work_folder / "disc.map"
+        log_path = work_folder / "run_178.log"
+
+        img_path.write_bytes(b"fake img" * 100)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-178")
+        disc.status = DiscStatus.ripped
+        disc.rip_quality = "dirty"
+        session.commit()
+
+        run = RescueRun(
+            disc_id=disc.id, action="make_iso_and_replace", status="running",
+            env="test", created_at=naive_utcnow(),
+        )
+        session.add(run)
+        session.flush()
+
+        makemkv_sources = []
+
+        def fake_action_makemkv(rid, source_type, source, *args, **kwargs):
+            makemkv_sources.append((source_type, source))
+            iso_path_arg = args[0]
+            iso_path_arg.write_bytes(b"mkv iso content" * 500)
+            return True, iso_path_arg, False
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
+            cmd_name = cmd[0] if cmd else ""
+            if "dvdbackup" in cmd_name:
+                return 1, False   # dvdbackup fails
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._action_makemkv",
+                side_effect=fake_action_makemkv,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.write_log_event",
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker._write_rescue_unreadable_bytes",
+                return_value=0,
+            ):
+                ok = _action_make_iso_and_replace(
+                    run.id, disc.id, work_folder, img_path, map_path,
+                    disc, None, log_file, factory,
+                    threading.Event(), cfg,
+                )
+
+    assert ok is True, "must succeed via MakeMKV fallback when dvdbackup fails"
+
+    assert makemkv_sources, "_action_makemkv must have been called"
+    source_type, source = makemkv_sources[0]
+    assert source_type == "iso", (
+        f"fallback must use source_type='iso'; got {source_type!r}"
+    )
+    assert source == str(img_path), (
+        f"fallback must use img_path; got {source!r}"
     )

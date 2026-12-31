@@ -24,7 +24,7 @@ def main() -> None:
     parser.add_argument("-i", dest="device_path", default=None)
     parser.add_argument("-o", dest="output_dir", required=True)
     parser.add_argument("-n", dest="name", required=True)
-    parser.add_argument("-p", dest="progress_interval", type=int, default=5)
+    parser.add_argument("-p", dest="progress", action="store_true")
     parser.add_argument(
         "--dirty", action="store_true",
         help="Simulate a recoverable read error partway through, then finish successfully anyway",
