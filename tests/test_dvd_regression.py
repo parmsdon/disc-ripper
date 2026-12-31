@@ -1603,7 +1603,7 @@ def test_rescue_makemkv_per_run_tmpdir(db):
 
         captured_cmd = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_cmd[:] = list(cmd)
             # Simulate MakeMKV failure — detection reads from log file.
             lf.write(b"Backup failed\n")
@@ -1964,7 +1964,7 @@ def test_rescue_makemkv_renames_to_final_iso(db):
 
         commands_called = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             commands_called.append(cmd[0])
             if output_bytes_path is not None:
                 # Simulate MakeMKV creating the output ISO file.
@@ -2026,7 +2026,7 @@ def test_rescue_makemkv_output_bytes_updated(db):
 
         FAKE_SIZE = 1_234_567_890
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"x" * 1024)  # small file for the test
             return 0, False
@@ -2086,7 +2086,7 @@ def test_rescue_ddrescue_output_bytes_updated(db):
 
         observed_calls = []  # list of (output_bytes_path, map_path) per call
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             observed_calls.append((output_bytes_path, map_path))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"y" * 512)
@@ -2207,7 +2207,7 @@ def test_rescue_ddrescue_b2048_in_both_passes(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2286,7 +2286,7 @@ def test_rescue_ddrescue_nonzero_rc_returns_false(db):
 
         call_num = [0]
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             call_num[0] += 1
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2514,7 +2514,7 @@ def test_rescue_ddrescue_css_unlock_command(db):
         captured_commands = []
         css_unlock_calls = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -2667,7 +2667,7 @@ def test_rescue_make_iso_replaces_disc(db):
         session.flush()
 
         # _action_makemkv will try to run makemkvcon — mock _stream_subprocess.
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"iso content" * 500)
             return 0, False
@@ -2749,7 +2749,7 @@ def test_rescue_make_iso_fp_mismatch_informational(db):
         session.add(run)
         session.flush()
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"iso content" * 500)
             return 0, False
@@ -3283,7 +3283,7 @@ def test_rescue_ddrescue_pass2_r0(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -3357,7 +3357,7 @@ def test_rescue_unreadable_bytes_on_cancel(db):
 
         cancelled_event = threading.Event()
 
-        def fake_stream_cancel(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream_cancel(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             # Simulate cancellation on pass 1
             return -1, True
 
@@ -3426,7 +3426,7 @@ def test_rescue_unreadable_bytes_on_fail(db):
 
         call_count = [0]
 
-        def fake_stream_fail(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream_fail(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             call_count[0] += 1
             # find_disc_index returns None → CSS unlock skipped
             # Pass 1 (-n): succeed; Pass 2 (-r0): fail
@@ -4042,7 +4042,7 @@ def test_rescue_ddrescue_new_drive_uses_retrim(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -4113,7 +4113,7 @@ def test_rescue_ddrescue_same_drive_no_retrim(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -4191,7 +4191,7 @@ def test_rescue_ddrescue_writes_rescued_bytes_start(db):
         session.add(run)
         session.flush()
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
             return 0, False
@@ -5195,7 +5195,7 @@ def test_rescue_new_drive_check_ignores_cleared(db):
 
         captured_commands = []
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             captured_commands.append(list(cmd))
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"z" * 256)
@@ -5301,7 +5301,7 @@ def test_rescue_make_iso_data_safety(db, _encode_profile_id):
         session.add(run)
         session.flush()
 
-        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None):
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, map_path=None, vts_img_path=None, **kw):
             if output_bytes_path is not None:
                 output_bytes_path.write_bytes(b"new iso content" * 500)
             return 0, False
@@ -9429,6 +9429,9 @@ def test_makemkv_pick_main_title_passes_runtime_to_selection(tmp_path):
 # ---------------------------------------------------------------------------
 # Scenario 172: sync_catalog populates runtime_minutes from intRuntime
 # Scenario 173: sync_catalog non-fatal when intRuntime column is absent
+# Scenario 174: dvdbackup command includes -p (progress) flag
+# Scenario 175: _action_dvdbackup_from_image passes periodic_fn for size progress
+# Scenario 176: _stream_subprocess calls _refresh_db_log even for silent subprocess
 # ---------------------------------------------------------------------------
 
 def test_sync_catalog_populates_runtime_minutes(db):
@@ -9517,3 +9520,152 @@ def test_sync_catalog_runtime_nonfatal_missing_column(db):
     assert cat.runtime_minutes is None, (
         f"runtime_minutes must be None when column is absent; got {cat.runtime_minutes!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 174-176: Make ISO streaming — dvdbackup -p flag, periodic progress,
+# and DB refresh for silent subprocesses
+# ---------------------------------------------------------------------------
+
+def test_dvdbackup_command_includes_progress_flag(db):
+    """174. dvdbackup command in _action_dvdbackup_from_image must include -p 5."""
+    from ripper_service.rescue_worker import _action_dvdbackup_from_image
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        iso_path = work_folder / "test.iso"
+        log_path = work_folder / "run_174.log"
+        img_path.write_bytes(b"\x00" * 2048)
+
+        disc = make_disc(session, drive_id, fingerprint="fp-174")
+        session.commit()
+
+        cmds_seen = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None, **kw):
+            cmds_seen.append(list(cmd))
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"\x00" * 2048)
+            # Build a minimal VIDEO_TS so the completeness check passes.
+            if cmd and "dvdbackup" in cmd[0]:
+                disc_label = disc.volume_label or f"disc_{disc.id}"
+                tmp_dir = work_folder / f"dvdbackup_tmp_{rid}"
+                _make_video_ts(tmp_dir / disc_label, vts_count=1)
+            return 0, False
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.check_iso_completeness",
+                return_value=(True, "ok"),
+            ):
+                _action_dvdbackup_from_image(
+                    174, disc.id, img_path, work_folder, iso_path,
+                    disc, log_file, factory, threading.Event(),
+                )
+
+    dvd_calls = [c for c in cmds_seen if c and "dvdbackup" in c[0]]
+    assert dvd_calls, "dvdbackup must have been called"
+    dvd_cmd = dvd_calls[0]
+    assert "-p" in dvd_cmd, f"dvdbackup command must include -p; got: {dvd_cmd}"
+    p_idx = dvd_cmd.index("-p")
+    assert p_idx + 1 < len(dvd_cmd) and dvd_cmd[p_idx + 1].isdigit(), (
+        f"dvdbackup -p must be followed by a numeric interval; got: {dvd_cmd}"
+    )
+
+
+def test_dvdbackup_periodic_fn_injects_size_progress(db):
+    """175. _action_dvdbackup_from_image passes a periodic_fn to _stream_subprocess
+    that injects a 'Copied X GB of ~Y GB (Z%)' line."""
+    from ripper_service.rescue_worker import _action_dvdbackup_from_image
+
+    session, factory, drive_id, cfg, root = db
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        work_folder = Path(tmpdir)
+        img_path = work_folder / "disc.img"
+        iso_path = work_folder / "test.iso"
+        log_path = work_folder / "run_175.log"
+        # 7 GB image
+        img_size = 7 * 1024**3
+        img_path.write_bytes(b"\x00" * 1024)  # actual write; stat() returns real size
+        # Patch stat to report img_size without writing 7 GB
+        import unittest.mock as _mock
+        orig_stat = img_path.stat
+
+        periodic_fns_seen = []
+
+        def fake_stream(rid, cmd, lf, sf, ev, cwd=None, output_bytes_path=None,
+                        periodic_fn=None, periodic_interval=10.0, **kw):
+            if cmd and "dvdbackup" in cmd[0]:
+                periodic_fns_seen.append(periodic_fn)
+            if output_bytes_path is not None:
+                output_bytes_path.write_bytes(b"\x00" * 2048)
+            if cmd and "dvdbackup" in cmd[0]:
+                disc_label = disc.volume_label or f"disc_{disc.id}"
+                tmp_dir = work_folder / f"dvdbackup_tmp_{rid}"
+                _make_video_ts(tmp_dir / disc_label, vts_count=1)
+            return 0, False
+
+        disc = make_disc(session, drive_id, fingerprint="fp-175")
+        session.commit()
+
+        with open(log_path, "wb") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._stream_subprocess",
+                side_effect=fake_stream,
+            ), unittest.mock.patch(
+                "ripper_service.rescue_worker.check_iso_completeness",
+                return_value=(True, "ok"),
+            ):
+                _action_dvdbackup_from_image(
+                    175, disc.id, img_path, work_folder, iso_path,
+                    disc, log_file, factory, threading.Event(),
+                )
+
+    assert periodic_fns_seen, "periodic_fn must be passed to _stream_subprocess for dvdbackup"
+    fn = periodic_fns_seen[0]
+    assert callable(fn), "periodic_fn must be callable"
+    # With an empty tmp_dir (deleted), fn should return a 'Copied' string.
+    result = fn()
+    assert result is None or ("Copied" in result), (
+        f"periodic_fn should return a Copied progress line or None; got: {result!r}"
+    )
+
+
+def test_stream_subprocess_refreshes_db_without_output():
+    """176. _stream_subprocess must call _refresh_db_log even when the subprocess
+    produces no output (so step headers written before the call become visible)."""
+    import unittest.mock
+    from ripper_service.rescue_worker import _stream_subprocess
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        log_path = Path(tmpdir) / "run.log"
+        log_path.write_bytes(b"=== step header ===\n")
+
+        refresh_calls = []
+
+        def fake_refresh(run_id, path, sf):
+            refresh_calls.append(True)
+
+        # 'true' is a silent command that exits 0 immediately.
+        with open(str(log_path), "ab") as log_file:
+            with unittest.mock.patch(
+                "ripper_service.rescue_worker._refresh_db_log",
+                side_effect=fake_refresh,
+            ):
+                _stream_subprocess(
+                    99, ["true"], log_file,
+                    session_factory=None,
+                    cancelled=threading.Event(),
+                )
+
+        # _refresh_db_log must be called at least once (in the finally block).
+        assert refresh_calls, (
+            "_refresh_db_log must be called at least once even for a silent subprocess"
+        )

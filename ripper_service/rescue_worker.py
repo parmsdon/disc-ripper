@@ -641,7 +641,8 @@ def _refresh_db_log(run_id: int, log_path: Path, session_factory) -> None:
 
 def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
                        cancelled: threading.Event, cwd=None, output_bytes_path=None,
-                       map_path=None, vts_img_path=None):
+                       map_path=None, vts_img_path=None,
+                       periodic_fn=None, periodic_interval=10.0):
     """
     Run cmd, stream output to log_file, update DB tail every ~2s.
     If output_bytes_path is set, also update rescue_runs.output_bytes with the
@@ -649,6 +650,8 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
     If map_path is set, also parse the ddrescue mapfile and write progress columns.
     If vts_img_path is set alongside map_path, also update live main_title_unreadable_bytes
     by intersecting the current mapfile with cached VTS extents (from isoinfo).
+    If periodic_fn is set, it is called every periodic_interval seconds; it should
+    return a string line to inject into the log (or None to inject nothing).
     Returns (returncode, was_cancelled).
     """
     import subprocess
@@ -661,6 +664,7 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
     )
     _update_active_proc(run_id, proc)
     last_db_update = time.time()
+    last_periodic = time.time()
 
     try:
         while proc.poll() is None:
@@ -673,15 +677,22 @@ def _stream_subprocess(run_id: int, cmd: list, log_file, session_factory,
                 if chunk:
                     log_file.write(chunk)
                     log_file.flush()
-                    if time.time() - last_db_update > 2.0:
-                        _refresh_db_log(run_id, Path(log_file.name), session_factory)
-                        if output_bytes_path is not None:
-                            _update_output_bytes(run_id, output_bytes_path, session_factory)
-                        if map_path is not None:
-                            _update_mapfile_progress(run_id, map_path, session_factory)
-                        if map_path is not None and vts_img_path is not None:
-                            _update_live_main_title(run_id, map_path, vts_img_path, session_factory)
-                        last_db_update = time.time()
+            now = time.time()
+            if periodic_fn and now - last_periodic >= periodic_interval:
+                line = periodic_fn()
+                if line:
+                    log_file.write((line + "\n").encode("utf-8", errors="replace"))
+                    log_file.flush()
+                last_periodic = now
+            if now - last_db_update > 2.0:
+                _refresh_db_log(run_id, Path(log_file.name), session_factory)
+                if output_bytes_path is not None:
+                    _update_output_bytes(run_id, output_bytes_path, session_factory)
+                if map_path is not None:
+                    _update_mapfile_progress(run_id, map_path, session_factory)
+                if map_path is not None and vts_img_path is not None:
+                    _update_live_main_title(run_id, map_path, vts_img_path, session_factory)
+                last_db_update = now
         # Drain remaining output.
         remaining = proc.stdout.read()
         if remaining:
@@ -1238,17 +1249,37 @@ def _action_dvdbackup_from_image(
         _write_log_line(log_file, f"Removed stale temp folder: {tmp_dir.name}")
 
     # --- dvdbackup decrypt ---
-    _write_log_line(log_file, f"\n=== dvdbackup -M -i {img_path.name} -o {tmp_dir.name} ===")
+    _write_log_line(log_file, f"\n=== dvdbackup -M -p 5 -i {img_path.name} -o {tmp_dir.name} ===")
     tmp_dir.mkdir(parents=True, exist_ok=True)
     dvd_cmd = [
-        "dvdbackup", "-M",
+        "dvdbackup", "-M", "-p", "5",
         "-i", str(img_path),
         "-o", str(tmp_dir),
         "-n", disc_label,
     ]
+    # Size-based fallback progress: injected every 10s in case -p is unavailable or silent.
+    _img_size = img_path.stat().st_size if img_path.exists() else 0
+
+    def _dvd_progress_line():
+        try:
+            copied = sum(
+                f.stat().st_size for f in tmp_dir.rglob("*") if f.is_file()
+            ) if tmp_dir.exists() else 0
+            if _img_size > 0:
+                pct = min(99, int(copied * 100 / _img_size))
+                return (
+                    f"  Copied {copied / 1024**3:.2f} GB"
+                    f" of ~{_img_size / 1024**3:.2f} GB ({pct}%)"
+                )
+            return f"  Copied {copied / 1024**3:.2f} GB"
+        except Exception:
+            return None
+
     rc, was_cancelled = _stream_subprocess(
         run_id, dvd_cmd, log_file, session_factory, cancelled,
         cwd=str(work_folder),
+        periodic_fn=_dvd_progress_line,
+        periodic_interval=10.0,
     )
     if was_cancelled:
         return False, None, False, False
