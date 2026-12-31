@@ -2434,8 +2434,8 @@ def _dvd_encode_job_ext(id, disc_name, status, profile_id, profile_name):
 
 
 def test_dvd_encoder_delete_shows_dependent_dialog(ui_page, ui_server):
-    """Delete button on an error Extract fetches dependents and shows confirm dialog
-    listing the dependent jobs before proceeding."""
+    """Delete button on an error Extract opens the modal dialog listing this
+    job and all dependent jobs before confirming the cascade delete."""
     import json
 
     extract_job = _dvd_encode_job_ext(10, "Aliens", "error", 1, "DVD Extract")
@@ -2483,15 +2483,21 @@ def test_dvd_encoder_delete_shows_dependent_dialog(ui_page, ui_server):
     delete_btn.wait_for(state="visible", timeout=5000)
     delete_btn.click()
 
-    # Confirm dialog must appear listing dependents.
-    ui_page.wait_for_selector(".encoder-delete-confirm", timeout=5000)
-    dialog_text = ui_page.locator(".encoder-delete-confirm").inner_text()
-    assert "DVD Plex" in dialog_text, f"Dialog must name dependent 'DVD Plex'; got: {dialog_text!r}"
-    assert "DVD iPhone" in dialog_text, f"Dialog must name dependent 'DVD iPhone'; got: {dialog_text!r}"
+    # Modal must open with title "Delete encode" and list all three jobs.
+    ui_page.wait_for_selector(".encode-delete-modal", timeout=5000)
+    modal = ui_page.locator(".encode-delete-modal")
+    modal_text = modal.inner_text()
+    assert "Delete encode" in modal_text, "Modal title must be 'Delete encode'"
+    assert "DVD Extract" in modal_text, "Modal must list the clicked job"
+    assert "DVD Plex"   in modal_text, f"Modal must list dependent 'DVD Plex'; got: {modal_text!r}"
+    assert "DVD iPhone" in modal_text, f"Modal must list dependent 'DVD iPhone'; got: {modal_text!r}"
+    assert "DVD" in modal.locator(".delete-disc-type").inner_text(), "Disc type tag must say DVD"
     assert len(dependents_called) > 0, "GET /dependents must have been called"
 
-    # Confirm the cascade delete.
-    ui_page.locator(".encoder-delete-confirm button", has_text="Delete all").click()
+    # Confirm button must be present (red Delete, not 'Delete all').
+    confirm_btn = modal.locator(".delete-disc-confirm-btn")
+    assert confirm_btn.count() > 0, "Confirm Delete button must be present"
+    confirm_btn.click()
 
     # DELETE endpoint must be called.
     ui_page.wait_for_timeout(500)
@@ -2499,8 +2505,8 @@ def test_dvd_encoder_delete_shows_dependent_dialog(ui_page, ui_server):
 
 
 def test_dvd_encoder_delete_running_dependent_blocked(ui_page, ui_server):
-    """Delete on an error Extract is blocked when a dependent is running:
-    an error message must appear instead of a confirm dialog."""
+    """Delete on an error Extract opens the modal but shows the blocked state
+    (naming the running dependent) with only a Close button — no Delete button."""
     import json
 
     extract_job = _dvd_encode_job_ext(20, "The Fly", "error",   1, "DVD Extract")
@@ -2529,18 +2535,24 @@ def test_dvd_encoder_delete_running_dependent_blocked(ui_page, ui_server):
     delete_btn.wait_for(state="visible", timeout=5000)
     delete_btn.click()
 
-    # Error message must appear, not a confirm dialog.
-    ui_page.wait_for_selector(".encoder-delete-error", timeout=5000)
-    error_text = ui_page.locator(".encoder-delete-error").inner_text()
-    assert "DVD Plex" in error_text, f"Error must name the running dependent; got: {error_text!r}"
-    assert ui_page.locator(".encoder-delete-confirm").count() == 0, (
-        "Confirm dialog must NOT appear when a dependent is running"
+    # Modal must open in blocked state: warning names the running dependent.
+    ui_page.wait_for_selector(".encode-delete-modal .delete-disc-blocked", timeout=5000)
+    blocked_text = ui_page.locator(".encode-delete-modal .delete-disc-blocked").inner_text()
+    assert "DVD Plex" in blocked_text, f"Blocked message must name the running dependent; got: {blocked_text!r}"
+
+    # Only Close button — no confirm Delete.
+    modal = ui_page.locator(".encode-delete-modal")
+    assert modal.locator(".delete-disc-cancel-btn", has_text="Close").count() > 0, (
+        "Close button must appear in blocked state"
+    )
+    assert modal.locator(".delete-disc-confirm-btn").count() == 0, (
+        "Confirm Delete button must NOT appear when a dependent is running"
     )
 
 
 def test_dvd_encoder_delete_plex_shows_confirm_no_also_deletes(ui_page, ui_server):
-    """Delete on a Plex error job (no dependents) shows the confirm dialog
-    but without an 'Also deletes' line, and uses 'Delete' (not 'Delete all')."""
+    """Delete on a Plex error job (no dependents) opens the modal listing only
+    the Plex job itself, with a 'Delete' confirm button (not 'Delete all')."""
     import json
 
     extract_job = _dvd_encode_job_ext(30, "Predator", "running", 1, "DVD Extract")
@@ -2577,20 +2589,18 @@ def test_dvd_encoder_delete_plex_shows_confirm_no_also_deletes(ui_page, ui_serve
     delete_btn.wait_for(state="visible", timeout=5000)
     delete_btn.click()
 
-    # Confirm dialog must appear even with no dependents.
-    ui_page.wait_for_selector(".encoder-delete-confirm", timeout=5000)
+    # Modal must open.
+    ui_page.wait_for_selector(".encode-delete-modal", timeout=5000)
+    modal = ui_page.locator(".encode-delete-modal")
 
-    # Must NOT show 'Also deletes' when there are no dependents.
-    assert ui_page.locator(".encoder-delete-also").count() == 0, (
-        "'Also deletes' must be absent when there are no dependents"
-    )
+    # List shows only the Plex job (one item).
+    list_items = modal.locator(".delete-disc-list li")
+    assert list_items.count() == 1, f"List must have exactly 1 item; got {list_items.count()}"
+    assert "DVD Plex" in list_items.first.inner_text(), "List item must be DVD Plex"
 
-    # Confirm button must say 'Delete', not 'Delete all'.
-    confirm_btn = ui_page.locator(".encoder-delete-confirm button", has_text="Delete")
-    assert confirm_btn.count() > 0, "Confirm button must be visible"
-    assert ui_page.locator(".encoder-delete-confirm button", has_text="Delete all").count() == 0, (
-        "Button must say 'Delete', not 'Delete all', when there are no dependents"
-    )
+    # Confirm button must say 'Delete'.
+    confirm_btn = modal.locator(".delete-disc-confirm-btn")
+    assert confirm_btn.count() > 0, "Confirm Delete button must be visible"
 
     # Confirm → DELETE fired.
     confirm_btn.click()
@@ -2799,10 +2809,11 @@ def test_dvd_encoder_delete_done_job_shows_confirm_dialog(ui_page, ui_server):
     delete_btn.wait_for(state="visible", timeout=5000)
     delete_btn.click()
 
-    # Confirm dialog must appear (same flow as error jobs)
-    ui_page.wait_for_selector(".encoder-delete-confirm", timeout=5000)
-    confirm_btn = ui_page.locator(".encoder-delete-confirm button", has_text="Delete")
-    assert confirm_btn.count() > 0, "Confirm button must appear for done job delete"
+    # Modal must open (same flow as error jobs).
+    ui_page.wait_for_selector(".encode-delete-modal", timeout=5000)
+    modal = ui_page.locator(".encode-delete-modal")
+    confirm_btn = modal.locator(".delete-disc-confirm-btn")
+    assert confirm_btn.count() > 0, "Confirm Delete button must appear for done job delete"
 
     confirm_btn.click()
     ui_page.wait_for_timeout(500)

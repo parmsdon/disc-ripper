@@ -169,11 +169,104 @@ function EtaCell({ job }) {
   return <span className="encoder-eta">{formatEtaSecs(secs)}</span>;
 }
 
-function ActionCell({ job, onRetry, onDelete }) {
-  // "idle" | "loading" | "confirm" | "busy" | "error"
-  const [deleteState, setDeleteState] = useState("idle");
-  const [dependents, setDependents] = useState([]);
-  const [errorMsg, setErrorMsg] = useState("");
+function EncodeDeleteModal({ job, onClose, onDeleted }) {
+  const [deps, setDeps] = useState(null);
+  const [loadErr, setLoadErr] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitErr, setSubmitErr] = useState(null);
+
+  useEffect(() => {
+    api.getEncodeJobDependents(job.id)
+      .then(setDeps)
+      .catch((e) => setLoadErr(e.message));
+  }, [job.id]);
+
+  useEffect(() => {
+    function onKey(e) { if (e.key === "Escape") onClose(); }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  async function handleConfirm() {
+    setSubmitErr(null);
+    setSubmitting(true);
+    try {
+      await api.deleteEncodeJob(job.id);
+      onDeleted();
+    } catch (e) {
+      const match = e.message?.match(/API error \d+: (.+)/);
+      let msg = "Delete failed";
+      if (match) {
+        try { msg = JSON.parse(match[1]).error || msg; } catch {}
+      }
+      setSubmitErr(msg);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const runningDep = deps?.find((d) => d.status === "running");
+  const allJobs = deps ? [job, ...deps] : null;
+
+  return (
+    <div className="identify-panel-overlay" onClick={onClose}>
+      <div className="health-modal delete-disc-modal encode-delete-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="health-modal-header">
+          <span className="health-modal-title">Delete encode</span>
+          <button className="identify-panel-close" onClick={onClose}>×</button>
+        </div>
+        <div className="health-modal-body delete-disc-body">
+          {!deps && !loadErr && <div className="empty-state">Loading…</div>}
+          {loadErr && <div className="empty-state" style={{ color: "var(--error)" }}>Error: {loadErr}</div>}
+          {deps && (
+            <>
+              <p className="delete-disc-name">
+                {job.disc_temp_name || `Disc #${job.disc_id}`}
+                <span className="delete-disc-type">DVD</span>
+              </p>
+              {runningDep ? (
+                <>
+                  <div className="delete-disc-blocked">
+                    Cannot delete: {runningDep.profile_name} is running.
+                  </div>
+                  <div className="delete-disc-actions">
+                    <button className="delete-disc-cancel-btn" onClick={onClose}>Close</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <ul className="delete-disc-list">
+                    {allJobs.map((j) => (
+                      <li key={j.id}>
+                        {j.profile_name} ({STATUS_LABEL[j.status] ?? j.status})
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="delete-disc-note">
+                    Output files are kept and will be replaced when the encodes are recreated (Audit → Create Missing).
+                  </p>
+                  {submitErr && <div className="delete-disc-submit-err">{submitErr}</div>}
+                  <div className="delete-disc-actions">
+                    <button className="delete-disc-cancel-btn" onClick={onClose}>Cancel</button>
+                    <button
+                      className="delete-disc-confirm-btn"
+                      onClick={handleConfirm}
+                      disabled={submitting}
+                    >
+                      {submitting ? "Deleting…" : "Delete"}
+                    </button>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ActionCell({ job, onRetry, onDeleteClick }) {
   const [retryBusy, setRetryBusy] = useState(false);
 
   if (job.status === "running" || job.status === "queued") return null;
@@ -183,93 +276,22 @@ function ActionCell({ job, onRetry, onDelete }) {
     try { await onRetry(job.id); } finally { setRetryBusy(false); }
   }
 
-  async function handleDeleteClick() {
-    setDeleteState("loading");
-    try {
-      const deps = await api.getEncodeJobDependents(job.id);
-      const running = deps.filter((d) => d.status === "running");
-      if (running.length > 0) {
-        setErrorMsg(`Cannot delete: ${running.map((d) => d.profile_name).join(", ")} is running`);
-        setDeleteState("error");
-        return;
-      }
-      setDependents(deps);
-      setDeleteState("confirm");
-    } catch (e) {
-      setErrorMsg("Failed to load dependents");
-      setDeleteState("error");
-    }
-  }
-
-  async function handleConfirm() {
-    setDeleteState("busy");
-    try {
-      await onDelete(job.id);
-    } catch (e) {
-      const match = e.message?.match(/API error \d+: (.+)/);
-      let msg = "Delete failed";
-      if (match) {
-        try { msg = JSON.parse(match[1]).error || msg; } catch {}
-      }
-      setErrorMsg(msg);
-      setDeleteState("error");
-    }
-  }
-
-  function handleCancel() {
-    setDeleteState("idle");
-    setDependents([]);
-  }
-
-  if (deleteState === "loading") {
-    return <div className="encoder-action-cell"><span className="text-dim">…</span></div>;
-  }
-
-  if (deleteState === "error") {
-    return (
-      <div className="encoder-action-cell encoder-delete-error">
-        <span className="error-hint encoder-delete-error-msg">{errorMsg}</span>
-        <button className="encode-action-btn" onClick={() => setDeleteState("idle")}>OK</button>
-      </div>
-    );
-  }
-
-  if (deleteState === "confirm") {
-    const depList = dependents
-      .map((d) => `${d.profile_name} (${STATUS_LABEL[d.status] || d.status})`)
-      .join(", ");
-    return (
-      <div className="encoder-action-cell encoder-delete-confirm">
-        {dependents.length > 0 && (
-          <span className="encoder-delete-also">Also deletes: {depList}</span>
-        )}
-        <div className="encoder-delete-buttons">
-          <button className="encode-action-btn" onClick={handleCancel}>Cancel</button>
-          <button className="encode-action-btn delete-btn" onClick={handleConfirm}>
-            {dependents.length > 0 ? "Delete all" : "Delete"}
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const busy = deleteState === "busy";
   const canRetry = job.status === "error" || job.status === "cancelled";
   return (
     <div className="encoder-action-cell">
       {canRetry && (
-        <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={retryBusy || busy} title="Requeue this job">
+        <button className="encode-action-btn retry-btn" onClick={handleRetry} disabled={retryBusy} title="Requeue this job">
           Retry
         </button>
       )}
-      <button className="encode-action-btn delete-btn" onClick={handleDeleteClick} disabled={retryBusy || busy} title="Delete this job">
+      <button className="encode-action-btn delete-btn" onClick={() => onDeleteClick(job)} title="Delete this job">
         Delete
       </button>
     </div>
   );
 }
 
-function JobsTable({ jobs, onRetry, onDelete }) {
+function JobsTable({ jobs, onRetry, onDeleteClick }) {
   if (jobs.length === 0) {
     return <div className="empty-state">No DVD encode jobs yet</div>;
   }
@@ -319,7 +341,7 @@ function JobsTable({ jobs, onRetry, onDelete }) {
             <td className="encoder-duration">{formatDuration(job)}</td>
             <td className="encoder-eta-cell"><EtaCell job={job} /></td>
             {hasActions && (
-              <td><ActionCell job={job} onRetry={onRetry} onDelete={onDelete} /></td>
+              <td><ActionCell job={job} onRetry={onRetry} onDeleteClick={onDeleteClick} /></td>
             )}
           </tr>
         ))}
@@ -329,6 +351,7 @@ function JobsTable({ jobs, onRetry, onDelete }) {
 }
 
 export default function DvdEncoders() {
+  const [deleteJob, setDeleteJob] = useState(null);
   const [jobs, setJobs] = useState(null);
   const [stats, setStats] = useState(null);
   const [encodingEnabled, setEncodingEnabled] = useState(false);
@@ -436,12 +459,6 @@ export default function DvdEncoders() {
     fetchStats();
   }
 
-  async function handleDelete(jobId) {
-    await api.deleteEncodeJob(jobId);
-    fetchJobs();
-    fetchStats();
-  }
-
   return (
     <div>
       <div className="control-bar encoder-header">
@@ -505,9 +522,21 @@ export default function DvdEncoders() {
         </div>
 
         {jobs !== null && (
-          <JobsTable jobs={jobs} onRetry={handleRetry} onDelete={handleDelete} />
+          <JobsTable jobs={jobs} onRetry={handleRetry} onDeleteClick={setDeleteJob} />
         )}
       </div>
+
+      {deleteJob !== null && (
+        <EncodeDeleteModal
+          job={deleteJob}
+          onClose={() => setDeleteJob(null)}
+          onDeleted={() => {
+            setDeleteJob(null);
+            fetchJobs();
+            fetchStats();
+          }}
+        />
+      )}
     </div>
   );
 }
