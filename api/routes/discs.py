@@ -514,11 +514,25 @@ def cd_catalogue():
             Disc.temp_name.ilike(f"%{search}%")
             | Disc.disc_fingerprint.ilike(f"%{search}%")
             | Disc.album_title.ilike(f"%{search}%")
+            | Disc.album_artist.ilike(f"%{search}%")
         )
 
-    # Identified discs first (sorted by album_title), then unidentified (by temp_name).
-    order_group = case((Disc.album_title.isnot(None), 0), else_=1)
-    q = q.order_by(order_group, func.lower(Disc.album_title), func.lower(Disc.temp_name))
+    sort_param = request.args.get("sort", "default")
+
+    def _sort_key(col):
+        """Case-insensitive sort that strips a leading 'the ' (case-insensitive)."""
+        lower = func.lower(col)
+        stripped = func.regexp_replace(lower, r"^the\s+", "", "i")
+        return stripped
+
+    if sort_param == "album":
+        q = q.order_by(_sort_key(Disc.album_title).nulls_last(), _sort_key(Disc.temp_name).nulls_last())
+    elif sort_param == "artist":
+        q = q.order_by(_sort_key(Disc.album_artist).nulls_last(), _sort_key(Disc.album_title).nulls_last())
+    else:
+        # Default: identified discs first (sorted by album_title), then unidentified (by temp_name).
+        order_group = case((Disc.album_title.isnot(None), 0), else_=1)
+        q = q.order_by(order_group, func.lower(Disc.album_title), func.lower(Disc.temp_name))
 
     discs = session.scalars(q).all()
     result = []

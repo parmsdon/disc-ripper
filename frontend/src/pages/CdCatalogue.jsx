@@ -14,6 +14,12 @@ const FILTERS = [
   { key: "no_artwork", label: "No artwork" },
 ];
 
+const SORTS = [
+  { key: "default", label: "Sort: Default" },
+  { key: "album", label: "Sort: Album A–Z" },
+  { key: "artist", label: "Sort: Artist A–Z" },
+];
+
 
 function formatDate(isoStr) {
   if (!isoStr) return null;
@@ -67,6 +73,7 @@ export default function CdCatalogue() {
   const [deleteDiscId, setDeleteDiscId] = useState(null);
   const [filter, setFilter] = useState("all");
   const [dirty, setDirty] = useState(false);
+  const [sort, setSort] = useState("default");
   const [search, setSearch] = useState("");
   const [reidentifyDisc, setReidentifyDisc] = useState(null);
   const [reidentifyLoadingId, setReidentifyLoadingId] = useState(null);
@@ -75,24 +82,24 @@ export default function CdCatalogue() {
   const [artworkFetchingIds, setArtworkFetchingIds] = useState(new Set());
   const artworkFetchTimers = useRef(new Map());
 
-  const fetchRows = useCallback((f, d, s) => {
-    api.getCdCatalogue(f, s, d)
+  const fetchRows = useCallback((f, d, s, so) => {
+    api.getCdCatalogue(f, s, d, so)
       .then((data) => { setRows(data); setLoadError(null); })
       .catch((e) => setLoadError(e.message))
       .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
-    const handle = setTimeout(() => fetchRows(filter, dirty, search), SEARCH_DEBOUNCE_MS);
+    const handle = setTimeout(() => fetchRows(filter, dirty, search, sort), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(handle);
-  }, [filter, dirty, search, fetchRows]);
+  }, [filter, dirty, search, sort, fetchRows]);
 
   async function handleRetryLookup(discId) {
     setRetryLookupLoadingId(discId);
     setRetryLookupError(null);
     try {
       await api.retryLookup(discId);
-      fetchRows(filter, dirty, search);
+      fetchRows(filter, dirty, search, sort);
     } catch (e) {
       setRetryLookupError(e.message);
     } finally {
@@ -131,43 +138,67 @@ export default function CdCatalogue() {
             clearTimeout(artworkFetchTimers.current.get(discId));
             artworkFetchTimers.current.delete(discId);
             setArtworkFetchingIds((prev) => { const s = new Set(prev); s.delete(discId); return s; });
-            fetchRows(filter, dirty, search);
+            fetchRows(filter, dirty, search, sort);
           }
         } catch (_) { /* ignore transient errors */ }
       }
     }, 2000);
     return () => clearInterval(timer);
-  }, [artworkFetchingIds, fetchRows, filter, dirty, search]);
+  }, [artworkFetchingIds, fetchRows, filter, dirty, search, sort]);
 
   return (
     <div>
       <div className="panel">
         <h2>CD Catalogue</h2>
         <div className="catalogue-toolbar">
-          <div className="catalogue-filters">
-            {FILTERS.map((f) => (
+          <div className="catalogue-filter-groups">
+            <div className="catalogue-filters">
+              {FILTERS.map((f) => (
+                <button
+                  key={f.key}
+                  className={`catalogue-filter-btn${filter === f.key ? " active" : ""}`}
+                  onClick={() => { setFilter(f.key); setLoading(true); }}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <div className="catalogue-filters">
               <button
-                key={f.key}
-                className={`catalogue-filter-btn${filter === f.key ? " active" : ""}`}
-                onClick={() => { setFilter(f.key); setLoading(true); }}
+                className={`catalogue-filter-btn catalogue-filter-btn--warn${dirty ? " active" : ""}`}
+                onClick={() => { setDirty((v) => !v); setLoading(true); }}
               >
-                {f.label}
+                Dirty
+              </button>
+            </div>
+          </div>
+          <div className="catalogue-filters">
+            {SORTS.map((s) => (
+              <button
+                key={s.key}
+                className={`catalogue-filter-btn${sort === s.key ? " active" : ""}`}
+                onClick={() => { setSort(s.key); setLoading(true); }}
+              >
+                {s.label}
               </button>
             ))}
           </div>
-          <button
-            className={`catalogue-filter-btn catalogue-filter-btn--warn${dirty ? " active" : ""}`}
-            onClick={() => { setDirty((v) => !v); setLoading(true); }}
-          >
-            Dirty
-          </button>
-          <input
-            type="text"
-            className="catalog-search-input"
-            placeholder="Search album, artist, fingerprint…"
-            value={search}
-            onChange={(e) => { setSearch(e.target.value); setLoading(true); }}
-          />
+          <div className="catalogue-search-wrapper">
+            <input
+              type="text"
+              className="catalog-search-input"
+              placeholder="Search album, artist, fingerprint…"
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setLoading(true); }}
+            />
+            {search && (
+              <button
+                className="catalogue-search-clear"
+                onClick={() => { setSearch(""); setLoading(true); }}
+                title="Clear search"
+              >×</button>
+            )}
+          </div>
         </div>
 
         <div className="catalogue-count">
@@ -186,8 +217,8 @@ export default function CdCatalogue() {
             <thead>
               <tr>
                 <th>Status</th>
-                <th>CD</th>
                 <th>Album</th>
+                <th>Artist</th>
                 <th>Tracks</th>
                 <th>MusicBrainz</th>
                 <th>Ripped</th>
@@ -210,20 +241,19 @@ export default function CdCatalogue() {
                       )}
                     </td>
                     <td>
-                      {row.disc_temp_name && <div>{row.disc_temp_name}</div>}
+                      {row.album_title
+                        ? <div>{row.album_title}</div>
+                        : row.disc_temp_name
+                          ? <div>{row.disc_temp_name}</div>
+                          : <span className="catalogue-dim">—</span>}
                       {row.disc_fingerprint && (
                         <div className="catalogue-meta catalogue-mono">{row.disc_fingerprint}</div>
                       )}
                     </td>
                     <td>
-                      {row.album_title ? (
-                        <>
-                          <div>{row.album_title}</div>
-                          {row.album_artist && (
-                            <div className="catalogue-meta">{row.album_artist}</div>
-                          )}
-                        </>
-                      ) : <span className="catalogue-dim">—</span>}
+                      {row.album_artist
+                        ? <span>{row.album_artist}</span>
+                        : <span className="catalogue-dim">—</span>}
                     </td>
                     <td>
                       <span className={tracksMissing ? "catalogue-warn" : ""}>
@@ -289,7 +319,7 @@ export default function CdCatalogue() {
           onClose={() => setDeleteDiscId(null)}
           onDeleted={() => {
             setDeleteDiscId(null);
-            fetchRows(filter, dirty, search);
+            fetchRows(filter, dirty, search, sort);
           }}
         />
       )}
@@ -301,7 +331,7 @@ export default function CdCatalogue() {
             const discId = reidentifyDisc?.id;
             setReidentifyDisc(null);
             if (discId) startArtworkPoll(discId);
-            fetchRows(filter, dirty, search);
+            fetchRows(filter, dirty, search, sort);
           }}
           onSkip={() => setReidentifyDisc(null)}
         />

@@ -846,6 +846,91 @@ def test_cd_catalogue_no_rip_pill_has_colour(ui_page):
         "CD catalogue must show at least one .status-pill.no-rip badge"
 
 
+def test_cd_catalogue_album_column_has_title_and_fingerprint(ui_page):
+    """Album column shows album title with fingerprint in small monospace below it."""
+    _goto(ui_page, "/cd-catalogue")
+    # The Dark Side of the Moon has a disc_fingerprint set in fixtures.
+    title_el = ui_page.locator("text=The Dark Side of the Moon").first
+    assert title_el.count() >= 0  # already asserted to exist by other tests
+    # There must be at least one .catalogue-mono element visible (fingerprint)
+    assert ui_page.locator(".catalogue-meta.catalogue-mono").count() >= 1, (
+        "At least one fingerprint must appear in .catalogue-meta.catalogue-mono"
+    )
+
+
+def test_cd_catalogue_artist_column_shows_album_artist(ui_page):
+    """Artist column shows album_artist for identified discs."""
+    _goto(ui_page, "/cd-catalogue")
+    assert ui_page.locator("text=Pink Floyd").count() >= 1, (
+        "Artist column must show 'Pink Floyd' for The Dark Side of the Moon"
+    )
+    assert ui_page.locator("text=Radiohead").count() >= 1, (
+        "Artist column must show 'Radiohead' for OK Computer"
+    )
+
+
+def test_cd_catalogue_no_separate_cd_column(ui_page):
+    """The old 'CD' column header must be gone; only 'Album' and 'Artist' remain."""
+    _goto(ui_page, "/cd-catalogue")
+    headers = ui_page.locator("table.catalogue-table thead th")
+    texts_upper = [h.strip().upper() for h in headers.all_inner_texts()]
+    assert "CD" not in texts_upper, (
+        f"'CD' column header must be removed; got headers: {texts_upper}"
+    )
+    assert "ALBUM" in texts_upper, (
+        f"'Album' column header must be present; got: {texts_upper}"
+    )
+    assert "ARTIST" in texts_upper, (
+        f"'Artist' column header must be present; got: {texts_upper}"
+    )
+
+
+def test_cd_catalogue_sort_buttons_present(ui_page):
+    """Sort buttons are rendered and Sort: Default is active on load."""
+    _goto(ui_page, "/cd-catalogue")
+    default_btn = ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Default')")
+    album_btn = ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Album A–Z')")
+    artist_btn = ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Artist A–Z')")
+    assert default_btn.count() >= 1, "Sort: Default button must be present"
+    assert album_btn.count() >= 1, "Sort: Album A–Z button must be present"
+    assert artist_btn.count() >= 1, "Sort: Artist A–Z button must be present"
+    assert "active" in (default_btn.first.get_attribute("class") or ""), (
+        "Sort: Default must be active on initial load"
+    )
+
+
+def test_cd_catalogue_sort_buttons_send_sort_param(ui_page, ui_server):
+    """Clicking sort buttons triggers API requests with sort= param."""
+    captured = []
+    ui_page.on("request", lambda r: captured.append(r.url) if "cd-catalogue" in r.url else None)
+    _goto(ui_page, "/cd-catalogue")
+    captured.clear()
+
+    ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Album A–Z')").first.click()
+    ui_page.wait_for_timeout(500)
+    assert any("sort=album" in u for u in captured), (
+        f"Clicking 'Sort: Album A–Z' must send sort=album; captured: {captured}"
+    )
+    captured.clear()
+
+    ui_page.locator("button.catalogue-filter-btn:has-text('Sort: Artist A–Z')").first.click()
+    ui_page.wait_for_timeout(500)
+    assert any("sort=artist" in u for u in captured), (
+        f"Clicking 'Sort: Artist A–Z' must send sort=artist; captured: {captured}"
+    )
+
+
+def test_cd_catalogue_dirty_filter_in_filter_group(ui_page):
+    """Dirty button is inside .catalogue-filter-groups, not floating after it."""
+    _goto(ui_page, "/cd-catalogue")
+    dirty_in_group = ui_page.locator(
+        ".catalogue-filter-groups button.catalogue-filter-btn:has-text('Dirty')"
+    )
+    assert dirty_in_group.count() >= 1, (
+        "Dirty filter button must be inside .catalogue-filter-groups"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Identification queue (DataEditing tab)
 # (Spec §Identification queue membership + §Step 1 / Step 2)

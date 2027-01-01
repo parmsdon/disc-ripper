@@ -107,8 +107,8 @@ export const api = {
     const qs = p.toString();
     return request(`/catalog/dvd-catalogue${qs ? `?${qs}` : ""}`);
   },
-  getCdCatalogue: (filter, search, dirty) =>
-    request(`/discs/cd-catalogue?filter=${filter || "all"}${search ? `&search=${encodeURIComponent(search)}` : ""}${dirty ? "&dirty=true" : ""}`),
+  getCdCatalogue: (filter, search, dirty, sort) =>
+    request(`/discs/cd-catalogue?filter=${filter || "all"}${search ? `&search=${encodeURIComponent(search)}` : ""}${dirty ? "&dirty=true" : ""}${sort && sort !== "default" ? `&sort=${encodeURIComponent(sort)}` : ""}`),
   discDeletePreview: (discId) => request(`/discs/${discId}/delete-preview`),
   deleteDisc: (discId, moveToLegacy = false) =>
     request(`/discs/${discId}${moveToLegacy ? "?move_to_legacy=1" : ""}`, { method: "DELETE" }),
