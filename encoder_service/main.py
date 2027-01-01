@@ -43,6 +43,7 @@ POLL_INTERVAL_SECONDS = 5
 _STATUS_KEY = "encoder_service_status"
 _HEARTBEAT_KEY = "encoder_service_heartbeat"
 _COMMAND_KEY = "encoder_service_command"
+_FFMPEG_WARNING_KEY = "encoder_ffmpeg_warning"
 
 _DVD_ENCODING_ENABLED_KEY = "dvd_encoding_enabled"
 _CD_ENCODING_ENABLED_KEY = "cd_encoding_enabled"
@@ -56,6 +57,27 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+def _check_ffmpeg_h264() -> str | None:
+    """Return None if the native h264 decoder is available, else a warning message."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-decoders"],
+            capture_output=True, text=True, timeout=15,
+        )
+        output = result.stdout + result.stderr
+        # The native decoder line looks like: " V..... h264    H.264 / AVC …"
+        # libopenh264 is a different codec and cannot handle High-profile streams.
+        import re
+        if re.search(r"^ V[^ ]* h264 ", output, re.MULTILINE):
+            return None
+        return "full FFmpeg missing — run scripts/setup_ffmpeg_full.sh"
+    except FileNotFoundError:
+        return "ffmpeg not found — run scripts/setup_ffmpeg_full.sh"
+    except Exception as exc:
+        return f"ffmpeg check failed: {exc}"
 
 
 def _check_datastore_mount(datastore_root: str) -> None:
@@ -163,6 +185,10 @@ def shutdown(Session: sessionmaker, threads: list | None = None) -> None:
 def run(cfg: dict) -> None:
     _check_datastore_mount(cfg["storage"]["datastore_root"])
 
+    ffmpeg_warning = _check_ffmpeg_h264()
+    if ffmpeg_warning:
+        logger.error("full FFmpeg missing — run scripts/setup_ffmpeg_full.sh")
+
     Session = _get_session_factory(cfg)
 
     # Roll back any stale running jobs left by a previous crashed instance.
@@ -227,6 +253,7 @@ def run(cfg: dict) -> None:
                     )
 
         _set_setting(session, _STATUS_KEY, "running")
+        _set_setting(session, _FFMPEG_WARNING_KEY, ffmpeg_warning or "")
         session.commit()
 
     logger.info("Encoder service started (env=%s)", cfg["environment"])

@@ -183,6 +183,7 @@ export const api = {
   // Encoder service status (written by encoder_service, read-only here except command)
   getEncoderServiceStatus: () => request("/settings/encoder-service-status"),
   getEncoderServiceHeartbeat: () => request("/settings/encoder-service-heartbeat"),
+  getEncoderFfmpegWarning: () => request("/settings/encoder-ffmpeg-warning"),
   setEncoderServiceCommand: (command) =>
     request("/settings/encoder-service-command", {
       method: "PUT",

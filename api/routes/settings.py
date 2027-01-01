@@ -43,6 +43,7 @@ _SERVICE_COMMAND_KEY = "service_command"
 _ENCODER_SERVICE_STATUS_KEY = "encoder_service_status"
 _ENCODER_SERVICE_HEARTBEAT_KEY = "encoder_service_heartbeat"
 _ENCODER_SERVICE_COMMAND_KEY = "encoder_service_command"
+_ENCODER_FFMPEG_WARNING_KEY = "encoder_ffmpeg_warning"
 _DEFAULT_ENCODER_SERVICE_STATUS = "stopped"
 
 _DVD_ENCODING_ENABLED_KEY = "dvd_encoding_enabled"
@@ -409,6 +410,15 @@ def get_encoder_service_heartbeat():
     setting = session.get(Setting, _ENCODER_SERVICE_HEARTBEAT_KEY)
     value = setting.value if setting and setting.value else None
     return jsonify({"encoder_service_heartbeat": value})
+
+
+@settings_bp.route("/encoder-ffmpeg-warning", methods=["GET"])
+def get_encoder_ffmpeg_warning():
+    Session = current_app.config["DB_SESSION"]
+    session = Session()
+    setting = session.get(Setting, _ENCODER_FFMPEG_WARNING_KEY)
+    value = setting.value if setting else ""
+    return jsonify({"encoder_ffmpeg_warning": value})
 
 
 @settings_bp.route("/encoder-service-command", methods=["PUT"])

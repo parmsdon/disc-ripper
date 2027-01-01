@@ -39,7 +39,7 @@ function loadStoredTheme() {
   return stored === "dark" || stored === "light" ? stored : "dark";
 }
 
-function NavServiceStatus({ label, serviceStatus, serviceHeartbeat, onStop }) {
+function NavServiceStatus({ label, serviceStatus, serviceHeartbeat, onStop, warning }) {
   const [now, setNow] = useState(Date.now());
   const [stopRequested, setStopRequested] = useState(false);
 
@@ -80,6 +80,9 @@ function NavServiceStatus({ label, serviceStatus, serviceHeartbeat, onStop }) {
     <div className="nav-service-control">
       <span className="nav-service-label">{label}</span>
       <span className={`status-pill ${pillClass}`}>{pillText}</span>
+      {warning && (
+        <span className="status-pill warn" title={warning}>FFmpeg</span>
+      )}
       <button
         className="nav-service-btn"
         onClick={handleStop}
@@ -103,6 +106,7 @@ export default function App() {
   const [serviceHeartbeat, setServiceHeartbeat] = useState(null);
   const [encoderServiceStatus, setEncoderServiceStatus] = useState("stopped");
   const [encoderServiceHeartbeat, setEncoderServiceHeartbeat] = useState(null);
+  const [encoderFfmpegWarning, setEncoderFfmpegWarning] = useState("");
   // Default true so the tab appears enabled until the first poll confirms otherwise.
   const [rescueEnabled, setRescueEnabled] = useState(true);
   const [rescueDisabledReason, setRescueDisabledReason] = useState(null);
@@ -174,19 +178,27 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  const fetchEncoderFfmpegWarning = useCallback(() => {
+    api.getEncoderFfmpegWarning()
+      .then((data) => setEncoderFfmpegWarning(data.encoder_ffmpeg_warning || ""))
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     fetchServiceStatus();
     fetchServiceHeartbeat();
     fetchEncoderServiceStatus();
     fetchEncoderServiceHeartbeat();
+    fetchEncoderFfmpegWarning();
     const t = setInterval(() => {
       fetchServiceStatus();
       fetchServiceHeartbeat();
       fetchEncoderServiceStatus();
       fetchEncoderServiceHeartbeat();
+      fetchEncoderFfmpegWarning();
     }, 1000);
     return () => clearInterval(t);
-  }, [fetchServiceStatus, fetchServiceHeartbeat, fetchEncoderServiceStatus, fetchEncoderServiceHeartbeat]);
+  }, [fetchServiceStatus, fetchServiceHeartbeat, fetchEncoderServiceStatus, fetchEncoderServiceHeartbeat, fetchEncoderFfmpegWarning]);
 
   async function handleStopService() {
     await api.setServiceCommand("exit");
@@ -304,6 +316,7 @@ export default function App() {
               serviceStatus={encoderServiceStatus}
               serviceHeartbeat={encoderServiceHeartbeat}
               onStop={handleStopEncoderService}
+              warning={encoderFfmpegWarning}
             />
           </div>
         </nav>

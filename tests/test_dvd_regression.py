@@ -120,6 +120,8 @@ Scenarios:
 163.  pick_main_title_super8_decoy – runtime=112 min + decoy title list → picks 1:46:55 (PAL match)
 185.  decrypt_dvd_low_space      – decrypt_dvd_image raises RuntimeError when rescue disk has < image_size free
 186.  primary_path_rescue_disk_then_datastore – libdvdcss writes to rescue disk first, then copies to datastore
+187.  check_ffmpeg_h264_present   – _check_ffmpeg_h264 returns None when native h264 decoder is listed
+188.  check_ffmpeg_h264_missing   – _check_ffmpeg_h264 returns warning string when h264 is absent
 """
 import importlib.util
 import os
@@ -10449,4 +10451,61 @@ def test_186_primary_path_rescue_disk_then_datastore(db):
     assert rescue_isos_after == [], (
         f"Rescue-disk ISO must be deleted after successful copy; "
         f"still present: {[f.name for f in rescue_isos_after]}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 187–188: encoder_service startup FFmpeg check
+# ---------------------------------------------------------------------------
+
+def test_187_check_ffmpeg_h264_present():
+    """
+    Scenario 187: _check_ffmpeg_h264 must return None when ffmpeg -decoders
+    lists the native h264 decoder (a line matching '^ V..... h264 ').
+    """
+    from encoder_service.main import _check_ffmpeg_h264
+
+    DECODERS_WITH_NATIVE_H264 = (
+        "Decoders:\n"
+        " V..... h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\n"
+        " V..... h264_v4l2m2m         V4L2 mem2mem H.264 decoder wrapper\n"
+        " V..... libopenh264          OpenH264 H.264/MPEG-4 AVC encoder\n"
+    )
+
+    fake_result = unittest.mock.MagicMock()
+    fake_result.stdout = DECODERS_WITH_NATIVE_H264
+    fake_result.stderr = ""
+
+    with unittest.mock.patch("subprocess.run", return_value=fake_result):
+        warning = _check_ffmpeg_h264()
+
+    assert warning is None, (
+        "must return None when native h264 decoder is present; "
+        f"got: {warning!r}"
+    )
+
+
+def test_188_check_ffmpeg_h264_missing():
+    """
+    Scenario 188: _check_ffmpeg_h264 must return a non-empty warning string
+    when ffmpeg -decoders lists only libopenh264 and not the native h264
+    decoder.  The warning must mention setup_ffmpeg_full.sh.
+    """
+    from encoder_service.main import _check_ffmpeg_h264
+
+    DECODERS_WITHOUT_NATIVE_H264 = (
+        "Decoders:\n"
+        " V..... libopenh264          OpenH264 H.264/MPEG-4 AVC encoder\n"
+    )
+
+    fake_result = unittest.mock.MagicMock()
+    fake_result.stdout = DECODERS_WITHOUT_NATIVE_H264
+    fake_result.stderr = ""
+
+    with unittest.mock.patch("subprocess.run", return_value=fake_result):
+        warning = _check_ffmpeg_h264()
+
+    assert warning, "must return a non-empty warning when native h264 is missing"
+    assert "setup_ffmpeg_full.sh" in warning, (
+        f"warning must reference setup_ffmpeg_full.sh; got: {warning!r}"
     )

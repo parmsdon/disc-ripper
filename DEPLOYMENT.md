@@ -447,6 +447,29 @@ later.  On build failure the temp dir is left in place for inspection.
 version, edit `MAKEMKV_VERSION` at the top of the script (versions on the
 app/encoder and ripper machines need not match).
 
+**Full FFmpeg** (required for DVD Extract Plex encodes — `setup_ffmpeg_full.sh`):
+
+Fedora ships HandBrake linked against `ffmpeg-free`, which decodes H.264 via
+`libopenh264`.  `libopenh264` cannot decode x264 High-profile streams and
+causes DVD Extract → Plex re-encodes to fail at ~70% with:
+`avformatMux: track 0, av_interleaved_write_frame failed … Invalid data`.
+Full FFmpeg (from RPM Fusion) ships the native `h264` decoder (libavcodec)
+which handles all profiles.
+
+Run once per app/encoder machine (includes dev):
+
+```bash
+sudo ./scripts/setup_ffmpeg_full.sh
+```
+
+The script is idempotent: it enables RPM Fusion free if needed, swaps
+`ffmpeg-free` → `ffmpeg --allowerasing`, verifies the native `h264` decoder
+appears in `ffmpeg -decoders`, and confirms `makemkvcon` still starts.
+
+The encoder service checks for the native `h264` decoder at startup.  If it is
+missing, it logs `"full FFmpeg missing — run scripts/setup_ffmpeg_full.sh"` once
+and shows a warning indicator next to the Encoder status pill in the UI.
+
 **/etc/freetds.conf** (My Movies sync):
 
 Create `/etc/freetds.conf` with a `[mymovies]` section — see section 1
