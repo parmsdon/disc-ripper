@@ -68,11 +68,12 @@ def _check_ffmpeg_h264() -> str | None:
             capture_output=True, text=True, timeout=15,
         )
         output = result.stdout + result.stderr
-        # The native decoder line looks like: " V..... h264    H.264 / AVC …"
+        # The native decoder line looks like: " VFS..D h264    H.264 / AVC …"
+        # Flag letters vary; match the second whitespace-separated field exactly.
         # libopenh264 is a different codec and cannot handle High-profile streams.
-        import re
-        if re.search(r"^ V[^ ]* h264 ", output, re.MULTILINE):
-            return None
+        for line in output.splitlines():
+            if line.split()[1:2] == ["h264"]:
+                return None
         return "full FFmpeg missing — run scripts/setup_ffmpeg_full.sh"
     except FileNotFoundError:
         return "ffmpeg not found — run scripts/setup_ffmpeg_full.sh"

@@ -65,9 +65,10 @@ if ! command -v ffmpeg &>/dev/null; then
 fi
 
 # The native h264 decoder line from 'ffmpeg -decoders' looks like:
-#   V..... h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10
-# libopenh264 is a different codec name and cannot decode arbitrary streams.
-if ffmpeg -hide_banner -decoders 2>/dev/null | grep -qE '^ V[^ ]* h264 '; then
+#   VFS..D h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10
+# Match the second whitespace-separated field exactly (flag letters vary).
+# libopenh264 has a different codec name and cannot decode all profiles.
+if ffmpeg -hide_banner -decoders 2>/dev/null | awk '$2=="h264"{found=1} END{exit !found}'; then
     _done "Native h264 decoder present"
 else
     echo "ERROR: native h264 decoder not found in 'ffmpeg -decoders'." >&2

@@ -10467,7 +10467,8 @@ def test_187_check_ffmpeg_h264_present():
 
     DECODERS_WITH_NATIVE_H264 = (
         "Decoders:\n"
-        " V..... h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\n"
+        " VFS..D h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\n"
+        " V..... h264_qsv             H264 video (Intel Quick Sync Video acceleration)\n"
         " V..... h264_v4l2m2m         V4L2 mem2mem H.264 decoder wrapper\n"
         " V..... libopenh264          OpenH264 H.264/MPEG-4 AVC encoder\n"
     )
@@ -10495,6 +10496,8 @@ def test_188_check_ffmpeg_h264_missing():
 
     DECODERS_WITHOUT_NATIVE_H264 = (
         "Decoders:\n"
+        " V..... h264_qsv             H264 video (Intel Quick Sync Video acceleration)\n"
+        " V..... h264_v4l2m2m         V4L2 mem2mem H.264 decoder wrapper\n"
         " V..... libopenh264          OpenH264 H.264/MPEG-4 AVC encoder\n"
     )
 
