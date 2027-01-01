@@ -932,6 +932,92 @@ def test_cd_catalogue_dirty_filter_in_filter_group(ui_page):
 
 
 # ---------------------------------------------------------------------------
+# CD Identify panel modal
+# ---------------------------------------------------------------------------
+
+def _open_cd_identify_panel(ui_page):
+    """Navigate to DataEditing and open the CdIdentifyPanel for the identify-test CD."""
+    _goto(ui_page, "/data-editing")
+    # disc_cd_identify_test: name_confirmed=True, album_title=None → "Identify" button shown
+    entry = ui_page.locator(".queue-entry", has_text="Identify Panel Test CD")
+    identify_btn = entry.locator("button", has_text="Identify").first
+    identify_btn.wait_for(state="visible", timeout=3000)
+    identify_btn.click()
+    # Wait for the identify panel overlay to appear
+    ui_page.locator(".identify-panel-overlay").wait_for(state="visible", timeout=5000)
+
+
+def test_cd_identify_panel_cancel_button(ui_page):
+    """Footer shows 'Cancel' (not 'Skip')."""
+    _open_cd_identify_panel(ui_page)
+    footer = ui_page.locator(".identify-panel-footer")
+    buttons = footer.locator("button").all_inner_texts()
+    assert any("Cancel" in b for b in buttons), (
+        f"Footer must have a 'Cancel' button; found: {buttons}"
+    )
+    assert not any(b.strip() == "Skip" for b in buttons), (
+        f"Footer must not have a 'Skip' button; found: {buttons}"
+    )
+
+
+def test_cd_identify_panel_cover_box_size(ui_page):
+    """Cover box renders at ≈240 px (the new size)."""
+    _open_cd_identify_panel(ui_page)
+    box = ui_page.locator(".cd-cover-box").first
+    box.wait_for(state="visible", timeout=3000)
+    box_width = box.evaluate("el => el.getBoundingClientRect().width")
+    assert box_width >= 230, (
+        f"cd-cover-box must be ≥230 px wide (expected ≈240 px); got {box_width:.0f} px"
+    )
+
+
+def test_cd_identify_panel_locked_shows_side_by_side(ui_page):
+    """After clicking Lock, two .cd-cover-item boxes appear with Candidate/Current captions."""
+    _open_cd_identify_panel(ui_page)
+    # Wait for candidates to load and the Lock button to appear
+    lock_btn = ui_page.locator(".cd-lock-btn:not(.cd-lock-btn-active)").first
+    lock_btn.wait_for(state="visible", timeout=5000)
+    lock_btn.click()
+
+    # After locking: two .cd-cover-item divs must appear
+    cover_items = ui_page.locator(".cd-cover-item")
+    assert cover_items.count() == 2, (
+        f"Two .cd-cover-item elements must be shown when locked; got {cover_items.count()}"
+    )
+    captions = ui_page.locator(".cd-cover-caption").all_inner_texts()
+    assert "Candidate" in captions, (
+        f"'Candidate' caption must appear; got captions: {captions}"
+    )
+    assert "Current" in captions, (
+        f"'Current' caption must appear; got captions: {captions}"
+    )
+
+
+def test_cd_identify_panel_unlocked_no_side_by_side(ui_page):
+    """Before locking, no .cd-cover-item elements are rendered."""
+    _open_cd_identify_panel(ui_page)
+    # Panel is open, candidates loading or loaded, but Lock not yet clicked
+    ui_page.locator(".cd-cover-box").wait_for(state="visible", timeout=3000)
+    assert ui_page.locator(".cd-cover-item").count() == 0, (
+        ".cd-cover-item must not appear before the cover is locked"
+    )
+    assert ui_page.locator(".cd-cover-caption").count() == 0, (
+        ".cd-cover-caption must not appear before the cover is locked"
+    )
+
+
+def test_cd_identify_panel_modal_width(ui_page):
+    """The CD identify panel is wider than 900 px (the old width)."""
+    _open_cd_identify_panel(ui_page)
+    panel = ui_page.locator(".cd-identify-panel")
+    panel.wait_for(state="visible", timeout=3000)
+    panel_width = panel.evaluate("el => el.getBoundingClientRect().width")
+    assert panel_width > 900, (
+        f"cd-identify-panel must be wider than 900 px; got {panel_width:.0f} px"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Identification queue (DataEditing tab)
 # (Spec §Identification queue membership + §Step 1 / Step 2)
 # ---------------------------------------------------------------------------

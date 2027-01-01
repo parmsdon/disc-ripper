@@ -599,6 +599,17 @@ def seed_ui_fixtures(engine) -> dict:
     _candidate(disc_cd_unidentified, "Unknown Album", "Unknown Artist", 2000, 10)
     _candidate(disc_cd_unidentified, "Similar Album", "Same Artist", 2001, 10)
 
+    # Disc used by identify-panel UI tests: name confirmed, no album yet, has candidates.
+    disc_cd_identify_test = _disc(None, DiscType.cd, DiscStatus.ripped,
+                                  rip_quality="clean",
+                                  name_confirmed=True,
+                                  mb_lookup_status="found",
+                                  temp_name="Identify Panel Test CD",
+                                  disc_fingerprint="cddb:testtest1")
+    _candidate(disc_cd_identify_test, "Test Album One", "Test Artist", 2020, 3)
+    _candidate(disc_cd_identify_test, "Test Album Two", "Alt Artist", 2021, 3)
+    ids["disc_cd_identify_test"] = disc_cd_identify_test.id
+
     # ------------------------------------------------------------------
     # EncodeJob rows (for DVD Encoders and CD Encoders pages)
     # ------------------------------------------------------------------

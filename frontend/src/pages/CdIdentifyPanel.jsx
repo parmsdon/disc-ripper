@@ -354,7 +354,7 @@ export default function CdIdentifyPanel({ disc, onConfirm, onSkip }) {
               <div className="identify-disc-fp">{disc.disc_fingerprint}</div>
             )}
           </div>
-          <button className="mb-popover-close" onClick={onSkip}>×</button>
+          <button className="mb-popover-close" onClick={onSkip} title="Cancel">×</button>
         </div>
 
         <div className="identify-panel-body">
@@ -412,46 +412,18 @@ export default function CdIdentifyPanel({ disc, onConfirm, onSkip }) {
 
                 {hasCandidates && (
                   <div className="cd-cover-row">
-                    <div className="cd-cover-box">
-                      {coverUrl && !coverFailed && (
-                        <img
-                          key={coverUrl}
-                          src={coverUrl}
-                          className="cd-cover-thumb"
-                          style={coverLoaded ? {} : { display: "none" }}
-                          alt="Album cover"
-                          onLoad={() =>
-                            setCoverLoadedIds((prev) => new Set(prev).add(displayCoverCand?.id))
-                          }
-                          onError={() =>
-                            setCoverErrors((prev) => new Set(prev).add(displayCoverCand?.id))
-                          }
-                        />
-                      )}
-                      {coverIsLoading && (
-                        <div className="cd-cover-placeholder">Loading…</div>
-                      )}
-                      {(!coverUrl || coverFailed) && (
-                        <div className="cd-cover-placeholder">No cover</div>
-                      )}
-                    </div>
-                    <div className="cd-cover-controls">
-                      <button
-                        className={`cd-lock-btn${coverLocked ? " cd-lock-btn-active" : ""}`}
-                        onClick={handleCoverLock}
-                      >
-                        {coverLocked ? "Locked ✓" : "Lock"}
-                      </button>
-                      {showCurrentThumb && (
-                        <div className="cd-cover-mini-wrap">
-                          <div className="cd-cover-mini-box">
-                            {!currentThumbFailed && (
+                    {coverLocked ? (
+                      <>
+                        {/* Candidate — currently browsed */}
+                        <div className="cd-cover-item">
+                          <div className="cd-cover-box">
+                            {currentCandCoverUrl && !coverErrors.has(currentCandidate?.id) && (
                               <img
                                 key={currentCandCoverUrl}
                                 src={currentCandCoverUrl}
-                                className="cd-cover-mini-thumb"
-                                style={currentThumbLoaded ? {} : { display: "none" }}
-                                alt="Current candidate cover"
+                                className="cd-cover-thumb"
+                                style={coverLoadedIds.has(currentCandidate?.id) ? {} : { display: "none" }}
+                                alt="Candidate cover"
                                 onLoad={() =>
                                   setCoverLoadedIds((prev) => new Set(prev).add(currentCandidate?.id))
                                 }
@@ -460,16 +432,75 @@ export default function CdIdentifyPanel({ disc, onConfirm, onSkip }) {
                                 }
                               />
                             )}
-                            {currentThumbIsLoading && (
-                              <div className="cd-cover-mini-placeholder">…</div>
+                            {!!currentCandCoverUrl && !coverErrors.has(currentCandidate?.id) && !coverLoadedIds.has(currentCandidate?.id) && (
+                              <div className="cd-cover-placeholder">Loading…</div>
                             )}
-                            {(!currentCandCoverUrl || currentThumbFailed) && (
-                              <div className="cd-cover-mini-placeholder">None</div>
+                            {(!currentCandCoverUrl || coverErrors.has(currentCandidate?.id)) && (
+                              <div className="cd-cover-placeholder">No cover</div>
                             )}
                           </div>
-                          <div className="cd-cover-mini-label">Current</div>
+                          <div className="cd-cover-caption">Candidate</div>
                         </div>
-                      )}
+                        {/* Current — locked cover */}
+                        <div className="cd-cover-item">
+                          <div className="cd-cover-box">
+                            {coverUrl && !coverFailed && (
+                              <img
+                                key={coverUrl}
+                                src={coverUrl}
+                                className="cd-cover-thumb"
+                                style={coverLoaded ? {} : { display: "none" }}
+                                alt="Current cover"
+                                onLoad={() =>
+                                  setCoverLoadedIds((prev) => new Set(prev).add(displayCoverCand?.id))
+                                }
+                                onError={() =>
+                                  setCoverErrors((prev) => new Set(prev).add(displayCoverCand?.id))
+                                }
+                              />
+                            )}
+                            {coverIsLoading && (
+                              <div className="cd-cover-placeholder">Loading…</div>
+                            )}
+                            {(!coverUrl || coverFailed) && (
+                              <div className="cd-cover-placeholder">No cover</div>
+                            )}
+                          </div>
+                          <div className="cd-cover-caption">Current</div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="cd-cover-box">
+                        {coverUrl && !coverFailed && (
+                          <img
+                            key={coverUrl}
+                            src={coverUrl}
+                            className="cd-cover-thumb"
+                            style={coverLoaded ? {} : { display: "none" }}
+                            alt="Album cover"
+                            onLoad={() =>
+                              setCoverLoadedIds((prev) => new Set(prev).add(displayCoverCand?.id))
+                            }
+                            onError={() =>
+                              setCoverErrors((prev) => new Set(prev).add(displayCoverCand?.id))
+                            }
+                          />
+                        )}
+                        {coverIsLoading && (
+                          <div className="cd-cover-placeholder">Loading…</div>
+                        )}
+                        {(!coverUrl || coverFailed) && (
+                          <div className="cd-cover-placeholder">No cover</div>
+                        )}
+                      </div>
+                    )}
+                    <div className="cd-cover-controls">
+                      <button
+                        className={`cd-lock-btn${coverLocked ? " cd-lock-btn-active" : ""}`}
+                        onClick={handleCoverLock}
+                      >
+                        {coverLocked ? "Locked ✓" : "Lock"}
+                      </button>
                     </div>
                   </div>
                 )}
@@ -676,7 +707,7 @@ export default function CdIdentifyPanel({ disc, onConfirm, onSkip }) {
               {lockedTitleCount} / {physicalTracks.length} locked
             </span>
           ) : null}
-          <button onClick={onSkip} disabled={confirming}>Skip</button>
+          <button onClick={onSkip} disabled={confirming}>Cancel</button>
           <button onClick={handleConfirm} disabled={!canConfirm}>
             {confirming ? "Confirming…" : "Confirm"}
           </button>
