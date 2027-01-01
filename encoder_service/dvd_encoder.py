@@ -51,6 +51,9 @@ _HB_ETA_RE = re.compile(r"ETA\s+(\d+)h(\d+)m(\d+)s", re.IGNORECASE)
 
 # MakeMKV ISO extraction
 _MKV_TINFO_DURATION_RE = re.compile(r'^TINFO:(\d+),9,0,"(\d+):(\d+):(\d+)"')
+# Attribute 24 is the source disc title number (1-based VOB title on the disc),
+# which is the correct value to pass to HandBrake -t.
+_MKV_TINFO_DISC_TITLE_RE = re.compile(r'^TINFO:(\d+),24,0,"(\d+)"')
 _MKV_PRGV_RE = re.compile(r"^PRGV:(\d+),(\d+),(\d+)")
 _MKV_PRGC_RE = re.compile(r'^PRGC:\d+,\d+,"([^"]*)"')
 _MKV_EXTRACT_THROTTLE_SECONDS = 3.0
@@ -179,9 +182,21 @@ def _pick_main_title_by_runtime(
     return best
 
 
-def _makemkv_pick_main_title(iso_path: str, runtime_minutes: int | None = None) -> int | None:
+def _makemkv_pick_main_title(
+    iso_path: str,
+    runtime_minutes: int | None = None,
+) -> tuple[int, int] | None:
     """
-    Run 'makemkvcon -r info iso:<path>' and return the best title index.
+    Run 'makemkvcon -r info iso:<path>' and return (mkv_title_id, hb_title).
+
+    mkv_title_id is the 0-based MakeMKV title index used with makemkvcon mkv.
+    hb_title is the value to pass to HandBrake -t: TINFO attribute 24 (the
+    source disc title number) if present, otherwise mkv_title_id + 1.
+
+    MakeMKV filters and renumbers titles, so its index does not map simply to
+    the disc's IFO title number.  Attribute 24 carries the original disc title
+    number, which HandBrake uses (1-based).  Example: Super 8 TINFO:1,24,0,"24"
+    means MakeMKV title 1 is disc title 24, so HandBrake needs -t 24.
 
     When runtime_minutes is provided, picks the title whose duration is
     closest to the runtime (allowing for PAL speed-up), ignoring titles
@@ -205,19 +220,41 @@ def _makemkv_pick_main_title(iso_path: str, runtime_minutes: int | None = None) 
         logger.warning("makemkvcon info failed: %s", exc)
         return None
 
-    titles: dict[int, int] = {}
+    titles: dict[int, int] = {}          # mkv_title_id → duration_seconds
+    disc_titles: dict[int, int] = {}     # mkv_title_id → source disc title (attr 24)
+
     for line in result.stdout.splitlines():
         m = _MKV_TINFO_DURATION_RE.match(line)
         if m:
-            title_id = int(m.group(1))
+            tid = int(m.group(1))
             secs = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + int(m.group(4))
-            titles[title_id] = secs
+            titles[tid] = secs
+            continue
+        m = _MKV_TINFO_DISC_TITLE_RE.match(line)
+        if m:
+            disc_titles[int(m.group(1))] = int(m.group(2))
 
     if not titles:
         logger.warning("makemkvcon info: no titles found in %s", iso_path)
         return None
 
-    return _pick_main_title_by_runtime(titles, runtime_minutes)
+    mkv_title_id = _pick_main_title_by_runtime(titles, runtime_minutes)
+
+    # Use attribute-24 disc title as the HandBrake -t value; fall back to
+    # mkv_title_id + 1 (the naive 0-based → 1-based conversion) when absent.
+    hb_title = disc_titles.get(mkv_title_id, mkv_title_id + 1)
+    if mkv_title_id in disc_titles:
+        logger.info(
+            "_makemkv_pick_main_title: MakeMKV title %s → disc title %s (attr 24)",
+            mkv_title_id, hb_title,
+        )
+    else:
+        logger.info(
+            "_makemkv_pick_main_title: MakeMKV title %s has no attr-24 → using %s (index+1)",
+            mkv_title_id, hb_title,
+        )
+
+    return mkv_title_id, hb_title
 
 
 
@@ -296,7 +333,7 @@ def _encode_extract_handbrake_fallback(
     iso_path: str,
     output_path: str,
     tool_params: dict,
-    title_id: int,
+    hb_title: int,
     job_id: int,
     session_factory,
     runtime_minutes: int | None = None,
@@ -304,8 +341,9 @@ def _encode_extract_handbrake_fallback(
 ) -> bool:
     """HandBrake-direct fallback for when makemkvcon mkv extraction fails.
 
-    title_id is the 0-based MakeMKV title index; HandBrake uses 1-based,
-    so we pass title_id + 1 as -t.
+    hb_title is the value to pass to HandBrake -t: the source disc title
+    number from TINFO attribute 24, or mkv_title_id + 1 when attribute 24
+    is absent.  Both are determined by _makemkv_pick_main_title.
 
     --cfr regenerates timestamps from the source frame rate, making them
     strictly monotonic and preventing the backward-timestamp mux failures
@@ -323,7 +361,6 @@ def _encode_extract_handbrake_fallback(
         job_id, 0, "MakeMKV failed — HandBrake fallback", session_factory,
     )
 
-    hb_title = title_id + 1  # MakeMKV 0-based → HandBrake 1-based
     hb_command = [
         "HandBrakeCLI",
         "-i", iso_path,
@@ -405,27 +442,28 @@ def encode_extract_makemkv(
         return False
 
     _update_job_progress(job_id, 0, "Scanning titles (MakeMKV)…", session_factory)
-    title_id = _makemkv_pick_main_title(iso_path, runtime_minutes=runtime_minutes)
-    if title_id is None:
+    pick = _makemkv_pick_main_title(iso_path, runtime_minutes=runtime_minutes)
+    if pick is None:
         _set_job_error(
             job_id, "makemkvcon info failed: could not identify main title",
             session_factory,
         )
         return False
+    mkv_title_id, hb_title = pick
 
     try:
         # Temp dir lives on the datastore so the extracted MKV (~4-8 GB) never
         # crosses filesystem boundaries before HandBrake reads it.
         with tempfile.TemporaryDirectory(dir=output_dir, prefix="discripper_mkv_") as tmp_dir:
             _update_job_progress(job_id, 0, "MakeMKV extract (stage 1/2)", session_factory)
-            mkv_result = _run_makemkv_extract(iso_path, tmp_dir, title_id, job_id, session_factory)
+            mkv_result = _run_makemkv_extract(iso_path, tmp_dir, mkv_title_id, job_id, session_factory)
             mkv_files = sorted(Path(tmp_dir).glob("*.mkv"))
 
             if not mkv_result["success"] or not mkv_files:
                 # makemkvcon mkv failed or produced nothing — fall back to
                 # HandBrake directly from the ISO with --cfr.
                 return _encode_extract_handbrake_fallback(
-                    iso_path, output_path, tool_params, title_id,
+                    iso_path, output_path, tool_params, hb_title,
                     job_id, session_factory,
                     runtime_minutes=runtime_minutes,
                     mkv_log=mkv_result["log"],

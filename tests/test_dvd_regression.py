@@ -9063,7 +9063,7 @@ def test_encode_extract_duration_check_rejects(tmp_path):
         error_messages.append(msg)
 
     def fake_pick_title(iso, runtime_minutes=None):
-        return 2  # would be the fake title on a decoy disc
+        return (2, 3)  # mkv_title_id=2, hb_title=3
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
         Path(out_dir).joinpath("title00.mkv").write_bytes(b"\x00" * 1024)
@@ -9158,7 +9158,7 @@ def test_encode_extract_makemkv_runs_handbrake_after_makemkv(tmp_path):
     hb_commands = []
 
     def fake_pick_title(iso, runtime_minutes=None):
-        return 0
+        return (0, 1)  # mkv_title_id=0, hb_title=1
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
         # Write a fake MKV into the temp dir (simulating makemkvcon output)
@@ -9229,7 +9229,7 @@ def test_encode_extract_makemkv_hb_failure_stores_both_logs(tmp_path):
     errors_set = []
 
     def fake_pick_title(iso, runtime_minutes=None):
-        return 0
+        return (0, 1)  # mkv_title_id=0, hb_title=1
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
         Path(out_dir).joinpath("title00.mkv").write_bytes(b"\x00" * 1024)
@@ -9429,8 +9429,14 @@ def test_makemkv_pick_main_title_passes_runtime_to_selection(tmp_path):
     ):
         chosen = _makemkv_pick_main_title("fake.iso", runtime_minutes=87)
 
-    assert chosen in (0, 1, 2), (
-        f"With 87-min runtime, should pick from the real-film group (0–2); got {chosen}"
+    assert chosen is not None, "must return a result"
+    mkv_title_id, hb_title = chosen
+    assert mkv_title_id in (0, 1, 2), (
+        f"With 87-min runtime, should pick from the real-film group (0–2); got mkv_title_id={mkv_title_id}"
+    )
+    # No attr-24 in this fake output → hb_title must be mkv_title_id + 1.
+    assert hb_title == mkv_title_id + 1, (
+        f"Without attr-24, hb_title must be mkv_title_id+1={mkv_title_id+1}; got {hb_title}"
     )
 
 # ---------------------------------------------------------------------------
@@ -10541,7 +10547,9 @@ def test_189_extract_fallback_mkv_nonzero(tmp_path):
     hb_commands = []
 
     def fake_pick_title(iso, runtime_minutes=None):
-        return 1  # 0-based MakeMKV title → HandBrake expects -t 2
+        # Simulate Super 8: MakeMKV title 1 (0-based) = disc title 24 (attr 24).
+        # title_id+1 would give 2, but the correct HandBrake -t is 24.
+        return (1, 24)
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
         # No MKV written — simulates corrupt-VOB failure (Chain Reaction)
@@ -10578,11 +10586,13 @@ def test_189_extract_fallback_mkv_nonzero(tmp_path):
         f"HandBrake fallback must read from ISO; got {hb_cmd[i_idx + 1]!r}"
     )
 
-    # Title: MakeMKV returned 1 (0-based) → HandBrake expects -t 2 (1-based)
+    # Title: MakeMKV title 1 has attr-24 disc title 24 → HandBrake expects -t 24,
+    # NOT -t 2 (the wrong index+1 mapping).
     assert "-t" in hb_cmd, "HandBrake fallback must specify -t <title>"
     t_idx = hb_cmd.index("-t")
-    assert hb_cmd[t_idx + 1] == "2", (
-        f"HandBrake title must be title_id+1=2; got {hb_cmd[t_idx + 1]!r}"
+    assert hb_cmd[t_idx + 1] == "24", (
+        f"HandBrake title must be disc title 24 (from attr 24), not index+1=2; "
+        f"got {hb_cmd[t_idx + 1]!r}"
     )
 
     # --cfr must be present to regenerate timestamps
@@ -10606,7 +10616,7 @@ def test_190_extract_fallback_no_mkv_file(tmp_path):
     hb_called = []
 
     def fake_pick_title(iso, runtime_minutes=None):
-        return 0
+        return (0, 1)  # mkv_title_id=0, hb_title=1
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
         # Exit 0 but nothing written (e.g. "0 titles saved")
@@ -10654,7 +10664,7 @@ def test_191_extract_fallback_duration_check(tmp_path):
         error_messages.append(msg)
 
     def fake_pick_title(iso, runtime_minutes=None):
-        return 0
+        return (0, 1)  # mkv_title_id=0, hb_title=1
 
     def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
         return {"success": False, "log": "makemkv failed"}
