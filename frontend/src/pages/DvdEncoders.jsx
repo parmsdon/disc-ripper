@@ -68,12 +68,16 @@ function StatsPills({ stats }) {
 function EncodeProgressCell({ job }) {
   if (job.status === "running") {
     const pct = job.progress_percent ?? 0;
+    const stage = job.progress_stage ?? null;
     return (
       <div className="encoder-progress">
-        <div className="progress-bar-track">
-          <div className="progress-bar-fill" style={{ width: `${pct}%` }} />
+        <div className="encoder-progress-bar-row">
+          <div className="progress-bar-track">
+            <div className="progress-bar-fill" style={{ width: `${pct}%` }} />
+          </div>
+          <span className="progress-bar-label">{pct}%</span>
         </div>
-        <span className="progress-bar-label">{pct}%</span>
+        {stage && <span className="progress-stage-label">{stage}</span>}
       </div>
     );
   }

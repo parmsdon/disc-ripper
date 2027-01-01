@@ -2213,6 +2213,89 @@ def test_dvd_encoder_entry_count(ui_page, ui_server):
     )
 
 
+def test_dvd_encoder_progress_stage_shown(ui_page, ui_server):
+    """A running job with progress_stage shows the stage label below the bar."""
+    import json
+
+    running_job = {
+        **_dvd_encode_job(1, "Super 8", status="running"),
+        "progress_percent": 43,
+        "progress_stage": "Scanning titles (MakeMKV)…",
+        "started_at": "2026-01-01T00:00:00",
+    }
+
+    ui_page.route("**/api/encode/jobs**", lambda r: r.fulfill(
+        status=200, content_type="application/json", body=json.dumps([running_job]),
+    ))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    body = ui_page.locator("body").inner_text()
+    assert "Scanning titles (MakeMKV)" in body, (
+        f"Stage label must appear for a running job; body: {body[:500]!r}"
+    )
+    assert "43%" in body, "Percentage must still appear alongside the stage"
+
+
+def test_dvd_encoder_progress_stage_absent_no_extra_text(ui_page, ui_server):
+    """A running job without progress_stage shows no stage label (no empty element)."""
+    import json
+
+    running_job = {
+        **_dvd_encode_job(1, "Jaws", status="running"),
+        "progress_percent": 20,
+        "progress_stage": None,
+        "started_at": "2026-01-01T00:00:00",
+    }
+
+    ui_page.route("**/api/encode/jobs**", lambda r: r.fulfill(
+        status=200, content_type="application/json", body=json.dumps([running_job]),
+    ))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    # Stage label element must not be present at all (no ghost whitespace cell).
+    stage_els = ui_page.locator(".progress-stage-label")
+    assert stage_els.count() == 0, (
+        f"No stage label element expected when progress_stage is null; found {stage_els.count()}"
+    )
+    body = ui_page.locator("body").inner_text()
+    assert "20%" in body, "Percentage must still show when stage is null"
+
+
+def test_dvd_encoder_progress_stage_variants(ui_page, ui_server):
+    """Stage labels for all Extract stage names render correctly."""
+    import json
+
+    stages = [
+        "Scanning titles (MakeMKV)…",
+        "MakeMKV extract (stage 1/2)",
+        "Encoding",
+        "MakeMKV failed — HandBrake fallback",
+    ]
+    jobs = [
+        {
+            **_dvd_encode_job(i + 1, f"Film {i + 1}", status="running"),
+            "progress_percent": 10 * (i + 1),
+            "progress_stage": stage,
+            "started_at": "2026-01-01T00:00:00",
+        }
+        for i, stage in enumerate(stages)
+    ]
+
+    ui_page.route("**/api/encode/jobs**", lambda r: r.fulfill(
+        status=200, content_type="application/json", body=json.dumps(jobs),
+    ))
+    ui_page.route("**/api/encode/stats**", _mock_encode_stats)
+    _goto(ui_page, "/dvd-encoders")
+
+    body = ui_page.locator("body").inner_text()
+    for stage in stages:
+        assert stage in body, (
+            f"Stage label {stage!r} must appear in the page; body excerpt: {body[:600]!r}"
+        )
+
+
 def test_cd_encoder_search(ui_page, ui_server):
     """CD Encoders search box sends search= param and filters results."""
     import json
