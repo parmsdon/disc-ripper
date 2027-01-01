@@ -10723,3 +10723,238 @@ def test_191_extract_fallback_duration_check(tmp_path):
     assert "duration" in msg.lower() and "expected" in msg.lower(), (
         f"error must mention 'duration' and 'expected'; got: {msg!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Tests 192-196: DVD Plex AC3 passthrough mux failure + retry
+# ---------------------------------------------------------------------------
+
+_AVFORMAT_MUX_ERROR_LINE = (
+    "ERROR: avformatMux: track 0, av_interleaved_write_frame failed "
+    "with error 'Invalid data found when processing input'"
+)
+
+
+def test_192_plex_mux_failure_retries_with_ac3_reencode(tmp_path):
+    """
+    Scenario 192: DVD Plex transcode fails with avformatMux error →
+    encode_transcode must log the retry message and call HandBrakeCLI a
+    second time with the AC3 re-encode audio args.
+    """
+    from encoder_service.dvd_encoder import encode_transcode
+
+    input_path = str(tmp_path / "movie.mkv")
+    output_path = str(tmp_path / "out" / "movie.mp4")
+    Path(input_path).write_bytes(b"\x00" * 1024)
+
+    calls = []
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            # First call: mux failure
+            return {"success": False, "log": f"HandBrake log\n{_AVFORMAT_MUX_ERROR_LINE}\n"}
+        # Second call: success — write the output file
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\x00" * 4096)
+        return {"success": True, "log": "retry succeeded"}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder._update_job_progress"):
+        result = encode_transcode(
+            input_path, output_path,
+            {"preset": "Xbox 1080p30 Surround"},
+            job_id=1, session_factory=session_factory,
+            profile_name="DVD Plex",
+        )
+
+    assert result is True, "encode_transcode must return True after successful retry"
+    assert len(calls) == 2, f"HandBrakeCLI must be called exactly twice; got {len(calls)}"
+
+    retry_cmd = calls[1]
+    assert "-a" in retry_cmd and "1,1" in retry_cmd, (
+        "retry command must include -a 1,1"
+    )
+    assert "-E" in retry_cmd, "retry command must include -E"
+    e_idx = retry_cmd.index("-E")
+    assert retry_cmd[e_idx + 1] == "fdk_aac,ac3", (
+        f"retry -E must be fdk_aac,ac3; got {retry_cmd[e_idx + 1]!r}"
+    )
+    assert "-6" in retry_cmd, "retry command must include -6"
+    six_idx = retry_cmd.index("-6")
+    assert retry_cmd[six_idx + 1] == "stereo,5point1", (
+        f"retry -6 must be stereo,5point1; got {retry_cmd[six_idx + 1]!r}"
+    )
+    assert "-B" in retry_cmd, "retry command must include -B"
+    b_idx = retry_cmd.index("-B")
+    assert retry_cmd[b_idx + 1] == "160,448", (
+        f"retry -B must be 160,448; got {retry_cmd[b_idx + 1]!r}"
+    )
+
+
+def test_193_plex_mux_failure_retry_also_fails(tmp_path):
+    """
+    Scenario 193: DVD Plex transcode fails with avformatMux error and the
+    AC3 re-encode retry also fails → encode_transcode must mark the job
+    error containing log from both attempts and return False.
+    """
+    from encoder_service.dvd_encoder import encode_transcode
+
+    input_path = str(tmp_path / "movie.mkv")
+    output_path = str(tmp_path / "out" / "movie.mp4")
+    Path(input_path).write_bytes(b"\x00" * 1024)
+
+    errors = []
+
+    def fake_set_job_error(jid, msg, sf, log=None):
+        errors.append({"msg": msg, "log": log or ""})
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        return {"success": False, "log": f"attempt log\n{_AVFORMAT_MUX_ERROR_LINE}\n"}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder._set_job_error", fake_set_job_error), \
+         unittest.mock.patch("encoder_service.dvd_encoder._update_job_progress"):
+        result = encode_transcode(
+            input_path, output_path,
+            {"preset": "Xbox 1080p30 Surround"},
+            job_id=1, session_factory=session_factory,
+            profile_name="DVD Plex",
+        )
+
+    assert result is False, "must return False when retry also fails"
+    assert errors, "must call _set_job_error"
+    combined_log = errors[-1]["log"]
+    assert _AVFORMAT_MUX_ERROR_LINE in combined_log, (
+        "combined error log must contain original avformatMux error"
+    )
+    assert "AC3 re-encode retry" in combined_log, (
+        "combined log must include retry separator"
+    )
+
+
+def test_194_plex_mux_failure_removes_partial_output_before_retry(tmp_path):
+    """
+    Scenario 194: a partial output file from the failed first attempt must be
+    deleted before the retry runs.
+    """
+    from encoder_service.dvd_encoder import encode_transcode
+
+    input_path = str(tmp_path / "movie.mkv")
+    output_path = str(tmp_path / "out" / "movie.mp4")
+    Path(input_path).write_bytes(b"\x00" * 1024)
+
+    call_count = [0]
+    partial_existed_before_retry = []
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        call_count[0] += 1
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        if call_count[0] == 1:
+            # First call: write a partial file then fail.
+            out_file.write_bytes(b"\x00" * 512)
+            return {"success": False, "log": f"partial\n{_AVFORMAT_MUX_ERROR_LINE}\n"}
+        # Second (retry) call: record whether partial output was removed.
+        partial_existed_before_retry.append(out_file.exists())
+        out_file.write_bytes(b"\x00" * 4096)
+        return {"success": True, "log": "ok"}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder._update_job_progress"):
+        result = encode_transcode(
+            input_path, output_path,
+            {"preset": "Xbox 1080p30 Surround"},
+            job_id=1, session_factory=session_factory,
+            profile_name="DVD Plex",
+        )
+
+    assert result is True
+    assert partial_existed_before_retry == [False], (
+        "partial output must have been removed before retry ran; "
+        f"got exists={partial_existed_before_retry}"
+    )
+
+
+def test_195_iphone_mux_failure_no_retry(tmp_path):
+    """
+    Scenario 195: DVD iPhone transcode fails with the same avformatMux error
+    → no retry (retry is DVD Plex only) → encode_transcode returns False
+    after one HandBrake call.
+    """
+    from encoder_service.dvd_encoder import encode_transcode
+
+    input_path = str(tmp_path / "movie.mkv")
+    output_path = str(tmp_path / "out" / "movie.mp4")
+    Path(input_path).write_bytes(b"\x00" * 1024)
+
+    calls = []
+    errors = []
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        calls.append(list(cmd))
+        return {"success": False, "log": f"fail\n{_AVFORMAT_MUX_ERROR_LINE}\n"}
+
+    def fake_set_job_error(jid, msg, sf, log=None):
+        errors.append(msg)
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder._set_job_error", fake_set_job_error):
+        result = encode_transcode(
+            input_path, output_path,
+            {"preset": "Fast 720p30"},
+            job_id=1, session_factory=session_factory,
+            profile_name="DVD iPhone",
+        )
+
+    assert result is False, "iPhone must not retry"
+    assert len(calls) == 1, f"HandBrakeCLI must be called exactly once for iPhone; got {len(calls)}"
+    assert errors, "must mark job error"
+
+
+def test_196_plex_other_error_no_retry(tmp_path):
+    """
+    Scenario 196: DVD Plex transcode fails with a different error (not
+    avformatMux) → no AC3 retry → returns False after one HandBrake call.
+    """
+    from encoder_service.dvd_encoder import encode_transcode
+
+    input_path = str(tmp_path / "movie.mkv")
+    output_path = str(tmp_path / "out" / "movie.mp4")
+    Path(input_path).write_bytes(b"\x00" * 1024)
+
+    calls = []
+    errors = []
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        calls.append(list(cmd))
+        return {"success": False, "log": "ERROR: some other handbrake failure"}
+
+    def fake_set_job_error(jid, msg, sf, log=None):
+        errors.append(msg)
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder._set_job_error", fake_set_job_error):
+        result = encode_transcode(
+            input_path, output_path,
+            {"preset": "Xbox 1080p30 Surround"},
+            job_id=1, session_factory=session_factory,
+            profile_name="DVD Plex",
+        )
+
+    assert result is False, "must not retry for non-avformatMux errors"
+    assert len(calls) == 1, f"HandBrakeCLI must be called exactly once; got {len(calls)}"
+    assert errors, "must mark job error"

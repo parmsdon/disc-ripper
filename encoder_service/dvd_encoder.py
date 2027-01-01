@@ -68,6 +68,21 @@ _PAL_SPEED_FACTOR = 0.96
 # Duration sanity check: output must be within this fraction of expected runtime.
 _DURATION_TOLERANCE = 0.10
 
+# MP4 mux failure: AC3 passthrough packet is corrupt.  Detected by pattern in
+# HandBrake stderr; only triggers the retry for the DVD Plex profile.
+_HB_AVFORMAT_MUX_RE = re.compile(
+    r"ERROR: avformatMux:.*av_interleaved_write_frame failed",
+)
+# Retry audio args: stereo fdk_aac + AC3 re-encode at 5.1 / 448 kbps instead
+# of the passthrough copy that caused the mux failure.
+_PLEX_AC3_RETRY_AUDIO_ARGS = [
+    "-a", "1,1",
+    "-E", "fdk_aac,ac3",
+    "-6", "stereo,5point1",
+    "-B", "160,448",
+]
+_DVD_PLEX_PROFILE_NAME = "DVD Plex"
+
 
 # ---------------------------------------------------------------------------
 # Input validation
@@ -723,10 +738,16 @@ def encode_transcode(
     tool_params: dict,
     job_id: int,
     session_factory,
+    profile_name: str = "",
 ) -> bool:
     """
     Transcodes input_path to output_path using a HandBrake preset.
     Used for both DVD Plex and DVD iPhone profiles.
+
+    DVD Plex only: if HandBrake fails with an avformatMux /
+    av_interleaved_write_frame error (corrupt AC3 passthrough packet), retries
+    once with AC3 re-encoded at 5.1 / 448 kbps instead of copy:ac3.
+
     Returns True on success, False on any failure. Never raises.
     """
     try:
@@ -760,6 +781,62 @@ def encode_transcode(
     )
 
     if not result["success"]:
+        first_log = result["log"]
+
+        # DVD Plex: if the mux failed due to a corrupt AC3 passthrough packet,
+        # retry once with AC3 re-encoded instead of copy:ac3.
+        if (
+            profile_name == _DVD_PLEX_PROFILE_NAME
+            and _HB_AVFORMAT_MUX_RE.search(first_log)
+        ):
+            logger.warning(
+                "Encode job %s: MP4 mux failed — retrying with AC3 re-encoded "
+                "instead of passthrough",
+                job_id,
+            )
+            _update_job_progress(
+                job_id, 0,
+                "MP4 mux failed — retrying with AC3 re-encoded",
+                session_factory,
+            )
+            # Remove any partial output before the retry.
+            try:
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+            except Exception as exc:
+                logger.warning(
+                    "Encode job %s: could not remove partial output before retry: %s",
+                    job_id, exc,
+                )
+
+            retry_cmd = command + _PLEX_AC3_RETRY_AUDIO_ARGS
+            retry_result = _run_handbrake(
+                retry_cmd, job_id, f"Transcoding — AC3 re-encode ({preset})", session_factory,
+            )
+
+            if not retry_result["success"]:
+                _set_job_error(
+                    job_id,
+                    f"HandBrakeCLI failed (transcode + AC3 re-encode retry, preset: {preset!r})",
+                    session_factory,
+                    log=first_log + "\n\n--- AC3 re-encode retry ---\n\n" + retry_result["log"],
+                )
+                return False
+
+            if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+                _set_job_error(
+                    job_id,
+                    "Output file missing or empty after AC3 re-encode retry",
+                    session_factory,
+                )
+                return False
+
+            logger.info(
+                "DVD transcode (AC3 re-encode retry) complete: %s -> %s (%d bytes)",
+                input_path, output_path, os.path.getsize(output_path),
+            )
+            return True
+
         _set_job_error(
             job_id,
             f"HandBrakeCLI exited non-zero during transcode (preset: {preset!r})",
@@ -890,7 +967,10 @@ def encode_dvd_title(job_id: int, session_factory) -> None:
             runtime_minutes=disc_runtime_minutes,
         )
     else:
-        success = encode_transcode(input_path, output_path, tool_params, job_id, session_factory)
+        success = encode_transcode(
+            input_path, output_path, tool_params, job_id, session_factory,
+            profile_name=profile_name,
+        )
 
     if success:
         session = session_factory()
