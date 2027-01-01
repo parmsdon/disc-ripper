@@ -6,6 +6,10 @@ Profiles:
                  Stage 1: makemkvcon info selects main title by runtime.
                  Stage 2: makemkvcon mkv extracts to temp MKV on datastore.
                  Stage 3: HandBrakeCLI re-encodes the temp MKV.
+               Fallback (if makemkvcon mkv fails, e.g. corrupted Chain Reaction
+               VOBs): HandBrakeCLI encodes directly from the ISO using the
+               MakeMKV-derived title number (+1 offset, HB is 1-based) with
+               --cfr to regenerate monotonic timestamps.
                After encode: if runtime_minutes is known, ffprobe verifies the
                output duration is within 10% of expected (±PAL 4%); mismatches
                are marked as job errors.
@@ -288,6 +292,86 @@ def _run_makemkv_extract(
         return {"success": False, "log": full_log}
 
 
+def _encode_extract_handbrake_fallback(
+    iso_path: str,
+    output_path: str,
+    tool_params: dict,
+    title_id: int,
+    job_id: int,
+    session_factory,
+    runtime_minutes: int | None = None,
+    mkv_log: str = "",
+) -> bool:
+    """HandBrake-direct fallback for when makemkvcon mkv extraction fails.
+
+    title_id is the 0-based MakeMKV title index; HandBrake uses 1-based,
+    so we pass title_id + 1 as -t.
+
+    --cfr regenerates timestamps from the source frame rate, making them
+    strictly monotonic and preventing the backward-timestamp mux failures
+    seen on discs with corrupt PTS runs (e.g. Chain Reaction disc 917).
+
+    Runs the same duration sanity check as the normal path.
+    Never raises.
+    """
+    logger.warning(
+        "Encode job %s: MakeMKV extract failed — falling back to HandBrake "
+        "directly from ISO %s",
+        job_id, iso_path,
+    )
+    _update_job_progress(
+        job_id, 0, "MakeMKV failed — HandBrake fallback", session_factory,
+    )
+
+    hb_title = title_id + 1  # MakeMKV 0-based → HandBrake 1-based
+    hb_command = [
+        "HandBrakeCLI",
+        "-i", iso_path,
+        "-t", str(hb_title),
+        "--no-dvdnav",
+        "-o", output_path,
+        "-f", "av_mkv",
+        "-e", tool_params.get("encoder", "x264"),
+        "-q", str(tool_params.get("quality", 18)),
+        "--cfr",
+        "--all-audio",
+        "--aencoder", "copy",
+        "--audio-copy-mask", "aac,ac3,eac3,truehd,dts,dtshd,mp3,flac",
+        "--audio-fallback", "ac3",
+        "--all-subtitles",
+    ] + tool_params.get("extra_args", [])
+
+    hb_result = _run_handbrake(
+        hb_command, job_id, "HandBrake fallback from ISO", session_factory,
+    )
+    if not hb_result["success"]:
+        combined_log = (
+            "=== MakeMKV extraction ===\n" + mkv_log
+            + "\n\n=== HandBrake fallback ===\n" + hb_result["log"]
+        )
+        _set_job_error(
+            job_id, "HandBrake fallback from ISO failed",
+            session_factory, log=combined_log,
+        )
+        return False
+
+    if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        _set_job_error(
+            job_id, "Output missing or empty after HandBrake fallback",
+            session_factory,
+        )
+        return False
+
+    if not _check_output_duration(output_path, runtime_minutes, job_id, session_factory):
+        return False
+
+    logger.info(
+        "HandBrake fallback complete: %s -> %s (%d bytes)",
+        iso_path, output_path, os.path.getsize(output_path),
+    )
+    return True
+
+
 def encode_extract_makemkv(
     iso_path: str,
     output_path: str,
@@ -297,17 +381,15 @@ def encode_extract_makemkv(
     runtime_minutes: int | None = None,
 ) -> bool:
     """
-    Two-stage extraction for discs that HandBrake cannot read directly:
+    Two-stage MakeMKV+HandBrake extraction with HandBrake-direct fallback.
 
-    Stage 1: makemkvcon mkv extracts the main title to a temp MKV on the
-    datastore (same filesystem as output; avoids large cross-fs copies to /tmp).
+    Stage 1: makemkvcon info selects the main title by runtime.
+    Stage 2: makemkvcon mkv extracts to a temp MKV on the datastore.
+    Stage 3: HandBrakeCLI re-encodes the temp MKV.
 
-    Stage 2: HandBrakeCLI re-encodes that MKV using the same extract profile
-    settings as the normal ISO path, writing to output_path.
-
-    The temp MKV is deleted whether the encode succeeds or fails.  If
-    HandBrake fails, the job is marked error with both the MakeMKV log and the
-    HandBrake log combined.
+    If makemkvcon mkv fails (non-zero exit or no MKV produced) the function
+    falls back to _encode_extract_handbrake_fallback, which encodes from the
+    ISO directly using the MakeMKV-derived title number with --cfr.
 
     Returns True on success, False on any failure.  Never raises.
     """
@@ -337,14 +419,17 @@ def encode_extract_makemkv(
         with tempfile.TemporaryDirectory(dir=output_dir, prefix="discripper_mkv_") as tmp_dir:
             _update_job_progress(job_id, 0, "MakeMKV extract (stage 1/2)", session_factory)
             mkv_result = _run_makemkv_extract(iso_path, tmp_dir, title_id, job_id, session_factory)
-            if not mkv_result["success"]:
-                _set_job_error(job_id, "makemkvcon mkv exited non-zero", session_factory)
-                return False
-
             mkv_files = sorted(Path(tmp_dir).glob("*.mkv"))
-            if not mkv_files:
-                _set_job_error(job_id, "makemkvcon produced no MKV file", session_factory)
-                return False
+
+            if not mkv_result["success"] or not mkv_files:
+                # makemkvcon mkv failed or produced nothing — fall back to
+                # HandBrake directly from the ISO with --cfr.
+                return _encode_extract_handbrake_fallback(
+                    iso_path, output_path, tool_params, title_id,
+                    job_id, session_factory,
+                    runtime_minutes=runtime_minutes,
+                    mkv_log=mkv_result["log"],
+                )
 
             extracted_mkv = str(mkv_files[0])
 

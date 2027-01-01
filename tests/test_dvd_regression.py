@@ -122,6 +122,9 @@ Scenarios:
 186.  primary_path_rescue_disk_then_datastore – libdvdcss writes to rescue disk first, then copies to datastore
 187.  check_ffmpeg_h264_present   – _check_ffmpeg_h264 returns None when native h264 decoder is listed
 188.  check_ffmpeg_h264_missing   – _check_ffmpeg_h264 returns warning string when h264 is absent
+189.  extract_fallback_mkv_nonzero  – makemkvcon mkv non-zero exit → HandBrake fallback called with --cfr
+190.  extract_fallback_no_mkv_file  – makemkvcon exits 0 but no MKV produced → HandBrake fallback
+191.  extract_fallback_duration_check – fallback HB output wrong duration → job error set
 """
 import importlib.util
 import os
@@ -10511,4 +10514,180 @@ def test_188_check_ffmpeg_h264_missing():
     assert warning, "must return a non-empty warning when native h264 is missing"
     assert "setup_ffmpeg_full.sh" in warning, (
         f"warning must reference setup_ffmpeg_full.sh; got: {warning!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 189–191: HandBrake fallback when makemkvcon mkv fails
+# ---------------------------------------------------------------------------
+
+def test_189_extract_fallback_mkv_nonzero(tmp_path):
+    """
+    Scenario 189: when makemkvcon mkv exits non-zero, encode_extract_makemkv
+    must fall back to HandBrake directly from the ISO.
+
+    The HandBrake fallback command must:
+    - use '-i <iso_path>' (not the extracted MKV)
+    - include '-t 2' (MakeMKV title_id=1 → HandBrake 1-based = 2)
+    - include '--cfr' to regenerate monotonic timestamps
+    - use '--no-dvdnav'
+    """
+    from encoder_service.dvd_encoder import encode_extract_makemkv
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+    tool_params = {"encoder": "x264", "quality": 18, "extra_args": []}
+
+    hb_commands = []
+
+    def fake_pick_title(iso, runtime_minutes=None):
+        return 1  # 0-based MakeMKV title → HandBrake expects -t 2
+
+    def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
+        # No MKV written — simulates corrupt-VOB failure (Chain Reaction)
+        return {"success": False, "log": "LIBMKV_TRACE: Exception: Error while reading input\n0 titles saved, 1 failed"}
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        hb_commands.append(list(cmd))
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\x00" * 2048)
+        return {"success": True, "log": "handbrake fallback log"}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._makemkv_pick_main_title", fake_pick_title), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_makemkv_extract", fake_run_mkv_extract), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True), \
+         unittest.mock.patch("encoder_service.dvd_encoder._get_output_duration_seconds", return_value=None):
+        result = encode_extract_makemkv(
+            iso_path, output_path, tool_params, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is True, "must succeed via HandBrake fallback"
+    assert len(hb_commands) == 1, "HandBrakeCLI must be called exactly once (fallback)"
+
+    hb_cmd = hb_commands[0]
+
+    # Input must be the ISO, not a temp MKV
+    i_idx = hb_cmd.index("-i")
+    assert hb_cmd[i_idx + 1] == iso_path, (
+        f"HandBrake fallback must read from ISO; got {hb_cmd[i_idx + 1]!r}"
+    )
+
+    # Title: MakeMKV returned 1 (0-based) → HandBrake expects -t 2 (1-based)
+    assert "-t" in hb_cmd, "HandBrake fallback must specify -t <title>"
+    t_idx = hb_cmd.index("-t")
+    assert hb_cmd[t_idx + 1] == "2", (
+        f"HandBrake title must be title_id+1=2; got {hb_cmd[t_idx + 1]!r}"
+    )
+
+    # --cfr must be present to regenerate timestamps
+    assert "--cfr" in hb_cmd, "HandBrake fallback must include --cfr"
+
+    # --no-dvdnav must be present
+    assert "--no-dvdnav" in hb_cmd, "HandBrake fallback must include --no-dvdnav"
+
+
+def test_190_extract_fallback_no_mkv_file(tmp_path):
+    """
+    Scenario 190: when makemkvcon exits zero but writes no MKV file,
+    encode_extract_makemkv must trigger the HandBrake fallback rather than
+    marking the job as an error directly.
+    """
+    from encoder_service.dvd_encoder import encode_extract_makemkv
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    hb_called = []
+
+    def fake_pick_title(iso, runtime_minutes=None):
+        return 0
+
+    def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
+        # Exit 0 but nothing written (e.g. "0 titles saved")
+        return {"success": True, "log": "MSG:5055,0,1,\"0 titles saved, 0 failed\""}
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        hb_called.append(list(cmd))
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\x00" * 2048)
+        return {"success": True, "log": ""}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._makemkv_pick_main_title", fake_pick_title), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_makemkv_extract", fake_run_mkv_extract), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True), \
+         unittest.mock.patch("encoder_service.dvd_encoder._get_output_duration_seconds", return_value=None):
+        result = encode_extract_makemkv(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+        )
+
+    assert result is True, "must succeed via HandBrake fallback when makemkvcon writes no MKV"
+    assert len(hb_called) == 1, "HandBrakeCLI must be called once via fallback"
+    assert "--cfr" in hb_called[0], "fallback must always include --cfr"
+
+
+def test_191_extract_fallback_duration_check(tmp_path):
+    """
+    Scenario 191: the HandBrake fallback must run the same duration sanity
+    check as the normal path.  If the output duration is outside ±10% of
+    runtime_minutes (and PAL equivalent), the job must be marked error.
+    """
+    from encoder_service.dvd_encoder import encode_extract_makemkv
+
+    iso_path = str(tmp_path / "test.iso")
+    output_path = str(tmp_path / "output" / "movie.mkv")
+
+    error_messages = []
+
+    def fake_set_job_error(jid, msg, sf, log=None):
+        error_messages.append(msg)
+
+    def fake_pick_title(iso, runtime_minutes=None):
+        return 0
+
+    def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
+        return {"success": False, "log": "makemkv failed"}
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\x00" * 2048)
+        return {"success": True, "log": ""}
+
+    session_factory = unittest.mock.MagicMock()
+
+    with unittest.mock.patch("encoder_service.dvd_encoder._makemkv_pick_main_title", fake_pick_title), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_makemkv_extract", fake_run_mkv_extract), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True), \
+         unittest.mock.patch(
+             "encoder_service.dvd_encoder._get_output_duration_seconds",
+             return_value=4440.0,  # 74 min — wrong title
+         ), \
+         unittest.mock.patch("encoder_service.dvd_encoder._set_job_error", fake_set_job_error):
+        result = encode_extract_makemkv(
+            iso_path, output_path, {}, job_id=1,
+            session_factory=session_factory,
+            runtime_minutes=112,
+        )
+
+    assert result is False, (
+        "fallback must return False when output duration is outside ±10% of runtime"
+    )
+    assert error_messages, "must call _set_job_error"
+    msg = error_messages[-1]
+    assert "duration" in msg.lower() and "expected" in msg.lower(), (
+        f"error must mention 'duration' and 'expected'; got: {msg!r}"
     )
