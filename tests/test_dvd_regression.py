@@ -115,9 +115,9 @@ Scenarios:
 158.  iso_completeness_missing_title_vob   – VTS_01_1.VOB absent → incomplete; triggers MakeMKV fallback
 159.  iso_completeness_size_ratio          – ISO < 50% of disc_size_bytes → incomplete
 160.  rescue_make_iso_incomplete_triggers_makemkv_fallback – rescue: incomplete ISO → mkisofs_failed=True
-161.  encode_extract_uses_makemkv_for_makemkv_disc – rip_method=makemkv → makemkvcon used, HandBrake skipped
-162.  encode_extract_fallback_on_dvdread_error – HandBrake IFO error in log (exit 0) → retries with MakeMKV
-163.  encode_extract_fallback_on_dvdread_error_nonzero – HandBrake IFO error (exit non-zero) → retries with MakeMKV
+161.  encode_extract_always_uses_makemkv – encode_extract always uses MakeMKV two-stage for all DVDs
+162.  encode_extract_duration_check_rejects – duration outside ±10% window → job error "duration X min vs expected Y"
+163.  pick_main_title_super8_decoy – runtime=112 min + decoy title list → picks 1:46:55 (PAL match)
 185.  decrypt_dvd_low_space      – decrypt_dvd_image raises RuntimeError when rescue disk has < image_size free
 186.  primary_path_rescue_disk_then_datastore – libdvdcss writes to rescue disk first, then copies to datastore
 """
@@ -8983,21 +8983,24 @@ def test_rescue_make_iso_incomplete_triggers_makemkv_fallback(db):
 # Scenario 161: encode_extract routes rip_method=makemkv to makemkvcon
 # ---------------------------------------------------------------------------
 
-def test_encode_extract_uses_makemkv_for_makemkv_disc(tmp_path):
+def test_encode_extract_always_uses_makemkv(tmp_path):
     """
-    Scenario 161: encode_extract with rip_method='makemkv' must use
-    encode_extract_makemkv (makemkvcon), never HandBrakeCLI.
+    Scenario 161: encode_extract must always use encode_extract_makemkv
+    regardless of rip_method.  HandBrakeCLI must never be invoked directly
+    on the ISO — all DVDs now go through the MakeMKV two-stage pipeline.
     """
     from encoder_service.dvd_encoder import encode_extract
 
     iso_path = str(tmp_path / "test.iso")
     output_path = str(tmp_path / "output" / "movie.mkv")
 
-    hb_called = []
+    hb_direct_called = []
     mkv_called = []
 
-    def fake_run_handbrake(cmd, *args, **kwargs):
-        hb_called.append(True)
+    def fake_run_handbrake_direct(cmd, *args, **kwargs):
+        # Any direct HandBrake-on-ISO call would appear here.
+        if iso_path in cmd:
+            hb_direct_called.append(cmd)
         return {"success": True, "log": ""}
 
     def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
@@ -9008,130 +9011,127 @@ def test_encode_extract_uses_makemkv_for_makemkv_disc(tmp_path):
 
     session_factory = unittest.mock.MagicMock()
 
-    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
-         unittest.mock.patch(
-             "encoder_service.dvd_encoder.encode_extract_makemkv",
-             fake_encode_extract_makemkv,
-         ), \
-         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
-        result = encode_extract(
-            iso_path, output_path, {}, job_id=1,
-            session_factory=session_factory,
-            rip_method="makemkv",
+    for rip_method in (None, "ddrescue", "makemkv"):
+        mkv_called.clear()
+        hb_direct_called.clear()
+        with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake_direct), \
+             unittest.mock.patch(
+                 "encoder_service.dvd_encoder.encode_extract_makemkv",
+                 fake_encode_extract_makemkv,
+             ):
+            result = encode_extract(
+                iso_path, output_path, {}, job_id=1,
+                session_factory=session_factory,
+            )
+
+        assert result is True, f"encode_extract must succeed (rip_method={rip_method!r})"
+        assert len(hb_direct_called) == 0, (
+            f"HandBrakeCLI must NOT be called directly on ISO (rip_method={rip_method!r}); "
+            f"got calls: {hb_direct_called}"
+        )
+        assert len(mkv_called) == 1, (
+            f"encode_extract_makemkv must be called (rip_method={rip_method!r})"
         )
 
-    assert result is True, "encode_extract must succeed for rip_method=makemkv"
-    assert len(hb_called) == 0, "HandBrakeCLI must not be called for rip_method=makemkv"
-    assert len(mkv_called) == 1, "encode_extract_makemkv must be called once"
-
 
 # ---------------------------------------------------------------------------
-# Scenario 162: encode_extract falls back to MakeMKV on libdvdread IFO errors
+# Scenario 162: duration check rejects output outside ±10% of runtime
 # ---------------------------------------------------------------------------
 
-def test_encode_extract_fallback_on_dvdread_error(tmp_path):
+def test_encode_extract_duration_check_rejects(tmp_path):
     """
-    Scenario 162: when HandBrake's log contains a libdvdread IFO error
-    (CHECK_VALUE failed), encode_extract must delete the bad output and
-    retry with encode_extract_makemkv, returning that result.
+    Scenario 162: when runtime_minutes is known and the output duration is
+    outside ±10% of the expected runtime (and its PAL equivalent),
+    encode_extract_makemkv must mark the job error and return False.
+
+    Reproduces the Super 8 prod failure: HandBrake picked a fake title
+    whose actual encoded length is ~74 min instead of 112 min.
     """
-    from encoder_service.dvd_encoder import encode_extract
+    from encoder_service.dvd_encoder import encode_extract_makemkv
 
     iso_path = str(tmp_path / "test.iso")
     output_path = str(tmp_path / "output" / "movie.mkv")
 
-    mkv_called = []
+    error_messages = []
 
-    def fake_run_handbrake(cmd, *args, **kwargs):
-        # Simulate HandBrake exit 0 with a corrupt output and dvdread error log
-        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(output_path).write_bytes(b"\x00" * 512)
-        return {
-            "success": True,
-            "log": (
-                "libdvdread: CHECK_VALUE failed in ifo_read.c:2457\n"
-                "libdvdread: Unable to read invalid PGC\n"
-                "Encoding: task 1 of 1, 100.00 %\n"
-                "  + duration: 01:52:25\n"
-            ),
-        }
+    def fake_set_job_error(jid, msg, sf, log=None):
+        error_messages.append(msg)
 
-    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
-        mkv_called.append(True)
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_bytes(b"\x00" * 2048)
-        return True
+    def fake_pick_title(iso, runtime_minutes=None):
+        return 2  # would be the fake title on a decoy disc
+
+    def fake_run_mkv_extract(iso, out_dir, title_id, job_id, sf):
+        Path(out_dir).joinpath("title00.mkv").write_bytes(b"\x00" * 1024)
+        return {"success": True, "log": ""}
+
+    def fake_run_handbrake(cmd, job_id, stage, sf):
+        out_idx = cmd.index("-o")
+        out_file = Path(cmd[out_idx + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\x00" * 2048)
+        return {"success": True, "log": ""}
 
     session_factory = unittest.mock.MagicMock()
 
-    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+    with unittest.mock.patch("encoder_service.dvd_encoder._makemkv_pick_main_title", fake_pick_title), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_makemkv_extract", fake_run_mkv_extract), \
+         unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
+         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True), \
          unittest.mock.patch(
-             "encoder_service.dvd_encoder.encode_extract_makemkv",
-             fake_encode_extract_makemkv,
+             "encoder_service.dvd_encoder._get_output_duration_seconds",
+             return_value=4440.0,   # 74 min — wrong title
          ), \
-         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
-        result = encode_extract(
+         unittest.mock.patch("encoder_service.dvd_encoder._set_job_error", fake_set_job_error):
+        result = encode_extract_makemkv(
             iso_path, output_path, {}, job_id=1,
             session_factory=session_factory,
+            runtime_minutes=112,
         )
 
-    assert result is True, "encode_extract must return True after MakeMKV retry"
-    assert len(mkv_called) == 1, "encode_extract_makemkv must be called on IFO error"
-
-# ---------------------------------------------------------------------------
-# Scenario 163: encode_extract retries with MakeMKV when HandBrake exits
-# non-zero — covers libdvdread IFO errors (e.g. disc 614,
-# THE_SIMPSONS_MOVIE_2007, rip_method=NULL).
-# ---------------------------------------------------------------------------
-
-def test_encode_extract_fallback_on_dvdread_error_nonzero(tmp_path):
-    """
-    Scenario 163: HandBrake exits non-zero AND log contains libdvdread IFO
-    errors → encode_extract must retry with encode_extract_makemkv, not set
-    an error directly.
-    """
-    from encoder_service.dvd_encoder import encode_extract
-
-    iso_path = str(tmp_path / "test.iso")
-    output_path = str(tmp_path / "output" / "movie.mkv")
-
-    mkv_called = []
-
-    def fake_run_handbrake(cmd, *args, **kwargs):
-        # Non-zero exit with IFO errors in the log — no output file created
-        return {
-            "success": False,
-            "log": (
-                "libdvdread: CHECK_VALUE failed in ifo_read.c:2457\n"
-                "libdvdread: Unable to read invalid PGC\n"
-                "HandBrakeCLI: error reading title\n"
-            ),
-        }
-
-    def fake_encode_extract_makemkv(iso, out, tool_params, jid, sf, runtime_minutes=None):
-        mkv_called.append(True)
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_bytes(b"\x00" * 2048)
-        return True
-
-    session_factory = unittest.mock.MagicMock()
-
-    with unittest.mock.patch("encoder_service.dvd_encoder._run_handbrake", fake_run_handbrake), \
-         unittest.mock.patch(
-             "encoder_service.dvd_encoder.encode_extract_makemkv",
-             fake_encode_extract_makemkv,
-         ), \
-         unittest.mock.patch("encoder_service.dvd_encoder.is_valid_iso", return_value=True):
-        result = encode_extract(
-            iso_path, output_path, {}, job_id=1,
-            session_factory=session_factory,
-        )
-
-    assert result is True, "encode_extract must return True after MakeMKV retry"
-    assert len(mkv_called) == 1, (
-        "encode_extract_makemkv must be called when HandBrake exits non-zero "
-        "with libdvdread IFO errors"
+    assert result is False, (
+        "encode_extract_makemkv must return False when duration is outside ±10% of runtime"
     )
+    assert error_messages, "must call _set_job_error"
+    msg = error_messages[-1]
+    assert "duration" in msg.lower() and "expected" in msg.lower(), (
+        f"error message must mention 'duration' and 'expected'; got: {msg!r}"
+    )
+    assert "74" in msg or "112" in msg, (
+        f"error message must include actual or expected minutes; got: {msg!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scenario 163: _pick_main_title_by_runtime selects correct title for Super 8
+# ---------------------------------------------------------------------------
+
+def test_pick_main_title_super8_decoy():
+    """
+    Scenario 163: Super 8 (disc 828) has ~20 decoy titles declared 1:47:13
+    but actually 0:53:09 each, plus two real titles (1:37:29 and 1:46:55).
+
+    _pick_main_title_by_runtime with runtime=112 min must ignore the decoy
+    titles (under 50% of runtime) and choose the title closest to the runtime
+    or its PAL equivalent — that is the 1:46:55 title (6415 s, PAL dist 36 s).
+    """
+    from encoder_service.dvd_encoder import _pick_main_title_by_runtime
+
+    FAKE_SECS = 3189   # 0:53:09 — MakeMKV-reported real length of decoy titles
+    TITLE_97_29 = 5849   # 1:37:29
+    TITLE_106_55 = 6415  # 1:46:55  (the film at PAL speed; PAL=6451s, dist=36s)
+
+    # 20 fake titles at indices 0-19, two real ones at 20 and 21
+    titles = {i: FAKE_SECS for i in range(20)}
+    titles[20] = TITLE_97_29
+    titles[21] = TITLE_106_55
+
+    chosen = _pick_main_title_by_runtime(titles, runtime_minutes=112)
+
+    assert chosen == 21, (
+        f"must pick title 21 (1:46:55 = 6415s, PAL-speed match for 112 min); got {chosen}"
+    )
+    # Verify the 1:37:29 title was not chosen
+    assert chosen != 20, "must NOT pick the shorter 1:37:29 title"
 
 # ---------------------------------------------------------------------------
 # Scenario 164: encode_extract_makemkv runs HandBrake after MakeMKV stage
