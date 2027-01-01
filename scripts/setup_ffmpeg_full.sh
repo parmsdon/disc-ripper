@@ -86,7 +86,7 @@ if ! command -v makemkvcon &>/dev/null; then
 else
     # makemkvcon has no --version flag; use 'info disc:9999' which always
     # prints the version line before exiting with a "no disc" error.
-    VER=$(timeout 30 makemkvcon -r info disc:9999 2>&1 | head -1)
+    VER=$(timeout 30 makemkvcon -r info disc:9999 2>&1 | awk 'NR==1')
     if echo "${VER}" | grep -q "MakeMKV v"; then
         _done "makemkvcon still starts: ${VER}"
     else
