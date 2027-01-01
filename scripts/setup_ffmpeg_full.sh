@@ -82,14 +82,16 @@ fi
 _step "4/4 Verify makemkvcon"
 
 if ! command -v makemkvcon &>/dev/null; then
-    _info "makemkvcon not found — skipping (not installed on this machine)"
+    _skip "makemkvcon not installed on this machine"
 else
-    # 'makemkvcon --version' exits 0 and prints the version string.
-    if makemkvcon --version &>/dev/null; then
-        VER=$(makemkvcon --version 2>&1 | head -1)
+    # makemkvcon has no --version flag; use 'info disc:9999' which always
+    # prints the version line before exiting with a "no disc" error.
+    VER=$(timeout 30 makemkvcon -r info disc:9999 2>&1 | head -1)
+    if echo "${VER}" | grep -q "MakeMKV v"; then
         _done "makemkvcon still starts: ${VER}"
     else
-        echo "ERROR: makemkvcon --version failed after FFmpeg swap." >&2
+        echo "ERROR: makemkvcon did not report a version after FFmpeg swap." >&2
+        echo "       First line of output: ${VER}" >&2
         echo "       Run scripts/install_makemkv.sh to rebuild if needed." >&2
         exit 1
     fi
