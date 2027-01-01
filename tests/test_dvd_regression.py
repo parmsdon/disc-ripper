@@ -191,6 +191,28 @@ def db(_engine, _drive_id):
         select(RipJob).where(RipJob.status == JobStatus.queued, RipJob.drive_id == _drive_id)
     ).all():
         stale.status = JobStatus.cancelled
+
+    # Neutralise any committed discs stuck in "ripping" status (e.g. UI fixture
+    # data from a prior test session that was not fully cleaned up).  The safety
+    # net in start_eligible_rip_jobs calls session.commit() when it repairs these,
+    # which releases the current savepoint and inflates _count_running for other
+    # tests.  Marking them "error" and clearing drive_id within this savepoint
+    # hides them from _count_running, the safety net, and drive-occupancy checks
+    # (_disc_in_drive) for the duration of this test.  The outer trans.rollback()
+    # restores them for the next test, which applies the same mask again.
+    for stale_disc in session.scalars(
+        select(Disc).where(Disc.status == DiscStatus.ripping)
+    ).all():
+        for stale_job in session.scalars(
+            select(RipJob).where(
+                RipJob.disc_id == stale_disc.id,
+                RipJob.status == JobStatus.running,
+            )
+        ).all():
+            stale_job.status = JobStatus.error
+        stale_disc.status = DiscStatus.error
+        stale_disc.drive_id = None
+
     session.flush()
 
     with tempfile.TemporaryDirectory() as tmp:

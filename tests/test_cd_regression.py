@@ -82,6 +82,23 @@ def db(_engine, _drive_id):
         select(RipJob).where(RipJob.status == JobStatus.queued, RipJob.drive_id == _drive_id)
     ).all():
         stale.status = JobStatus.cancelled
+
+    # Neutralise any committed discs stuck in "ripping" status (e.g. UI fixture
+    # data from a prior test session that was not fully cleaned up).  See the
+    # identical comment in test_dvd_regression.py:db for the full rationale.
+    for stale_disc in session.scalars(
+        select(Disc).where(Disc.status == DiscStatus.ripping)
+    ).all():
+        for stale_job in session.scalars(
+            select(RipJob).where(
+                RipJob.disc_id == stale_disc.id,
+                RipJob.status == JobStatus.running,
+            )
+        ).all():
+            stale_job.status = JobStatus.error
+        stale_disc.status = DiscStatus.error
+        stale_disc.drive_id = None
+
     session.flush()
 
     with tempfile.TemporaryDirectory() as tmp:
