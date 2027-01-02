@@ -148,7 +148,7 @@ class Drive(Base):
 
     physical_drive = relationship("PhysicalDrive", back_populates="drives")
     rip_jobs = relationship("RipJob", back_populates="drive")
-    discs = relationship("Disc", back_populates="drive")
+    discs = relationship("Disc", back_populates="drive", foreign_keys="Disc.drive_id")
 
 
 class Catalog(Base):
@@ -262,6 +262,12 @@ class Disc(Base):
     # "auto" = matched during bulk import; "manual" = set by user via Identification tab.
     catalog_match_source = Column(String, nullable=True)
 
+    # Set whenever the ripper detects this disc in a drive (insertion, reconciliation,
+    # tray close).  Never cleared on removal so the audit tab can show "last seen in
+    # Drive N at <time>" even after the disc has been removed.
+    last_seen_drive_id = Column(Integer, ForeignKey("drives.id"), nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+
     # Set when this disc might be a duplicate of another (same fingerprint but
     # created as a separate disc because the ID couldn't be read at insertion).
     # FK uses SET NULL so deleting the referenced disc clears the pointer.
@@ -273,7 +279,8 @@ class Disc(Base):
     # to show figures from the right job, not the most-recent job.
     installed_rip_job_id = Column(Integer, ForeignKey("rip_jobs.id", ondelete="SET NULL"), nullable=True)
 
-    drive = relationship("Drive", back_populates="discs")
+    drive = relationship("Drive", back_populates="discs", foreign_keys=[drive_id])
+    last_seen_drive = relationship("Drive", foreign_keys=[last_seen_drive_id])
     catalog = relationship("Catalog", back_populates="discs")
     tracks = relationship("CDTrack", back_populates="disc", cascade="all, delete-orphan")
     lookup_candidates = relationship("LookupCandidate", back_populates="disc", cascade="all, delete-orphan")

@@ -2216,6 +2216,135 @@ def test_audit_all_discs_rescue_drives_dash_when_none(ui_page, ui_server):
 
 
 # ---------------------------------------------------------------------------
+# Audit: Last seen column
+# ---------------------------------------------------------------------------
+
+def _rescue_file_row(**overrides):
+    """Minimal rescue files_with_discs row dict with sane defaults."""
+    base = {
+        "rf_id": 99, "disc_id": 9999,
+        "disc_title": "Test Disc",
+        "disc_rip_method": "dvdbackup",
+        "disc_quality": None,
+        "disc_status": "error",
+        "total_bytes": 4_000_000_000, "image_bytes": 3_900_000_000,
+        "folder": "rescue-9999-test",
+        "last_run_at": None, "last_run_action": None, "last_run_status": None,
+        "run_in_progress": False,
+        "rescue_run_summary": None,
+        "rescue_drives": None,
+        "last_seen_drive_label": None,
+        "last_seen_at": None,
+        "disc_in_drive": False,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_audit_rescue_files_last_seen_column_header(ui_page, ui_server):
+    """All discs with rescue files table must have a 'Last seen' column header."""
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [_rescue_file_row()]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "last seen" in body_text.lower(), (
+        f"files_with_discs table must have a 'Last seen' column header; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_rescue_files_last_seen_dash_when_no_data(ui_page, ui_server):
+    """Last seen cell shows '—' when last_seen_drive_label is None."""
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        _rescue_file_row(last_seen_drive_label=None, last_seen_at=None, disc_in_drive=False),
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "Drive 4" not in body_text, (
+        f"no drive label should appear when last_seen_drive_label is None; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_rescue_files_last_seen_shows_drive_label_and_time(ui_page, ui_server):
+    """Last seen cell shows drive label and formatted time when data is present."""
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        _rescue_file_row(
+            last_seen_drive_label="Drive 4",
+            last_seen_at="2027-01-02T10:32:00",
+            disc_in_drive=False,
+        ),
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "Drive 4" in body_text, (
+        f"last_seen_drive_label 'Drive 4' must appear in Last seen cell; body: {body_text[:800]!r}"
+    )
+    assert "10:32" in body_text, (
+        f"last_seen_at time must appear in Last seen cell; body: {body_text[:800]!r}"
+    )
+    assert "· in drive" not in body_text, (
+        f"'· in drive' must not appear when disc_in_drive is False; body: {body_text[:800]!r}"
+    )
+
+
+def test_audit_rescue_files_last_seen_shows_in_drive(ui_page, ui_server):
+    """Last seen cell appends '· in drive' when disc_in_drive is True."""
+    import json
+
+    mock_data = _mock_audit()
+    mock_data["rescue"]["files_with_discs"] = [
+        _rescue_file_row(
+            last_seen_drive_label="Drive 2",
+            last_seen_at="2027-01-02T09:15:00",
+            disc_in_drive=True,
+        ),
+    ]
+
+    def _handle_audit(route):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_data))
+
+    ui_page.route("**/api/audit/**", _handle_audit)
+    _goto(ui_page, "/audit")
+    _wait_ready(ui_page)
+
+    body_text = ui_page.locator("body").inner_text()
+    assert "Drive 2" in body_text, (
+        f"last_seen_drive_label 'Drive 2' must appear in Last seen cell; body: {body_text[:800]!r}"
+    )
+    assert "· in drive" in body_text, (
+        f"'· in drive' must appear when disc_in_drive is True; body: {body_text[:800]!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Encoder tabs — search and sort controls
 # ---------------------------------------------------------------------------
 

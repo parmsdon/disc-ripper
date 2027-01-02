@@ -862,6 +862,7 @@ def run_audit():
             if _m:
                 _drive_nums.add(int(_m.group(1)))
         rescue_drives = "".join(str(n) for n in sorted(_drive_nums)) or None
+        last_seen_drive = session.get(Drive, rf_disc.last_seen_drive_id) if rf_disc.last_seen_drive_id else None
         rescue_files_with_discs.append({
             "rf_id": rf.id,
             "disc_id": rf.disc_id,
@@ -878,6 +879,9 @@ def run_audit():
             "run_in_progress": active_run is not None,
             "rescue_run_summary": rescue_run_summary,
             "rescue_drives": rescue_drives,
+            "last_seen_drive_label": last_seen_drive.label if last_seen_drive else None,
+            "last_seen_at": rf_disc.last_seen_at.isoformat() if rf_disc.last_seen_at else None,
+            "disc_in_drive": rf_disc.drive_id is not None,
         })
 
     # ── Rescue: orphaned folders and stale rescue files ──────────────────────

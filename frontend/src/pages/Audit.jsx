@@ -789,11 +789,24 @@ export default function Audit() {
               {clearingAllRescue ? "Clearing…" : `Clear all rescue files (${fmtBytes((rescue?.files_with_discs ?? []).reduce((s, r) => s + (r.total_bytes ?? 0), 0))})`}
             </button>
           )}>
-          <IssueTable columns={["Disc", "Rescue image", "Drives", "Size", "Last run", "Action"]}
+          <IssueTable columns={["Disc", "Rescue image", "Drives", "Last seen", "Size", "Last run", "Action"]}
             rows={(rescue?.files_with_discs ?? []).map((r) => [
               `#${r.disc_id} ${r.disc_title}`,
               <RescueImageCell key="ri" method={r.disc_rip_method} rrs={r.rescue_run_summary} />,
               r.rescue_drives || "—",
+              r.last_seen_drive_label
+                ? <span key="ls">
+                    {r.last_seen_drive_label}{r.disc_in_drive ? " · in drive" : ""}
+                    {r.last_seen_at && (
+                      <><br /><span style={{ fontSize: 11, color: "var(--text-dim)" }}>
+                        {new Date(r.last_seen_at + (r.last_seen_at.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {
+                          day: "numeric", month: "short",
+                          hour: "2-digit", minute: "2-digit",
+                        })}
+                      </span></>
+                    )}
+                  </span>
+                : "—",
               fmtBytes(r.total_bytes),
               r.last_run_at
                 ? new Date(r.last_run_at + (r.last_run_at.endsWith("Z") ? "" : "Z")).toLocaleString("en-GB", {

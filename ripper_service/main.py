@@ -190,6 +190,8 @@ def _handle_cd_reinsertion(session, disc, drive_id: int) -> None:
     prev_quality = disc.rip_quality
 
     disc.drive_id = drive_id
+    disc.last_seen_drive_id = drive_id
+    disc.last_seen_at = naive_utcnow()
     disc.status = DiscStatus.queued
     disc.rip_attempt_count = (disc.rip_attempt_count or 1) + 1
 
@@ -392,6 +394,8 @@ def run(cfg: dict) -> None:
 
                                 if existing_active_disc is not None:
                                     existing_active_disc.drive_id = drive_id
+                                    existing_active_disc.last_seen_drive_id = drive_id
+                                    existing_active_disc.last_seen_at = naive_utcnow()
                                     session.execute(
                                         update(RipJob)
                                         .where(RipJob.disc_id == existing_active_disc.id)
@@ -408,6 +412,8 @@ def run(cfg: dict) -> None:
                                     or existing_completed_disc.rip_quality == "dirty"
                                 ):
                                     existing_completed_disc.drive_id = drive_id
+                                    existing_completed_disc.last_seen_drive_id = drive_id
+                                    existing_completed_disc.last_seen_at = naive_utcnow()
                                     if not existing_completed_disc.volume_label and volume_label:
                                         existing_completed_disc.volume_label = volume_label
                                     existing_completed_disc.status = DiscStatus.queued
@@ -427,6 +433,8 @@ def run(cfg: dict) -> None:
                                     )
                                 elif existing_completed_disc is not None:
                                     existing_completed_disc.drive_id = drive_id
+                                    existing_completed_disc.last_seen_drive_id = drive_id
+                                    existing_completed_disc.last_seen_at = naive_utcnow()
                                     logger.info(
                                         "Disc %r already processed as disc #%s on Drive %s - "
                                         "ignoring reinsertion",
@@ -437,6 +445,8 @@ def run(cfg: dict) -> None:
                                         type=DiscType.dvd,
                                         status=DiscStatus.queued,
                                         drive_id=drive_id,
+                                        last_seen_drive_id=drive_id,
+                                        last_seen_at=naive_utcnow(),
                                         disc_fingerprint=disc_fingerprint,
                                         # Store the ISO 9660 / UDF volume label separately
                                         # so it can be used for ISO file naming without
@@ -513,6 +523,8 @@ def run(cfg: dict) -> None:
 
                                     if existing_active_disc is not None:
                                         existing_active_disc.drive_id = drive_id
+                                        existing_active_disc.last_seen_drive_id = drive_id
+                                        existing_active_disc.last_seen_at = naive_utcnow()
                                         session.execute(
                                             update(RipJob)
                                             .where(RipJob.disc_id == existing_active_disc.id)
@@ -566,6 +578,8 @@ def run(cfg: dict) -> None:
                                             ))
                                     elif existing_completed_disc is not None:
                                         existing_completed_disc.drive_id = drive_id
+                                        existing_completed_disc.last_seen_drive_id = drive_id
+                                        existing_completed_disc.last_seen_at = naive_utcnow()
                                         logger.info(
                                             "Disc %s already processed as disc #%s on Drive %s - "
                                             "ignoring reinsertion",
@@ -586,6 +600,8 @@ def run(cfg: dict) -> None:
                                             type=DiscType.cd,
                                             status=DiscStatus.queued,
                                             drive_id=drive_id,
+                                            last_seen_drive_id=drive_id,
+                                            last_seen_at=naive_utcnow(),
                                             disc_fingerprint=disc_fingerprint,
                                         )
                                         session.add(disc)
